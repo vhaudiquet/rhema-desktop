@@ -6,6 +6,7 @@
 mod agent;
 mod config;
 mod icons;
+mod intents;
 mod palette;
 mod settings;
 mod state;
@@ -20,9 +21,12 @@ use rune::{AppSpec, Key, KeyEvent, Tx};
 use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, ModelRow, Notice, NoticeKind, Row, ToolRow, UiEvent};
 
 fn main() {
+    // A workspace arrives as a bare path argument; anything else in the
+    // extras is a flag value the app does not know, and must not
+    // become one.
     let workspace = rune::extra_args()
         .iter()
-        .find(|arg| !arg.starts_with('-'))
+        .find(|arg| !arg.starts_with('-') && std::path::Path::new(arg.as_str()).is_dir())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
     let workspace = workspace
@@ -187,6 +191,17 @@ fn demo_rows(s: &mut App) {
             streaming: false,
         },
         Row::Tool(ToolRow {
+            id: "t0".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cat src/parser/retry.rs"}"#.into(),
+            output: "fn enter(&mut self, attempt: u32) {\n    self.attempt = attempt;\n}\n\nfn retry(&mut self, f: impl Fn() -> bool) -> bool {\n    f() || (self.attempt < MAX && retry(self))\n}".into(),
+            output_lines: 6,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::Tool(ToolRow {
             id: "t1".into(),
             name: "bash".into(),
             args: r#"{"command":"cargo test -p parser -- --nocapture"}"#.into(),
@@ -207,6 +222,28 @@ fn demo_rows(s: &mut App) {
             args: r#"{"command":"cargo test -p parser"}"#.into(),
             output: "running 12 tests\n...\ntest result: ok. 12 passed; 0 failed".into(),
             output_lines: 3,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::Tool(ToolRow {
+            id: "t3".into(),
+            name: "bash".into(),
+            args: r#"{"command":"printf 'ahoy\\n' > hello.txt && git add hello.txt"}"#.into(),
+            output: "".into(),
+            output_lines: 0,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::Tool(ToolRow {
+            id: "t4".into(),
+            name: "bash".into(),
+            args: r#"{"command":"rg \"attempt\" -n src/parser/"}"#.into(),
+            output: "src/parser/retry.rs:12:    self.attempt = attempt.max(self.attempt);\nsrc/parser/retry.rs:31:    self.attempt < MAX".into(),
+            output_lines: 2,
             exit: Some(0),
             error: false,
             running: false,

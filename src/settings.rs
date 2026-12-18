@@ -472,7 +472,7 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .child(rune::el().grow(1.0).min_w(0.0))
         .child(text(context).font(type_::MONO_CAPTION.mono()).color(t.text3))
         .child(text(price).font(type_::MONO_CAPTION.mono()).color(t.text3))
-        .children(selected.then(|| icon(&icons::SPARKLE, 13.0).color(t.accent_text)))
+        .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
 }
 
 // --- Agent ---------------------------------------------------------------
@@ -742,7 +742,7 @@ fn about_pane(s: &App, t: &Theme) -> El {
                         ),
                 )
                 .child(rune::el().grow(1.0).min_w(0.0))
-                .child(icon(&icons::CHAT, 18.0).color(t.text3)),
+                .child(icon(&icons::MESSAGE_SQUARE, 18.0).color(t.text3)),
         )
         .child(
             col()

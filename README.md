@@ -7,9 +7,17 @@ rendered) instead of a terminal grid.
 ## What works
 
 - **Turns** stream live: assistant text renders as markdown with
-  highlighted code blocks, bash calls render as `$ command` rows with
-  their exit code, and a spinner strip shows the thinking phase with
-  the reasoning tail. Esc cancels the running turn.
+  highlighted code blocks, prompts sit in chat bubbles, and a spinner
+  strip shows the thinking phase with the reasoning tail. Esc cancels
+  the running turn.
+- **Tool calls** read as sentences: `cat README.md` renders as "Read
+  file README.md" under a Lucide document glyph, `rg` as "Grepped
+  'pattern' in src/", `printf > file` as "Write file x". The labels
+  come from the same bash-intent-filter crate rhema-code's transcript
+  uses; unmodeled commands keep the plain `$ command` form. Every row
+  carries its exit code and expands to the full output.
+- **Icons** are Lucide throughout, one SVG set at a 24 view box,
+  stroke drawn, tinted per element.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar lists
@@ -31,6 +39,9 @@ rendered) instead of a terminal grid.
   approves the command for the rest of the session.
 - **Appearance** switches between the Jadeite dark and light themes,
   the terminal's palette, ported color for color.
+- **Native chrome**: on macOS the traffic lights keep the leading edge
+  of the titlebar and the brand clears them (Rune's chrome insets);
+  the full-screen menu bar push-down is honored too.
 
 ## Running
 

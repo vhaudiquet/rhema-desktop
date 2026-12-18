@@ -24,7 +24,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = palette::kit(t);
     let mut overlays = Vec::new();
 
-    let titlebar = chrome_titlebar(s, &t);
+    // Where the platform's window controls sit over the bar: the
+    // macOS traffic lights hold the leading edge, so the brand clears
+    // them; nothing sits over the bar on Linux.
+    let insets = cx.chrome_insets();
+    let titlebar = chrome_titlebar(s, &t, insets.leading);
     let body = row()
         .key("body")
         .grow(1.0)
@@ -38,6 +42,9 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .h_full()
         .fill(t.ground)
         .color(t.text)
+        // The macOS full-screen menu bar covers this much of the top
+        // when it reveals itself.
+        .mt(insets.top)
         .child(titlebar)
         .child(
             el()
@@ -63,7 +70,7 @@ fn theme_of(s: &App) -> Theme {
 
 // --- Title bar -----------------------------------------------------------
 
-fn chrome_titlebar(s: &App, t: &Theme) -> El {
+fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, &s.cfg.home.home);
     let mark = row()
         .key("mark")
@@ -94,7 +101,7 @@ fn chrome_titlebar(s: &App, t: &Theme) -> El {
         .key("titlebar")
         .w_full()
         .h(TITLEBAR_H)
-        .pl(space::S3)
+        .pl(leading_controls.max(space::S3))
         .pr(space::S2)
         .gap(space::S2)
         .center_y()
@@ -103,7 +110,7 @@ fn chrome_titlebar(s: &App, t: &Theme) -> El {
         .child(wordmark)
         .child(workspace_chip)
         .child(spacer())
-        .child(title_button(s, "tb-sidebar", "Toggle session sidebar", &icons::SIDEBAR, t, |s: &mut App| {
+        .child(title_button(s, "tb-sidebar", "Toggle session sidebar", &icons::PANEL_LEFT, t, |s: &mut App| {
             s.sidebar_open = !s.sidebar_open;
         }))
         .child(title_button(s, "tb-new", "New conversation (Ctrl+N)", &icons::PLUS, t, |s: &mut App| {
@@ -113,7 +120,7 @@ fn chrome_titlebar(s: &App, t: &Theme) -> El {
             s,
             "tb-settings",
             "Settings (Ctrl+,)",
-            &icons::GEAR,
+            &icons::SETTINGS,
             t,
             |s: &mut App| {
                 s.settings_open = true;
@@ -206,7 +213,7 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .gap(space::S2)
         .center_y()
         .fill(t.surface)
-        .child(icon(&icons::SPARKLE, 13.0).color(t.accent_text))
+        .child(icon(&icons::SPARKLES, 13.0).color(t.accent_text))
         .child(text(profile).font(type_::LABEL).color(t.text2))
         .child(spacer());
 
@@ -409,7 +416,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .gap(space::S2)
             .center_y()
             .child(
-                icon(if *approved { &icons::TERMINAL } else { &icons::X }, 12.0)
+                icon(if *approved { &icons::SQUARE_TERMINAL } else { &icons::X }, 12.0)
                     .color(if *approved { t.ok } else { t.error }),
             )
             .child(
@@ -428,19 +435,20 @@ fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
     col()
         .key(format!("user-{index}"))
         .w_full()
-        .px(space::S3)
-        .py(space::S2)
-        .radius(radius::MD)
-        .fill(t.surface)
         .child(
             text(prompt.to_owned())
                 .font(type_::BODY)
-                .color(t.text),
+                .color(t.text)
+                .px(space::S3)
+                .py(space::S2)
+                .max_w(560.0)
+                .self_end()
+                .radius(14.0)
+                .fill(t.surface),
         )
 }
 
 fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
-    let label = tool.label();
     let (badge, badge_color) = if tool.running {
         ("…".to_owned(), t.running)
     } else if tool.error {
@@ -457,6 +465,29 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let id = tool.id.clone();
     let is_bash = tool.name == "bash";
 
+    // The sentence the command reads as, over the command itself.
+    // Unmodeled commands (`cargo test`) and non-bash tools keep the
+    // raw command for a label and skip the duplicate line beneath.
+    let command = is_bash.then(|| tool.pretty_args());
+    let (head_icon, head_label, label_mono, command_line) = match command
+        .as_deref()
+        .and_then(crate::intents::summary)
+    {
+        Some((icon, sentence, more)) => {
+            let mut label = sentence;
+            if more > 0 {
+                label.push_str(&format!("  ·  +{more}"));
+            }
+            (icon, label, false, command)
+        }
+        None => (
+            &icons::SQUARE_TERMINAL,
+            command.clone().unwrap_or_else(|| tool.label()),
+            true,
+            None,
+        ),
+    };
+
     let head = row()
         .key(format!("tool-head-{index}"))
         .w_full()
@@ -467,27 +498,18 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 tool.expanded = !tool.expanded;
             }
         })
-        .children(if is_bash {
-            vec![
-                text("$")
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.text3),
-                text(if label.is_empty() { "bash".to_owned() } else { label })
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(if tool.error { t.error } else { t.text2 })
-                    .grow(1.0)
-                    .min_w(0.0),
-            ]
-        } else {
-            vec![
-                icon(&icons::TERMINAL, 11.0).color(t.text3),
-                text(tool.name.clone())
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.text2)
-                    .grow(1.0)
-                    .min_w(0.0),
-            ]
-        })
+        .child(icon(head_icon, 13.0).color(t.text3))
+        .child(
+            text(head_label)
+                .font(if label_mono {
+                    type_::MONO_CAPTION.mono()
+                } else {
+                    type_::LABEL
+                })
+                .color(if tool.running { t.running } else { t.text })
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(text(badge).font(type_::MONO_CAPTION.mono()).color(badge_color));
 
     let mut card = col()
@@ -495,6 +517,17 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         .w_full()
         .gap(2.0)
         .child(head);
+    if let Some(command) = command_line {
+        let first_line = command.lines().next().unwrap_or("").to_owned();
+        if !first_line.is_empty() {
+            card = card.child(
+                text(format!("$ {first_line}"))
+                    .font(type_::MONO_CAPTION.mono())
+                    .color(t.text3)
+                    .pl(21.0),
+            );
+        }
+    }
     if !tool.output.is_empty() {
         if tool.expanded || tool.output_lines <= 3 {
             let body = if tool.expanded {
@@ -514,7 +547,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 text(body)
                     .font(type_::MONO_CAPTION.mono())
                     .color(if tool.error { t.error } else { t.text3 })
-                    .pl(14.0)
+                    .pl(21.0)
                     .max_h(240.0),
             );
         } else {
@@ -522,7 +555,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 text(format!("{} lines · click to expand", tool.output_lines))
                     .font(type_::MONO_CAPTION.mono())
                     .color(t.text3)
-                    .pl(14.0),
+                    .pl(21.0),
             );
         }
     }
@@ -699,7 +732,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .hover(if running { Color::TRANSPARENT } else { t.accent.alpha(0.85) })
         .on_press(|s: &mut App| submit(s))
         .child(
-            icon(if running { &icons::X } else { &icons::SEND }, 15.0)
+            icon(if running { &icons::X } else { &icons::ARROW_UP }, 15.0)
                 .color(if running { t.text2 } else { t.on_accent }),
         );
 
