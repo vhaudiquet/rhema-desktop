@@ -6,8 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
-use rune::{col, el, icon, row, text, Color, Cx, El, ScrollSpec, Tx};
-use rune_kit::{root, Button, ButtonVariant, Markdown, Spinner};
+use rune::{col, el, icon, row, text, Color, Cx, El, ScrollSpec, TextStyle, Tx};
+use rune_kit::{root, Button, ButtonVariant, Markdown, ScrollBar, Spinner};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -64,14 +64,6 @@ fn theme_of(s: &App) -> Theme {
 
 fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, &s.cfg.home.home);
-    let mark = row()
-        .key("mark")
-        .size(20.0, 20.0)
-        .center()
-        .radius(6.0)
-        .fill(t.accent)
-        .child(text("ῥ").font(type_::LABEL).color(t.on_accent));
-    let wordmark = text("rhema").font(type_::TITLE).color(t.text);
     let workspace_chip = row()
         .key("workspace-chip")
         .h(24.0)
@@ -96,8 +88,6 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .gap(space::S2)
         .center_y()
         .window_drag()
-        .child(mark)
-        .child(wordmark)
         .child(workspace_chip)
         .child(spacer())
         .child(title_button(
@@ -281,18 +271,11 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
 
 fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     let _ = cx;
-    let transcript = col()
-        .key("transcript")
-        .w_full()
-        .min_w(0.0)
-        .scroll(ScrollSpec::stick_bottom())
-        .grow(1.0)
-        .min_h(0.0);
-
     let mut content = col()
         .key("transcript-content")
         .w_full()
         .min_w(0.0)
+        .selection_group(true)
         .px(20.0)
         .pt(space::S3)
         .pb(space::S3)
@@ -308,6 +291,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
             content = content.child(
                 col().key("live-assistant").w_full().child(
                     Markdown::new(live.text.as_str())
+                        .selectable(true)
                         .wrap_code(true)
                         .wrap_anywhere(true)
                         .build(k),
@@ -316,8 +300,20 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         }
     }
 
+    // The bar attaches after the content child: it wraps the
+    // viewport as built, so the content must be inside it first.
+    let transcript = col()
+        .key("transcript")
+        .w_full()
+        .min_w(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .grow(1.0)
+        .min_h(0.0)
+        .child(content)
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
+
     let mut parts = Vec::new();
-    parts.push(transcript.child(content));
+    parts.push(transcript);
     if s.running {
         parts.push(running_strip(s, t));
     }
@@ -348,13 +344,23 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
             .fill(t.accent)
             .child(text("\u{3df}").font(type_::BODY).color(t.on_accent)),
     );
+    let project = s
+        .cfg
+        .workspace
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "your project".into());
+    let headline = TextStyle {
+        weight: 700.0,
+        ..type_::TITLE
+    };
     parts.push(
         text(if onboarding {
-            "Welcome to Rhema."
+            "Welcome to Rhema.".to_owned()
         } else {
-            "Rhema, at your desk."
+            format!("Dream, shape and raise {project}.")
         })
-        .font(type_::TITLE)
+        .font(headline)
         .color(t.text),
     );
     parts.push(
@@ -392,6 +398,7 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
     col()
         .key("empty-state")
         .w_full()
+        .items_center()
         .pt(56.0)
         .px(8.0)
         .gap(12.0)
@@ -410,6 +417,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .min_w(0.0)
             .child(
                 Markdown::new(text.as_str())
+                    .selectable(true)
                     .wrap_code(true)
                     .wrap_anywhere(true)
                     .build(k)
@@ -466,13 +474,14 @@ fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
         text(prompt.to_owned())
             .font(type_::BODY)
             .color(t.text)
+            .selectable(true)
             .wrap_anywhere()
             .px(space::S3)
             .py(space::S2)
             .max_w(560.0)
             .self_end()
             .radius(14.0)
-            .fill(t.surface),
+            .fill(t.bubble),
     )
 }
 

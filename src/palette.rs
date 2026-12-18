@@ -13,6 +13,8 @@ pub struct Theme {
     pub ground: Color,
     /// Panels and cards.
     pub surface: Color,
+    /// The user's chat bubble: surface lifted toward the accent.
+    pub bubble: Color,
     /// Popovers, hovered rows.
     pub elevated: Color,
     /// Code blocks, the transcript well.
@@ -52,6 +54,7 @@ pub fn dark() -> Theme {
     Theme {
         ground: Color::srgb_u8(0x0F, 0x14, 0x13),
         surface: Color::srgb_u8(0x17, 0x1D, 0x1B),
+        bubble: Color::srgb_u8(0x1B, 0x39, 0x31),
         elevated: Color::srgb_u8(0x1F, 0x26, 0x24),
         sunken: Color::srgb_u8(0x0A, 0x0F, 0x0E),
         border: Color::srgb_u8(0x28, 0x31, 0x2E),
@@ -76,6 +79,7 @@ pub fn light() -> Theme {
     Theme {
         ground: Color::srgb_u8(0xF8, 0xFA, 0xF9),
         surface: Color::srgb_u8(0xFF, 0xFF, 0xFF),
+        bubble: Color::srgb_u8(0xE7, 0xF0, 0xED),
         elevated: Color::srgb_u8(0xFF, 0xFF, 0xFF),
         sunken: Color::srgb_u8(0xEE, 0xF3, 0xF1),
         border: Color::srgb_u8(0xDC, 0xE5, 0xE2),

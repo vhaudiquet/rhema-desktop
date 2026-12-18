@@ -45,8 +45,14 @@ rendered) instead of a terminal grid.
 - **Appearance** switches between the Jadeite dark and light themes,
   the terminal's palette, ported color for color.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
-  of the titlebar and the brand clears them (Rune's chrome insets);
-  the full-screen menu bar push-down is honored too.
+  of the titlebar (Rune's chrome insets); the full-screen menu bar
+  push-down is honored too.
+- **Text selection** works across the conversation: drag through
+  replies and user messages as one text (a selection group), copy
+  with the platform shortcut.
+- **Scroll bar**: the transcript carries a scroll bar themed to the
+  palette, always up while the conversation overflows, draggable and
+  track-clickable.
 
 ## Running
 
