@@ -4047,6 +4047,7 @@ dependencies = [
  "rhema-transcript",
  "rune",
  "rune-kit",
+ "rune-text",
  "serde",
  "serde_json",
  "tokio",

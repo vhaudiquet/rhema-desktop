@@ -64,6 +64,47 @@ fn logo() -> rune::Pixels {
     .clone()
 }
 
+/// The saved message font, interned for `Family::Named`'s `&'static str`.
+/// Leaks at most one copy of each name the session picks.
+pub fn named_family(name: &str) -> rune::tok::Family {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static LEAKED: OnceLock<Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let mut map = LEAKED
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    rune::tok::Family::Named(
+        *map.entry(name.to_owned())
+            .or_insert_with(|| Box::leak(name.to_owned().into_boxed_str())),
+    )
+}
+
+/// The text style for user and model message text: the saved family and
+/// size, or the kit's own when nothing is set.
+fn content_style(s: &App, k: &rune_kit::Kit) -> TextStyle {
+    let px = s.prefs.content_size.unwrap_or(14.0).clamp(9.0, 40.0);
+    let family = match &s.prefs.content_font {
+        Some(name) => named_family(name),
+        None => rune::tok::Family::Sans,
+    };
+    TextStyle {
+        size: k.text_size(px),
+        line_height: k.text_size(px * 1.6),
+        family,
+        ..k.ty.body
+    }
+}
+
+/// The kit whose body text carries the message style; code blocks and
+/// everything else in the markdown keep their own faces. Only message
+/// rendering gets this kit - the rest of the UI stays on `k`.
+fn content_kit(s: &App, k: &rune_kit::Kit) -> rune_kit::Kit {
+    let mut ck = k.clone();
+    ck.ty.body = content_style(s, k);
+    ck
+}
+
 fn theme_of(s: &App) -> Theme {
     match s.appearance {
         Appearance::Dark => palette::dark(),
@@ -305,7 +346,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
                         .selectable(true)
                         .wrap_code(true)
                         .wrap_anywhere(true)
-                        .build(k),
+                        .build(&content_kit(s, k)),
                 ),
             );
         }
@@ -410,7 +451,7 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
 fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize) -> El {
     let _ = s;
     match row_data {
-        Row::User(prompt) => user_row(t, prompt, index),
+        Row::User(prompt) => user_row(s, t, k, prompt, index),
         Row::Assistant { text, .. } => col()
             .key(format!("assistant-{index}"))
             .w_full()
@@ -420,7 +461,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
                     .selectable(true)
                     .wrap_code(true)
                     .wrap_anywhere(true)
-                    .build(k)
+                    .build(&content_kit(s, k))
                     .min_w(0.0),
             ),
         Row::Tool(tool) => tool_row(t, tool, index),
@@ -469,10 +510,10 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
     }
 }
 
-fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
+fn user_row(s: &App, t: &Theme, k: &rune_kit::Kit, prompt: &str, index: usize) -> El {
     col().key(format!("user-{index}")).w_full().child(
         text(prompt.to_owned())
-            .font(type_::BODY)
+            .font(content_style(s, k))
             .color(t.text)
             .selectable(true)
             .wrap_anywhere()

@@ -182,6 +182,11 @@ pub struct SettingsUi {
     pub section: SettingsSection,
     /// The add-provider form, when open.
     pub add: Option<AddProvider>,
+    /// The message-font picker, when open. Its filter text lives in
+    /// `font_filter`, read fresh each frame so typing narrows the list.
+    pub font_picker: bool,
+    /// The picker's filter field.
+    pub font_filter: rune::TextEdit,
     /// The sheet's dragged position and its size.
     pub pos: [f32; 2],
     pub size: [f32; 2],
@@ -192,6 +197,8 @@ impl Default for SettingsUi {
         Self {
             section: SettingsSection::Providers,
             add: None,
+            font_picker: false,
+            font_filter: rune::TextEdit::default(),
             pos: [180.0, 90.0],
             size: [880.0, 600.0],
         }

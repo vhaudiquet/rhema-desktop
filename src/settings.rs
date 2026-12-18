@@ -3,7 +3,7 @@
 //! Providers, Models, Agent, Appearance, About.
 
 use rune::tok::{radius, space, type_};
-use rune::{col, el, icon, row, text, Color, El, Tx};
+use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, Switch, TextField};
 
 use crate::icons;
@@ -609,7 +609,19 @@ fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
 
 // --- Appearance ----------------------------------------------------------
 
-fn appearance_pane(s: &App, t: &Theme, _k: &Kit) -> El {
+fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    if s.settings.font_picker {
+        return col()
+            .key("appearance-pane")
+            .w_full()
+            .gap(space::S3)
+            .child(page_header(
+                "Message font",
+                "Every family installed on this machine.",
+                t,
+            ))
+            .child(font_picker(s, t, k));
+    }
     col()
         .key("appearance-pane")
         .w_full()
@@ -657,87 +669,245 @@ fn appearance_pane(s: &App, t: &Theme, _k: &Kit) -> El {
                     },
                 )),
         )
+        .child(message_font_row(s, t, k))
+        .child(message_size_row(s, t, k))
         .child(
-            row()
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S3)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Font family").font(type_::LABEL).color(t.text))
-                        .child(
-                            text("The app's text face; code stays monospace.")
-                                .font(type_::LABEL)
-                                .color(t.text3),
-                        ),
-                )
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(choice_buttons(
-                    s,
-                    t,
-                    "font-family",
-                    &[
-                        ("Inter", "Inter"),
-                        ("System", "system-ui"),
-                        ("Georgia", "Georgia"),
-                    ],
-                    |s: &mut App, tx: &mut Tx, value| {
-                        let mut prefs = s.prefs.clone();
-                        prefs.font_family = Some(value.to_owned());
-                        s.prefs = prefs.clone();
-                        crate::config::save_prefs(&s.cfg.home, &prefs);
-                        tx.set_font_families(value, "ui-monospace");
-                    },
-                    |s: &App, value| s.prefs.font_family.as_deref().unwrap_or("Inter") == value,
-                )),
-        )
-        .child(
-            row()
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S3)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Font size").font(type_::LABEL).color(t.text))
-                        .child(
-                            text("Body text in px; the UI scales to match. Applies on restart.")
-                                .font(type_::LABEL)
-                                .color(t.text3),
-                        ),
-                )
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(choice_buttons(
-                    s,
-                    t,
-                    "font-size",
-                    &[
-                        ("12 px", "12"),
-                        ("13 px", "13"),
-                        ("14 px", "14"),
-                        ("16 px", "16"),
-                    ],
-                    |s: &mut App, _tx: &mut Tx, value| {
-                        let mut prefs = s.prefs.clone();
-                        prefs.font_size = value.parse::<f32>().ok();
-                        s.prefs = prefs.clone();
-                        crate::config::save_prefs(&s.cfg.home, &prefs);
-                    },
-                    |s: &App, value| format!("{}", s.prefs.font_size.unwrap_or(13.0)) == value,
-                )),
+            text("The quick brown fox jumps over the lazy dog. 0123456789")
+                .font(content_style_named(
+                    s.prefs.content_font.as_deref(),
+                    s.prefs.content_size.unwrap_or(14.0),
+                ))
+                .color(t.text2)
+                .wrap_anywhere(),
         )
 }
 
-/// One row of segmented choice buttons, shared by the pane's settings.
+/// The message text style, straight from the saved prefs (no kit needed).
+fn content_style_named(family: Option<&str>, px: f32) -> TextStyle {
+    let px = px.clamp(9.0, 40.0);
+    TextStyle {
+        size: px,
+        line_height: px * 1.6,
+        family: match family {
+            Some(name) => crate::view::named_family(name),
+            None => rune::tok::Family::Sans,
+        },
+        ..type_::BODY
+    }
+}
+
+/// Saves the message font prefs: the picked family, or none for default.
+fn save_content_font(s: &mut App, name: Option<String>) {
+    let mut prefs = s.prefs.clone();
+    prefs.content_font = name;
+    prefs.content_size = Some(s.prefs.content_size.unwrap_or(14.0));
+    s.prefs = prefs.clone();
+    crate::config::save_prefs(&s.cfg.home, &prefs);
+}
+
+/// The message font row: the current face, and the picker's entry point.
+fn message_font_row(s: &App, t: &Theme, k: &Kit) -> El {
+    let current = s
+        .prefs
+        .content_font
+        .clone()
+        .unwrap_or_else(|| "Default".into());
+    row()
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text("Message font").font(type_::LABEL).color(t.text))
+                .child(
+                    text("For your and the model's text. The UI keeps its own face.")
+                        .font(type_::LABEL)
+                        .color(t.text3),
+                ),
+        )
+        .child(rune::el().grow(1.0).min_w(0.0))
+        .child(
+            text(current)
+                .font(content_style_named(
+                    s.prefs.content_font.as_deref(),
+                    s.prefs.content_size.unwrap_or(14.0),
+                ))
+                .color(t.text2),
+        )
+        .child(
+            Button::new("Choose...")
+                .on_press(|s: &mut App| {
+                    s.settings.font_filter = rune::TextEdit::default();
+                    s.settings.font_picker = true;
+                })
+                .build(k),
+        )
+}
+
+/// The message size row: a stepper over any size from 10 to 28 px.
+fn message_size_row(s: &App, t: &Theme, k: &Kit) -> El {
+    let px = s.prefs.content_size.unwrap_or(14.0);
+    row()
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text("Message size").font(type_::LABEL).color(t.text))
+                .child(
+                    text("Whole pixels, 10 to 28. The preview below shows it.")
+                        .font(type_::LABEL)
+                        .color(t.text3),
+                ),
+        )
+        .child(rune::el().grow(1.0).min_w(0.0))
+        .child(
+            Button::new("-")
+                .on_press(|s: &mut App| {
+                    let px = s.prefs.content_size.unwrap_or(14.0);
+                    s.prefs.content_size = Some((px - 1.0).max(10.0));
+                    let prefs = s.prefs.clone();
+                    crate::config::save_prefs(&s.cfg.home, &prefs);
+                })
+                .build(k),
+        )
+        .child(text(format!("{px} px")).font(type_::LABEL).color(t.text))
+        .child(
+            Button::new("+")
+                .on_press(|s: &mut App| {
+                    let px = s.prefs.content_size.unwrap_or(14.0);
+                    s.prefs.content_size = Some((px + 1.0).min(28.0));
+                    let prefs = s.prefs.clone();
+                    crate::config::save_prefs(&s.cfg.home, &prefs);
+                })
+                .build(k),
+        )
+}
+
+/// The font picker: a filter over every installed family, each row drawn
+/// in its own face. Picking saves immediately and closes.
+fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
+    let filter = s.settings.font_filter.text.trim().to_lowercase();
+    let mut families: Vec<&str> = rune_text::installed_families()
+        .iter()
+        .map(|f| f.name())
+        .filter(|name| filter.is_empty() || name.to_lowercase().contains(&filter))
+        .collect();
+    families.sort_by_key(|name| name.to_lowercase());
+
+    let mut list = col().w_full().gap(2.0);
+    if families.is_empty() {
+        list = list.child(
+            text("No installed font matches.")
+                .font(type_::LABEL)
+                .color(t.text3),
+        );
+    }
+    // "Default" first: back to the UI face (Inter).
+    list = list.child(
+        row()
+            .key("font-default")
+            .w_full()
+            .px(space::S2)
+            .py(4.0)
+            .center_y()
+            .radius(radius::SM)
+            .fill(if s.prefs.content_font.is_none() {
+                t.accent.alpha(0.18)
+            } else {
+                t.ground
+            })
+            .on_press(|s: &mut App| {
+                save_content_font(s, None);
+                s.settings.font_picker = false;
+            })
+            .child(
+                text("Default (Inter)")
+                    .font(type_::LABEL)
+                    .color(t.text)
+                    .min_w(0.0),
+            ),
+    );
+    for name in families.iter().copied() {
+        let picked = s.prefs.content_font.as_deref() == Some(name);
+        list = list.child(
+            row()
+                .key(format!("font-{name}"))
+                .w_full()
+                .px(space::S2)
+                .py(4.0)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if picked {
+                    t.accent.alpha(0.18)
+                } else {
+                    t.ground
+                })
+                .on_press(move |s: &mut App| {
+                    save_content_font(s, Some(name.to_owned()));
+                    s.settings.font_picker = false;
+                })
+                .child(
+                    text(name.to_owned())
+                        .font(content_style_named(
+                            Some(name),
+                            s.prefs.content_size.unwrap_or(14.0),
+                        ))
+                        .color(t.text)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .max_w(300.0),
+                )
+                .child(
+                    text(name.to_owned())
+                        .font(type_::LABEL)
+                        .color(t.text3)
+                        .min_w(0.0),
+                ),
+        );
+    }
+
+    col()
+        .key("font-picker")
+        .w_full()
+        .gap(space::S3)
+        .child(
+            row()
+                .w_full()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    Button::new("Back")
+                        .on_press(|s: &mut App| s.settings.font_picker = false)
+                        .build(k),
+                )
+                .child(text("Pick a font").font(type_::LABEL).color(t.text)),
+        )
+        .child(
+            TextField::new("Filter", &s.settings.font_filter)
+                .placeholder("Type part of a font name")
+                .build(k),
+        )
+        .child(
+            col()
+                .w_full()
+                .max_h(360.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(list),
+        )
+}
+
 fn choice_buttons(
     s: &App,
     t: &Theme,

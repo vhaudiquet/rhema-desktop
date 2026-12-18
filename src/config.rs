@@ -424,12 +424,12 @@ pub struct Prefs {
     pub sidebar_open: Option<bool>,
     #[serde(default)]
     pub window_size: Option<(f32, f32)>,
-    /// CSS font family for the app's sans slot (None = the bundled Inter).
+    /// Family for user and model message text (None = the UI face).
     #[serde(default)]
-    pub font_family: Option<String>,
-    /// Body font size in px; everything else scales with it (None = 13).
+    pub content_font: Option<String>,
+    /// Message text size in px (None = the UI body size).
     #[serde(default)]
-    pub font_size: Option<f32>,
+    pub content_size: Option<f32>,
 }
 
 /// Reads the prefs file; missing or unreadable is default.
