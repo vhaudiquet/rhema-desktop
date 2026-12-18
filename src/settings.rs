@@ -117,7 +117,7 @@ fn page_header(title: &str, hint: &str, t: &Theme) -> El {
         .w_full()
         .gap(2.0)
         .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-        .child(text(hint.to_owned()).font(type_::LABEL).color(t.text3))
+        .child(text(hint.to_owned()).font(type_::LABEL).color(t.text3).wrap())
 }
 
 // --- Providers -----------------------------------------------------------
@@ -199,7 +199,7 @@ fn instance_row(
                         .gap(space::S2)
                         .center_y()
                         .child(
-                            text(instance.name.clone())
+                            text(instance.name.clone()).truncate()
                                 .font(type_::LABEL)
                                 .color(if active { t.accent_text } else { t.text }),
                         )
@@ -319,7 +319,7 @@ fn add_provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvid
         form = form.child(field("Base URL (optional)", &add.base_url, "https://…", t).w_full());
     }
     if let Some(error) = &add.error {
-        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error));
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
     }
     form = form.child(
         row()
@@ -411,7 +411,9 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
                             .font(type_::LABEL)
                             .color(t.text3)
                     }
-                    CatalogState::Failed(err) => text(err.clone()).font(type_::LABEL).color(t.error),
+                    CatalogState::Failed(err) => {
+                        text(err.clone()).font(type_::LABEL).color(t.error).wrap()
+                    }
                 }),
         );
     if let CatalogState::Ready(rows) = &s.catalog {
@@ -464,7 +466,7 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
                         .color(if selected { t.accent_text } else { t.text }),
                 )
                 .child(
-                    text(model.card.id.clone())
+                    text(model.card.id.clone()).truncate()
                         .font(type_::MONO_CAPTION.mono())
                         .color(t.text3),
                 ),

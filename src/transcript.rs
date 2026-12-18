@@ -203,3 +203,58 @@ mod tests {
         assert_eq!(tool.label(), "ls -la");
     }
 }
+
+#[cfg(test)]
+mod real_cache_tests {
+    use super::*;
+
+    /// A saved session read back through the real loader keeps its
+    /// user prompts: the desktop app's own probe session, when present.
+    #[test]
+    fn a_real_saved_session_keeps_user_rows() {
+        let dir = std::env::var("HOME").expect("home") + "/.cache/rhema/sessions";
+        let Ok(entries) = walk_json(&dir) else { return };
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for path in entries {
+            let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&path) else { continue };
+            let rows = rows_from_history(&session);
+            checked += 1;
+            let users = rows.iter().filter(|row| matches!(row, Row::User(_))).count();
+            let expected = session
+                .history
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .count();
+            if users != expected {
+                failures.push(format!(
+                    "{}: {} user messages, {} user rows",
+                    path.file_name().unwrap().to_string_lossy(),
+                    expected,
+                    users
+                ));
+            }
+        }
+        assert!(checked > 0, "no sessions found in the cache");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Every session JSON under the cache, the per-workspace folders
+    /// included.
+    fn walk_json(dir: &str) -> std::io::Result<Vec<std::path::PathBuf>> {
+        fn rec(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)?.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    rec(&path, out)?;
+                } else if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    out.push(path);
+                }
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        rec(std::path::Path::new(dir), &mut out)?;
+        Ok(out)
+    }
+}

@@ -55,21 +55,16 @@ fn main() {
         })
         .collect();
 
-    // The headless test hook: a prompt submitted a moment after boot,
-    // so a real turn can be watched end to end.
+    // The headless test hook: a prompt submitted through the composer's
+    // own path once the frame loop runs, so a real turn can be watched
+    // end to end.
     let test_prompt = std::env::var("RHEMA_DESKTOP_PROMPT").ok().filter(|p| !p.is_empty());
-    let test_cmds = cmds.clone();
-    if let Some(prompt) = test_prompt {
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(5_000));
-            test_cmds.send(Cmd::Submit(prompt)).ok();
-        });
-    }
 
     let state = App {
         events,
         cmds,
         waker,
+        test_prompt,
         cfg: cfg.clone(),
         backend: None,
         catalog: CatalogState::Idle,
@@ -185,7 +180,7 @@ fn demo_rows(s: &mut App) {
     });
     s.rows = vec![
         Row::Meta("resumed \u{b7} 12 messages \u{b7} 3 turns".into()),
-        Row::User("The parser test flakes on CI about one run in five. Find it and fix it.".into()),
+        Row::User("The parser test flakes on CI about one run in five, and it only shows up when the runner is slow enough that the retry countdown reaches zero before the assertion lands. Find it and fix it.".into()),
         Row::Assistant {
             text: "Looking at the retry ladder first, then the test itself.".into(),
             streaming: false,
@@ -285,6 +280,11 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     if !s.focused_once {
         s.focused_once = true;
         tx.focus("composer-input", false);
+    }
+    // The test hook fires on the UI thread, through the same submit the
+    // composer presses.
+    if let Some(prompt) = s.test_prompt.take() {
+        crate::view::submit_text(s, prompt);
     }
     // The window title reads like the TUI's terminal title: mark, then
     // the workspace folder the footer spells.

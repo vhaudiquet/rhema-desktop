@@ -14,7 +14,6 @@ use crate::palette::{self, Appearance, Theme};
 use crate::state::{App, CatalogState, Row, SettingsSection};
 
 pub(crate) const TITLEBAR_H: f32 = 44.0;
-const STATUSBAR_H: f32 = 26.0;
 const SIDEBAR_W: f32 = 264.0;
 const HAIR: f32 = 1.0;
 
@@ -53,8 +52,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .h(HAIR)
                 .fill(t.border),
         )
-        .child(body)
-        .child(statusbar(s, &t));
+        .child(body);
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
@@ -263,6 +261,7 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
                 .child(
                     text(title)
                         .font(type_::LABEL)
+                        .truncate()
                         .color(if active { t.accent_text } else { t.text })
                         .max_h(32.0),
                 )
@@ -350,7 +349,8 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
             "The same agent as rhema-code: skills, bash, and your workspace.\nAsk for a change and it will make it."
         })
         .font(type_::BODY)
-        .color(t.text2),
+        .color(t.text2)
+        .wrap(),
     );
     if onboarding {
         parts.push(
@@ -395,6 +395,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .key(format!("meta-{index}"))
             .font(type_::MONO_CAPTION.mono())
             .color(t.text3)
+            .wrap_anywhere()
             .pt(4.0),
         Row::TurnError(err) => col()
             .key(format!("error-{index}"))
@@ -409,7 +410,12 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
                     .font(type_::SECTION)
                     .color(t.error),
             )
-            .child(text(err.clone()).font(type_::LABEL).color(t.error)),
+            .child(
+                text(err.clone())
+                    .font(type_::LABEL)
+                    .color(t.error)
+                    .wrap(),
+            ),
         Row::ApprovalDone { command, approved } => row()
             .key(format!("approval-done-{index}"))
             .w_full()
@@ -426,7 +432,8 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
                     format!("denied · {command}")
                 })
                 .font(type_::MONO_CAPTION.mono())
-                .color(t.text3),
+                .color(t.text3)
+                .wrap_anywhere(),
             ),
     }
 }
@@ -439,6 +446,7 @@ fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
             text(prompt.to_owned())
                 .font(type_::BODY)
                 .color(t.text)
+                .wrap()
                 .px(space::S3)
                 .py(space::S2)
                 .max_w(560.0)
@@ -465,11 +473,11 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let id = tool.id.clone();
     let is_bash = tool.name == "bash";
 
-    // The sentence the command reads as, over the command itself.
-    // Unmodeled commands (`cargo test`) and non-bash tools keep the
-    // raw command for a label and skip the duplicate line beneath.
+    // One line per call: the sentence the command reads as, or the
+    // raw command when no intent models it. The full output stays one
+    // click away on the row itself.
     let command = is_bash.then(|| tool.pretty_args());
-    let (head_icon, head_label, label_mono, command_line) = match command
+    let (head_icon, head_label, label_mono) = match command
         .as_deref()
         .and_then(crate::intents::summary)
     {
@@ -478,13 +486,12 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
             if more > 0 {
                 label.push_str(&format!("  ·  +{more}"));
             }
-            (icon, label, false, command)
+            (icon, label, false)
         }
         None => (
             &icons::SQUARE_TERMINAL,
-            command.clone().unwrap_or_else(|| tool.label()),
+            command.unwrap_or_else(|| tool.label()),
             true,
-            None,
         ),
     };
 
@@ -508,7 +515,8 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 })
                 .color(if tool.running { t.running } else { t.text })
                 .grow(1.0)
-                .min_w(0.0),
+                .min_w(0.0)
+                .truncate(),
         )
         .child(text(badge).font(type_::MONO_CAPTION.mono()).color(badge_color));
 
@@ -517,47 +525,15 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         .w_full()
         .gap(2.0)
         .child(head);
-    if let Some(command) = command_line {
-        let first_line = command.lines().next().unwrap_or("").to_owned();
-        if !first_line.is_empty() {
-            card = card.child(
-                text(format!("$ {first_line}"))
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.text3)
-                    .pl(21.0),
-            );
-        }
-    }
-    if !tool.output.is_empty() {
-        if tool.expanded || tool.output_lines <= 3 {
-            let body = if tool.expanded {
-                tool.output.clone()
-            } else {
-                tool.output
-                    .lines()
-                    .rev()
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            card = card.child(
-                text(body)
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(if tool.error { t.error } else { t.text3 })
-                    .pl(21.0)
-                    .max_h(240.0),
-            );
-        } else {
-            card = card.child(
-                text(format!("{} lines · click to expand", tool.output_lines))
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.text3)
-                    .pl(21.0),
-            );
-        }
+    if tool.expanded && !tool.output.is_empty() {
+        card = card.child(
+            text(tool.output.clone())
+                .font(type_::MONO_CAPTION.mono())
+                .color(if tool.error { t.error } else { t.text3 })
+                .wrap_anywhere()
+                .pl(21.0)
+                .max_h(240.0),
+        );
     }
     card
 }
@@ -597,7 +573,7 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                                 .color(t.text),
                         )
                         .child(
-                            text(command_display)
+                            text(command_display).wrap_anywhere()
                                 .font(type_::MONO_CAPTION.mono())
                                 .color(t.text2),
                         ),
@@ -653,7 +629,12 @@ fn running_strip(s: &App, t: &Theme) -> El {
         return el();
     }
     let live = s.live.clone().unwrap_or_default();
-    let elapsed = now_ms().saturating_sub(live.started_ms).div_ceil(1000);
+    // Clamped so a clock jump mid-run cannot spell nonsense.
+    let elapsed = now_ms()
+        .checked_sub(live.started_ms)
+        .unwrap_or(0)
+        .div_ceil(1000)
+        .min(3600);
     let phase = match &live.phase {
         crate::state::LivePhase::Thinking => ("thinking".to_owned(), t.running),
         crate::state::LivePhase::Running => ("running".to_owned(), t.info),
@@ -694,7 +675,8 @@ fn running_strip(s: &App, t: &Theme) -> El {
             text(format!("· {}", live.thinking_tail))
                 .font(type_::MONO_CAPTION.mono())
                 .color(t.text3)
-                .max_w(520.0),
+                .max_w(520.0)
+                .truncate(),
         );
     }
     strip
@@ -817,6 +799,12 @@ fn model_chip(s: &App, t: &Theme) -> El {
 
 fn submit(s: &mut App) {
     let prompt = s.composer.text.trim().to_owned();
+    submit_text(s, prompt);
+}
+
+/// Pushes the prompt as a sent row and hands it to the worker; the
+/// path both the composer press and the test hook take.
+pub(crate) fn submit_text(s: &mut App, prompt: String) {
     if prompt.is_empty() {
         return;
     }
@@ -827,97 +815,6 @@ fn submit(s: &mut App) {
 }
 
 // --- Status bar ----------------------------------------------------------
-
-fn statusbar(s: &App, t: &Theme) -> El {
-    let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, &s.cfg.home.home);
-    let segs = col()
-        .key("status-segs")
-        .h_full()
-        .center_y()
-        .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(text(" ῥ").font(type_::MONO_CAPTION.mono()).color(t.accent_text))
-                .child(dot(t))
-                .child(text(s.cfg.profile_name.clone()).font(type_::MONO_CAPTION.mono()).color(t.accent_text))
-                .child(dot(t))
-                .child(icon(&icons::FOLDER, 11.0).color(t.text3))
-                .child(
-                    text(folder_label(&prefix, &parents, &folder))
-                        .font(type_::MONO_CAPTION.mono())
-                        .color(t.text2),
-                ),
-        );
-    // Model / effort / context / cost ride when a backend is resolved.
-    let mut right = row()
-        .key("status-right")
-        .gap(4.0)
-        .center_y();
-    match s.footer_model() {
-        Some(model) => {
-            right = right
-                .child(dot(t))
-                .child(text(model).font(type_::MONO_CAPTION.mono()).color(t.text2));
-            let letter = effort_letter(s.thinking);
-            if !letter.is_empty() {
-                right = right
-                    .child(dot(t))
-                    .child(text(letter).font(type_::MONO_CAPTION.mono()).color(t.text3));
-            }
-            let used = s.last_usage.map(|u| u.input_tokens as u64).unwrap_or(0);
-            let limit = s.context_window;
-            let fraction = limit
-                .map(|limit| (used as f64 / limit as f64).clamp(0.0, 1.0))
-                .unwrap_or(0.0);
-            let mut context = format_tokens(Some(used));
-            if let Some(limit) = limit {
-                context.push_str(&format!("/{} ({:.1}%)", format_tokens(Some(limit)), fraction * 100.0));
-            }
-            right = right
-                .child(dot(t))
-                .child(text(context).font(type_::MONO_CAPTION.mono()).color(t.text3))
-                .child(dot(t))
-                .child(
-                    text(cost_text(s.cost))
-                        .font(type_::MONO_CAPTION.mono())
-                        .color(t.text3),
-                );
-        }
-        None => {
-            right = right.child(
-                text("· no provider; open settings")
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.error),
-            );
-        }
-    }
-    if s.loading_session {
-        right = right.child(
-            text("· loading session…")
-                .font(type_::MONO_CAPTION.mono())
-                .color(t.text3),
-        );
-    }
-
-    row()
-        .key("statusbar")
-        .w_full()
-        .h(STATUSBAR_H)
-        .px(space::S2)
-        .gap(space::S2)
-        .center_y()
-        .fill(t.ground)
-        .child(segs)
-        .child(spacer())
-        .child(right)
-}
-
-fn dot(t: &Theme) -> El {
-    text("·").font(type_::MONO_CAPTION.mono()).color(t.text3)
-}
-
-// --- Shared helpers ------------------------------------------------------
 
 fn spacer() -> El {
     el().grow(1.0).min_w(0.0)
@@ -961,14 +858,6 @@ pub(crate) fn format_tokens(tokens: Option<u64>) -> String {
         Some(tokens) if tokens >= 1_000_000 => format!("{:.1}M", tokens as f64 / 1_000_000.0),
         Some(tokens) if tokens >= 10_000 => format!("{}k", tokens / 1_000),
         Some(tokens) => format!("{tokens}"),
-    }
-}
-
-fn cost_text(cost: f64) -> String {
-    if cost >= 0.01 || cost == 0.0 {
-        format!("${cost:.2}")
-    } else {
-        format!("${cost:.4}")
     }
 }
 

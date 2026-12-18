@@ -308,6 +308,9 @@ pub struct App {
     pub window_title: Option<String>,
     /// The composer took its startup focus once.
     pub focused_once: bool,
+    /// The headless test hook's pending prompt, submitted through the
+    /// same path the composer takes.
+    pub test_prompt: Option<String>,
 }
 
 /// The backend's UI-facing facts, resolved at boot and on provider changes.
