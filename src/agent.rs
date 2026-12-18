@@ -1,0 +1,662 @@
+//! The worker thread: owns the `HostAgent` and its tokio runtime,
+//! drains the command channel, streams `UiEvent`s back over a plain
+//! mpsc channel, and wakes the UI thread per event. The UI never
+//! blocks on the worker and the worker never touches the UI's state.
+
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result};
+use rhema_core::EventSink;
+use rhema_core::output::Usage;
+use rhema_core::request::ThinkingEffort;
+use rhema_core::{Event, ModelProvider, Session};
+use rhema_host_agent::{HostAgent, HostAgentConfig};
+use rhema_provider::Pricing;
+use rhema_provider_registry as registry;
+
+use crate::config::{self, Cfg};
+use crate::state::{BackendInfo, Cmd, UiEvent, wake};
+
+/// The worker thread's whole state.
+pub struct Worker {
+    cfg: Cfg,
+    home: rhema_config::Home,
+    cmds: std::sync::mpsc::Receiver<Cmd>,
+    events: Sender<UiEvent>,
+    waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+    checkpoint: Option<PathBuf>,
+    sessions_base: PathBuf,
+    agent: Option<HostAgent>,
+    provider: Option<Arc<dyn ModelProvider>>,
+    listing: Option<Arc<dyn rhema_provider::ModelListing>>,
+    pricing: Option<Pricing>,
+    context_window: Option<u64>,
+    reasoning_levels: Vec<ThinkingEffort>,
+    vision: Option<bool>,
+    catalog_cards: Vec<rhema_provider::ModelCard>,
+    model: String,
+    thinking: ThinkingEffort,
+    approval: Arc<ApprovalGate>,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    queued: Vec<String>,
+    busy: bool,
+}
+
+/// The approval gate: the desktop's counterpart of the TUI's
+/// AllowAll, with an opt-in ask policy. The hook runs on the turn
+/// task; it sends the request and parks on a std channel, the UI
+/// answers from a button. The UI only ever drains with try_recv and
+/// sends answers from handlers, so the round-trip is deadlock-free
+/// (the invariants rhema-code's own bridge doc spells out).
+pub struct ApprovalGate {
+    /// `true` while the session asks per gated call.
+    pub ask: std::sync::atomic::AtomicBool,
+    /// Commands approved for the rest of the session.
+    pub allowed: Mutex<std::collections::HashSet<String>>,
+    /// Where requests go; installed once at boot.
+    events: Mutex<Option<Sender<UiEvent>>>,
+    /// The UI frame waker, so a request arriving while the window idles
+    /// still produces a frame.
+    waker: Mutex<Option<Arc<Mutex<Option<rune::runtime::Waker>>>>>,
+}
+
+impl ApprovalGate {
+    fn new() -> Self {
+        Self {
+            ask: std::sync::atomic::AtomicBool::new(false),
+            allowed: Mutex::new(std::collections::HashSet::new()),
+            events: Mutex::new(None),
+            waker: Mutex::new(None),
+        }
+    }
+
+    fn install(&self, events: Sender<UiEvent>, waker: Arc<Mutex<Option<rune::runtime::Waker>>>) {
+        *self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(events);
+        *self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+    }
+
+    fn wake(&self) {
+        if let Some(waker) = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            wake(waker);
+        }
+    }
+}
+
+impl rhema_host_agent::Approval for ApprovalGate {
+    fn approve(&self, call: &rhema_core::ToolCall) -> bool {
+        if !self.ask.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        // The gate reads bash-shaped calls; other tools run ungated,
+        // the shell being the isolation boundary.
+        if call.name != "bash" {
+            return true;
+        }
+        let command = call
+            .args
+            .get("command")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_owned();
+        if command.is_empty() {
+            return true;
+        }
+        {
+            let allowed = self
+                .allowed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if allowed.contains(&command) {
+                return true;
+            }
+        }
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<bool>();
+        {
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(events) = events.as_ref() else {
+                return true;
+            };
+            // Unbounded send: cannot block, cannot fail while the UI lives.
+            if events
+                .send(UiEvent::Approval { command: command.clone(), answer: answer_tx })
+                .is_err()
+            {
+                // The UI is gone; fail open rather than hang the turn.
+                return true;
+            }
+        }
+        self.wake();
+        match answer_rx.recv() {
+            Ok(true) => true,
+            Ok(false) => false,
+            // The answerer dropped (window closed): decline, fail-safe.
+            Err(_) => false,
+        }
+    }
+}
+
+/// Starts the worker thread; returns the UI-side ends and the gate.
+pub fn start(
+    cfg: Cfg,
+    waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+) -> (
+    std::sync::mpsc::Sender<Cmd>,
+    std::sync::mpsc::Receiver<UiEvent>,
+    Arc<ApprovalGate>,
+) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
+    let gate = Arc::new(ApprovalGate::new());
+    let home = cfg.home.clone();
+    let sessions_base = config::sessions_base(&cfg.home);
+    let worker = Worker {
+        cmds: cmd_rx,
+        events: event_tx.clone(),
+        waker: waker.clone(),
+        checkpoint: None,
+        sessions_base,
+        agent: None,
+        provider: None,
+        listing: None,
+        pricing: None,
+        context_window: None,
+        reasoning_levels: Vec::new(),
+        vision: None,
+        catalog_cards: Vec::new(),
+        model: String::new(),
+        thinking: ThinkingEffort::Medium,
+        approval: gate.clone(),
+        cancel_flag: None,
+        queued: Vec::new(),
+        busy: false,
+        cfg,
+        home,
+    };
+    gate.install(event_tx, waker);
+    std::thread::Builder::new()
+        .name("rhema-agent".into())
+        .spawn(move || worker.run())
+        .expect("spawn the agent worker");
+    (cmd_tx, event_rx, gate)
+}
+
+impl Worker {
+    fn run(mut self) {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot start the async runtime: {err}"),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+                return;
+            }
+        };
+
+        // The backend resolves first; its failure is the onboarding state.
+        match self.resolve_backend() {
+            Ok(info) => {
+                let _ = self.events.send(UiEvent::BackendReady(info));
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+            }
+        }
+        self.refresh_sessions();
+        wake(&self.waker);
+
+        while let Ok(cmd) = self.cmds.recv() {
+            match cmd {
+                Cmd::Submit(prompt) => {
+                    self.queued.push(prompt);
+                    // Every queued prompt is its own turn, in order.
+                    while let Some(prompt) = self.next_prompt() {
+                        self.run_turn(&rt, prompt);
+                    }
+                }
+                Cmd::Cancel => {
+                    if let Some(cancel) = self.cancel_flag.clone() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Cmd::Resume(path) => self.resume(path),
+                Cmd::NewSession => self.new_session(),
+                Cmd::SetModel(model) => self.set_model(model),
+                Cmd::SetThinking(effort) => {
+                    self.thinking = effort;
+                    self.rebuild_in_place();
+                }
+                Cmd::FetchCatalog => self.fetch_catalog(&rt),
+                Cmd::RebuildBackend => {
+                    self.queued.clear();
+                    match self.resolve_backend() {
+                        Ok(info) => {
+                            let _ = self.events.send(UiEvent::BackendReady(info));
+                        }
+                        Err(err) => {
+                            let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                        }
+                    }
+                    self.refresh_sessions();
+                }
+                Cmd::AllowAlways(command) => {
+                    self.approval
+                        .allowed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(command);
+                }
+            }
+            wake(&self.waker);
+        }
+    }
+
+    fn next_prompt(&mut self) -> Option<String> {
+        if self.busy {
+            return None;
+        }
+        if self.agent.is_none() && self.build_agent(None).is_err() {
+            let err = "no usable provider; open Settings → Providers".to_owned();
+            let _ = self
+                .events
+                .send(UiEvent::Notice(err, crate::state::NoticeKind::Error));
+            self.queued.clear();
+            return None;
+        }
+        if self.queued.is_empty() {
+            None
+        } else {
+            Some(self.queued.remove(0))
+        }
+    }
+
+    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, prompt: String) {
+        self.busy = true;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        let _ = self.events.send(UiEvent::TurnStart);
+        let waker = self.waker.clone();
+        let events = self.events.clone();
+        let agent = self.agent.as_mut().expect("agent built before a turn");
+        let result = rt.block_on(async {
+            let mut sink = Sink {
+                events,
+                waker: waker.clone(),
+            };
+            agent.turn_with_cancel(prompt, &mut sink, cancel).await
+        });
+        self.busy = false;
+        self.cancel_flag = None;
+        let (ok, error) = match result {
+            Ok(_output) => (true, None),
+            Err(err) => (false, Some(format!("{err}"))),
+        };
+        let cost = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.session().cost_usd)
+            .unwrap_or(0.0);
+        // Durable before the UI learns of the finish.
+        self.save_session();
+        let _ = self.events.send(UiEvent::TurnDone { ok, error, cost });
+        self.refresh_sessions();
+        wake(&self.waker);
+    }
+
+    /// Resolves the profile's provider into a built backend and
+    /// rebuilds the agent over it.
+    fn resolve_backend(&mut self) -> Result<BackendInfo> {
+        let profile = self.cfg.profile();
+        let kind = config::profile_can_serve(&profile, Some(self.secrets().as_ref()))
+            .context("no provider with usable credentials; open Settings → Providers")?;
+        let key = profile.api_key(&kind, Some(self.secrets().as_ref()));
+        let llama_url = profile.llama_cpp_url();
+        let (base_url, api, upstream) = match profile.instance_for_provider(&kind) {
+            Some((_, instance)) => (
+                profile.instance_url(instance),
+                instance.api.as_ref().map(|api| api.as_str()),
+                instance.upstream.as_ref().and_then(|up| up.provider_object()),
+            ),
+            None => (None, None, None),
+        };
+        let model = profile.model.clone().unwrap_or_default();
+        let thinking = match profile.thinking_effort() {
+            ThinkingEffort::Default => ThinkingEffort::Medium,
+            other => other,
+        };
+        let built = registry::build(
+            &kind,
+            key.as_deref(),
+            Some(&llama_url),
+            base_url.as_deref(),
+            api,
+            upstream.as_ref(),
+        )
+        .context("cannot build the provider")?;
+        self.provider = Some(Arc::new(rhema_provider::Retrying::new(built.provider)));
+        self.listing = Some(built.listing);
+        self.model = model.clone();
+        self.thinking = thinking;
+        self.pricing = None;
+        self.context_window = None;
+        self.reasoning_levels = Vec::new();
+        self.vision = None;
+        self.catalog_cards.clear();
+        // Fresh knowledge, then the agent on top of it.
+        if let Some(listing) = self.listing.clone() {
+            let fetched = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|rt| rt.block_on(listing.list_models()).ok());
+            if let Some(cards) = fetched {
+                self.catalog_cards = cards.clone();
+                let card = cards.iter().find(|c| c.id == self.model).cloned();
+                if let Some(card) = card {
+                    self.context_window = card.input_token_limit;
+                    self.vision = card.supports_vision;
+                    self.reasoning_levels = card.reasoning_levels.clone();
+                    self.pricing = card.pricing;
+                }
+            }
+        }
+        self.build_agent(None)?;
+        self.allocate_checkpoint();
+        Ok(BackendInfo {
+            kind,
+            instance: profile.instance.clone(),
+            model: (!model.is_empty()).then_some(model),
+        })
+    }
+
+    fn secrets(&self) -> Arc<dyn rhema_config::secrets::SecretStore> {
+        self.home.secret_store()
+    }
+
+    /// Builds the agent over the current provider and model. `session`
+    /// replaces the fresh conversation when resuming.
+    fn build_agent(&mut self, session: Option<Session>) -> Result<()> {
+        let provider = self
+            .provider
+            .clone()
+            .context("no provider resolved; nothing to build the agent on")?;
+        let config = HostAgentConfig {
+            transcript: Some(rhema_transcript::TranscriptSettings::default()),
+            thinking: self.thinking,
+            reasoning_levels: self.reasoning_levels.clone(),
+            supports_vision: self.vision,
+            session_id: self.session_id(),
+            disabled_skills: self.cfg.doc.settings.skills_disabled.clone(),
+            ..HostAgentConfig::new(
+                provider,
+                self.model.clone(),
+                self.cfg.workspace.clone(),
+                self.approval.clone(),
+            )
+        };
+        self.agent = Some(match session {
+            Some(session) => HostAgent::from_session(config, session)
+                .context("cannot rebuild the agent over the resumed session")?,
+            None => HostAgent::new(config).context("cannot build the agent")?,
+        });
+        Ok(())
+    }
+
+    /// Rebuilds the agent over its current session (a settings change:
+    /// thinking, model). History, cost, and transcript carry over.
+    fn rebuild_in_place(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(agent) = self.agent.take() else { return };
+        let session = agent.session().clone();
+        if let Err(err) = self.build_agent(Some(session)) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("agent rebuild failed: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+        }
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.checkpoint
+            .as_ref()
+            .map(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .flatten()
+    }
+
+    /// Allocates the checkpoint path before the first turn, so a
+    /// session that speaks has a home and the sticky-routing id is
+    /// stable from the first request.
+    fn allocate_checkpoint(&mut self) {
+        if self.checkpoint.is_none() {
+            self.checkpoint = config::next_session_path(&self.sessions_base, &self.cfg.workspace).ok();
+        }
+    }
+
+    fn set_model(&mut self, model: String) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; the model switches after it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        self.model = model.clone();
+        if let Some(card) = self.catalog_cards.iter().find(|c| c.id == model).cloned() {
+            self.context_window = card.input_token_limit;
+            self.vision = card.supports_vision;
+            self.pricing = card.pricing;
+            if !card.reasoning_levels.is_empty() {
+                self.reasoning_levels = card.reasoning_levels.clone();
+            }
+        }
+        self.rebuild_in_place();
+        let _ = self.events.send(UiEvent::ModelChanged(model));
+        wake(&self.waker);
+    }
+
+    fn fetch_catalog(&mut self, rt: &tokio::runtime::Runtime) {
+        let Some(listing) = self.listing.clone() else {
+            let _ = self
+                .events
+                .send(UiEvent::CatalogFailed("no provider is logged in".into()));
+            wake(&self.waker);
+            return;
+        };
+        match rt.block_on(listing.list_models()) {
+            Ok(cards) => {
+                self.catalog_cards = cards.clone();
+                if let Some(card) = cards.iter().find(|c| c.id == self.model).cloned() {
+                    self.context_window = card.input_token_limit;
+                    self.vision = card.supports_vision;
+                    self.pricing = card.pricing;
+                }
+                let _ = self.events.send(UiEvent::Catalog(cards));
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::CatalogFailed(format!("{err}")));
+            }
+        }
+        wake(&self.waker);
+    }
+
+    fn refresh_sessions(&self) {
+        let active = self.checkpoint.clone();
+        let rows = config::list_sessions(&self.sessions_base)
+            .into_iter()
+            .map(|file| {
+                let active_here = active.as_ref().map(|mine| mine == &file.path).unwrap_or(false);
+                crate::state::SessionRow {
+                    path: file.path,
+                    title: file.title.unwrap_or_else(|| "Saved session".into()),
+                    saved_ms: file.saved_ms,
+                    active: active_here,
+                }
+            })
+            .collect();
+        let _ = self.events.send(UiEvent::Sessions(rows));
+    }
+
+    fn resume(&mut self, path: PathBuf) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; wait for it or cancel it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        match HostAgent::load_session_from(&path) {
+            Ok(session) => {
+                let cost = session.cost_usd;
+                let usage = last_usage_of(&session);
+                self.checkpoint = Some(path.clone());
+                match self.build_agent(Some(session)) {
+                    Ok(()) => {
+                        let rows = crate::transcript::rows_from_history(
+                            self.agent.as_ref().expect("built").session(),
+                        );
+                        let _ = self.events.send(UiEvent::SessionLoaded {
+                            rows,
+                            checkpoint: Some(path),
+                            cost,
+                            usage,
+                            model: (!self.model.is_empty()).then(|| self.model.clone()),
+                            thinking: self.thinking,
+                        });
+                        self.refresh_sessions();
+                    }
+                    Err(err) => {
+                        self.checkpoint = None;
+                        let _ = self.events.send(UiEvent::Notice(
+                            format!("resume failed: {err:#}"),
+                            crate::state::NoticeKind::Error,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot resume {}: {err}", path.display()),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+    }
+
+    fn new_session(&mut self) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; wait for it or cancel it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        self.checkpoint = None;
+        if self.provider.is_some() {
+            self.allocate_checkpoint();
+            if let Err(err) = self.build_agent(None) {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("{err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+        let _ = self.events.send(UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: self.checkpoint.clone(),
+            cost: 0.0,
+            usage: None,
+            model: (!self.model.is_empty()).then(|| self.model.clone()),
+            thinking: self.thinking,
+        });
+        self.refresh_sessions();
+    }
+
+    fn save_session(&mut self) {
+        self.allocate_checkpoint();
+        let Some(path) = self.checkpoint.clone() else { return };
+        let Some(agent) = self.agent.as_ref() else { return };
+        if agent.session().history.is_empty() {
+            return;
+        }
+        let _ = agent.save_session_to(&path);
+    }
+}
+
+/// The turn's event sink: forwards every engine event to the UI and
+/// wakes its frame loop.
+struct Sink {
+    events: Sender<UiEvent>,
+    waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+}
+
+impl EventSink for Sink {
+    fn emit(&mut self, event: Event<'_>) {
+        let ui = match event {
+            Event::StepStart { iteration } => UiEvent::StepStart { iteration },
+            Event::ThinkingDelta(text) => UiEvent::ThinkingDelta(text.to_owned()),
+            Event::TextDelta(text) => UiEvent::TextDelta(text.to_owned()),
+            Event::ToolCallStart { id, name } => UiEvent::ToolCallStart {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            },
+            Event::ToolCallArgsDelta { id, delta } => UiEvent::ToolCallArgsDelta {
+                id: id.to_owned(),
+                delta: delta.to_owned(),
+            },
+            Event::ToolOutputDelta { id, chunk } => UiEvent::ToolOutputDelta {
+                id: id.to_owned(),
+                chunk: chunk.to_owned(),
+            },
+            Event::ToolStatus { id, status } => UiEvent::ToolStatusNote {
+                id: id.to_owned(),
+                note: format!("{status:?}"),
+            },
+            Event::ToolResult { id, content, is_error, code } => UiEvent::ToolResult {
+                id: id.to_owned(),
+                content: content.to_owned(),
+                is_error,
+                code,
+            },
+            Event::Usage(usage) => UiEvent::Usage(usage),
+            Event::RetryWait { error, delay, attempt, total } => UiEvent::RetryWait {
+                error: error.to_owned(),
+                delay_ms: delay.as_millis() as u64,
+                attempt,
+                total,
+            },
+            Event::StepEnd { usage, .. } => UiEvent::StepEnd { usage },
+            _ => return,
+        };
+        let _ = self.events.send(ui);
+        wake(&self.waker);
+    }
+}
+
+fn last_usage_of(session: &Session) -> Option<Usage> {
+    let stats = session.usage_stats.as_object()?;
+    let last = stats.get("last_turn")?;
+    serde_json::from_value(last.clone()).ok()
+}

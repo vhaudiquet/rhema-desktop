@@ -1,0 +1,70 @@
+# Rhema Desktop
+
+Rhema Code as a desktop app. The same agent, config, and sessions as
+the `rhema` terminal, drawn by the Rune UI framework (Rust, GPU
+rendered) instead of a terminal grid.
+
+## What works
+
+- **Turns** stream live: assistant text renders as markdown with
+  highlighted code blocks, bash calls render as `$ command` rows with
+  their exit code, and a spinner strip shows the thinking phase with
+  the reasoning tail. Esc cancels the running turn.
+- **Sessions** save to the same cache rhema-code uses
+  (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
+  resumes in the terminal and the other way around. The sidebar lists
+  every saved session; click to resume.
+- **Providers** come from the shared config
+  (`~/.config/rhema/config.yaml`) and its encrypted secret store. The
+  settings sheet adds a provider (name, kind, API key), switches the
+  active one, and rebuilds the backend without a restart. Twelve kinds
+  are supported, from Anthropic and OpenAI to a local llama.cpp server.
+- **Models** list from the live catalog of the logged-in provider.
+  Click a row to switch; pricing, context window, and the vision
+  verdict follow the card.
+- **Skills** load from the same four tiers as the terminal (workspace,
+  config dir, `.agents` dirs). A trigger match reads its own SKILL.md
+  through bash, exactly as rhema-code does.
+- **Approvals** are off by default (the terminal's own default: the
+  sandbox is the boundary). The Agent settings page turns on a gate
+  that asks before every bash call, with an "Always" answer that
+  approves the command for the rest of the session.
+- **Appearance** switches between the Jadeite dark and light themes,
+  the terminal's palette, ported color for color.
+
+## Running
+
+    cargo run --release
+
+The workspace is the current directory; pass a path to open another
+one:
+
+    cargo run --release -- ~/Documents/prjs/some-project
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| enter | send the prompt |
+| shift+enter | newline in the composer |
+| esc | cancel the running turn, deny the pending approval |
+| ctrl+n | new conversation |
+| ctrl+b | toggle the session sidebar |
+| ctrl+, | open settings |
+
+## Layout
+
+The agent runs on a worker thread that owns the `HostAgent` and a
+tokio runtime. It drains a command channel (`Cmd`) and streams `UiEvent`s
+back over an unbounded mpsc channel, waking the UI thread per event;
+the UI polls the channel at the start of every frame and never blocks
+on the worker. The approval gate follows the same rule: the hook parks
+on a std channel while the UI answers from a button, the pairing
+rhema-code's own bridge doc spells out.
+
+## Status
+
+Early. Session resume, provider management, catalogs, streaming, the
+approval gate, and both themes work. Subagents, MCP servers, sandboxes,
+and background shells are not wired yet; the config's MCP and sandbox
+sections are carried through untouched.

@@ -1,0 +1,470 @@
+//! Rhema Desktop: rhema-code's agent in a Rune window. Boots the
+//! shared config, starts the agent worker thread, and runs the UI.
+
+#![forbid(unsafe_code)]
+
+mod agent;
+mod config;
+mod icons;
+mod palette;
+mod settings;
+mod state;
+mod transcript;
+mod view;
+
+use std::sync::Arc;
+use std::sync::Mutex;
+
+use rune::{AppSpec, Key, KeyEvent, Tx};
+
+use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, ModelRow, Notice, NoticeKind, Row, ToolRow, UiEvent};
+
+fn main() {
+    let workspace = rune::extra_args()
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+    let workspace = workspace
+        .canonicalize()
+        .unwrap_or(workspace);
+
+    let cfg = match config::Cfg::boot(&workspace) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("rhema-desktop: {err:#}");
+            std::process::exit(1);
+        }
+    };
+    let prefs = config::load_prefs(&cfg.home);
+
+    let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
+    let (cmds, events, gate) = agent::start(cfg.clone(), waker.clone());
+
+    let sessions = config::list_sessions(&config::sessions_base(&cfg.home))
+        .into_iter()
+        .map(|file| state::SessionRow {
+            path: file.path,
+            title: file.title.unwrap_or_else(|| "Saved session".into()),
+            saved_ms: file.saved_ms,
+            active: false,
+        })
+        .collect();
+
+    // The headless test hook: a prompt submitted a moment after boot,
+    // so a real turn can be watched end to end.
+    let test_prompt = std::env::var("RHEMA_DESKTOP_PROMPT").ok().filter(|p| !p.is_empty());
+    let test_cmds = cmds.clone();
+    if let Some(prompt) = test_prompt {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5_000));
+            test_cmds.send(Cmd::Submit(prompt)).ok();
+        });
+    }
+
+    let state = App {
+        events,
+        cmds,
+        waker,
+        cfg: cfg.clone(),
+        backend: None,
+        catalog: CatalogState::Idle,
+        notices: Vec::new(),
+        rows: Vec::new(),
+        live: None,
+        running: false,
+        cancel: None,
+        thinking: cfg.profile().thinking_effort(),
+        cost: 0.0,
+        last_usage: None,
+        context_window: None,
+        checkpoint: None,
+        sessions,
+        loading_session: false,
+        sidebar_open: prefs.sidebar_open.unwrap_or(true),
+        appearance: prefs.appearance.unwrap_or(palette::Appearance::Dark),
+        composer: rune::TextEdit::default(),
+        settings_open: false,
+        settings: state::SettingsUi::default(),
+        picker: state::ModelPicker::default(),
+        pending_approval: None,
+        prefs,
+        gate,
+        window_title: None,
+    };
+
+    let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view::view);
+    spec.min_size = Some((760.0, 520.0));
+    spec.setup = Some(setup);
+    spec.poll = Some(poll);
+    spec.on_key = Some(on_key);
+    spec.scenes = &[
+        ("settings", |s: &mut App| {
+            s.settings_open = true;
+        }),
+        ("resume", |s: &mut App| {
+            // The newest saved session, whenever one exists.
+            if let Some(session) = s.sessions.first() {
+                s.cmds
+                    .send(Cmd::Resume(session.path.clone()))
+                    .ok();
+            }
+        }),
+        ("light", |s: &mut App| {
+            s.appearance = palette::Appearance::Light;
+        }),
+        ("onboard", |s: &mut App| {
+            s.backend = None;
+        }),
+        ("demo", demo_rows),
+        ("running", |s: &mut App| {
+            demo_rows(s);
+            s.running = true;
+            s.live = Some(LiveTurn {
+                text: String::new(),
+                thinking_raw: String::new(),
+                thinking_tail: "skimming the parser module for the flaky retry path".into(),
+                started_ms: now_ms().saturating_sub(7_000),
+                phase: LivePhase::Thinking,
+            });
+        }),
+        ("approval", |s: &mut App| {
+            demo_rows(s);
+            let (tx, _rx) = std::sync::mpsc::channel::<bool>();
+            s.pending_approval = Some(state::PendingApproval {
+                command: "cargo test -p parser -- --ignored".into(),
+                answer: tx,
+            });
+        }),
+    ];
+
+    let app = rune::App::new_with(spec, move || state);
+    let app = app
+        .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
+        .chrome(rune::Chrome {
+            full_size_content: true,
+            traffic_lights: None,
+            drag_regions: true,
+        });
+    app.run();
+}
+
+/// The demo scene: a believable transcript for headless snapshots.
+fn demo_rows(s: &mut App) {
+    use rhema_core::output::Usage;
+    s.backend = Some(state::BackendInfo {
+        kind: "mistral".into(),
+        instance: Some("personal".into()),
+        model: Some("glm-5.3-flash".into()),
+    });
+    s.rows = vec![
+        Row::Meta("resumed \u{b7} 12 messages \u{b7} 3 turns".into()),
+        Row::User("The parser test flakes on CI about one run in five. Find it and fix it.".into()),
+        Row::Assistant {
+            text: "Looking at the retry ladder first, then the test itself.".into(),
+            streaming: false,
+        },
+        Row::Tool(ToolRow {
+            id: "t1".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo test -p parser -- --nocapture"}"#.into(),
+            output: "running 12 tests\ntest parser::tests::greedy_match ... FAILED\n\nfailures: greedy_match asserted Some(3) == None".into(),
+            output_lines: 4,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::Assistant {
+            text: "The greedy matcher re-enters the retry ladder while the ladder is still counting down, so a slow CI runner lands on the stale attempt. The fix is to hold the ladder's attempt counter across the re-entry:\n\n```rust\nfn enter(&mut self, attempt: u32) {\n    self.attempt = attempt.max(self.attempt);\n}\n```\n\nOne line, and the counter never goes backwards.".into(),
+            streaming: false,
+        },
+        Row::Tool(ToolRow {
+            id: "t2".into(),
+            name: "bash".into(),
+            args: r#"{"command":"cargo test -p parser"}"#.into(),
+            output: "running 12 tests\n...\ntest result: ok. 12 passed; 0 failed".into(),
+            output_lines: 3,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::User("Ship it.".into()),
+        Row::Assistant {
+            text: "Committed as `parser: hold the retry attempt across re-entry` \u{2014} the flake was the stale attempt, the fix one line.".into(),
+            streaming: false,
+        },
+    ];
+    s.cost = 0.0134;
+    s.last_usage = Some(Usage {
+        input_tokens: 14_233,
+        output_tokens: 1_216,
+        cached_input_tokens: 9_122,
+        cost_usd: Some(0.0134),
+    });
+    s.context_window = Some(1_000_000);
+}
+
+/// The startup hook: installs the frame waker and flushes whatever the
+/// worker already queued.
+fn setup(s: &mut App, waker: rune::runtime::Waker) {
+    *s.waker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+    waker();
+}
+
+/// Drains the worker's event feed before every frame's input routes.
+fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    while let Ok(event) = s.events.try_recv() {
+        apply_event(s, event);
+        changed = true;
+    }
+    // The window title reads like the TUI's terminal title: mark, then
+    // the workspace folder the footer spells.
+    let title = view::window_title(&s.cfg.workspace, &s.cfg.home.home);
+    if s.window_title.as_deref() != Some(title.as_str()) {
+        tx.set_title(title.clone());
+        s.window_title = Some(title);
+        changed = true;
+    }
+    changed
+}
+
+fn apply_event(s: &mut App, event: UiEvent) {
+    match event {
+        UiEvent::TurnStart => {
+            if let Some(live) = s.live.take() {
+                finish_live_text(s, live);
+            }
+            s.live = Some(LiveTurn {
+                started_ms: now_ms(),
+                phase: LivePhase::Thinking,
+                ..LiveTurn::default()
+            });
+            s.running = true;
+        }
+        UiEvent::StepStart { iteration: _ } => {
+            if let Some(live) = s.live.as_mut() {
+                live.phase = LivePhase::Thinking;
+            }
+        }
+        UiEvent::ThinkingDelta(text) => {
+            if let Some(live) = s.live.as_mut() {
+                live.thinking_raw.push_str(&text);
+                let tail = live
+                    .thinking_raw
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .rev()
+                    .take(140)
+                    .collect::<String>();
+                live.thinking_tail = tail.chars().rev().collect();
+            }
+        }
+        UiEvent::TextDelta(text) => {
+            if let Some(live) = s.live.as_mut() {
+                live.text.push_str(&text);
+            }
+        }
+        UiEvent::ToolCallStart { id, name } => {
+            if let Some(mut live) = s.live.take() {
+                finish_live_text(s, std::mem::take(&mut live));
+                s.live = Some(live);
+            }
+            s.rows.push(Row::Tool(ToolRow {
+                id,
+                name,
+                args: String::new(),
+                output: String::new(),
+                output_lines: 0,
+                exit: None,
+                error: false,
+                running: true,
+                expanded: false,
+            }));
+            if let Some(live) = s.live.as_mut() {
+                live.phase = LivePhase::Running;
+            }
+        }
+        UiEvent::ToolCallArgsDelta { id, delta } => {
+            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                tool.args.push_str(&delta);
+            }
+        }
+        UiEvent::ToolOutputDelta { id, chunk } => {
+            let lines = chunk.lines().count();
+            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                tool.output.push_str(&chunk);
+                tool.output_lines += lines.max(1);
+                // The running tail stays bounded.
+                if tool.output.lines().count() > 60 {
+                    let keep: Vec<&str> = tool.output.lines().skip(tool.output.lines().count() - 60).collect();
+                    tool.output = keep.join("\n");
+                }
+            }
+        }
+        UiEvent::ToolStatusNote { id: _, note: _ } => {}
+        UiEvent::ToolResult { id, content, is_error, code } => {
+            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                tool.output = content;
+                tool.output_lines = tool.output.lines().count();
+                tool.error = is_error;
+                tool.exit = code;
+                tool.running = false;
+            }
+        }
+        UiEvent::Usage(usage) => {
+            s.last_usage = Some(usage);
+        }
+        UiEvent::RetryWait { error, delay_ms, attempt, total } => {
+            if let Some(live) = s.live.as_mut() {
+                live.phase = LivePhase::Retrying {
+                    error,
+                    attempt,
+                    total,
+                    deadline_ms: now_ms() + delay_ms,
+                };
+            }
+        }
+        UiEvent::StepEnd { usage } => {
+            s.last_usage = Some(usage);
+            if let Some(mut live) = s.live.take() {
+                finish_live_text(s, std::mem::take(&mut live));
+                live.phase = LivePhase::Thinking;
+                s.live = Some(live);
+            }
+        }
+        UiEvent::TurnDone { ok, error, cost } => {
+            s.running = false;
+            s.cancel = None;
+            if let Some(live) = s.live.take() {
+                finish_live_text(s, live);
+            }
+            s.cost = cost;
+            match error {
+                Some(err) => s.rows.push(Row::TurnError(err)),
+                None if ok => {}
+                None => {}
+            }
+        }
+        UiEvent::Catalog(cards) => {
+            let current = s.model().map(str::to_owned);
+            s.catalog = CatalogState::Ready(
+                cards
+                    .into_iter()
+                    .map(|card| ModelRow {
+                        selected: current.as_deref() == Some(card.id.as_str()),
+                        card,
+                    })
+                    .collect(),
+            );
+        }
+        UiEvent::CatalogFailed(err) => {
+            s.catalog = CatalogState::Failed(err);
+        }
+        UiEvent::ModelChanged(model) => {
+            if let Some(backend) = s.backend.as_mut() {
+                backend.model = Some(model.clone());
+            }
+            if let CatalogState::Ready(rows) = &mut s.catalog {
+                for row in rows {
+                    row.selected = row.card.id == model;
+                }
+            }
+        }
+        UiEvent::Notice(text, kind) => {
+            s.notices.push(Notice { text: text.clone(), kind });
+            s.rows.push(Row::Meta(match kind {
+                NoticeKind::Error => format!("error · {text}"),
+                NoticeKind::Info => text,
+            }));
+            s.notices.truncate(8);
+        }
+        UiEvent::BackendReady(info) => {
+            s.backend = Some(info);
+            s.catalog = CatalogState::Idle;
+        }
+        UiEvent::BackendFailed(err) => {
+            s.backend = None;
+            s.notices.push(Notice { text: err.clone(), kind: NoticeKind::Error });
+            s.rows.push(Row::Meta(format!("error · {err}")));
+        }
+        UiEvent::SessionLoaded { rows, checkpoint, cost, usage, model, thinking } => {
+            s.rows = rows;
+            s.live = None;
+            s.running = false;
+            s.loading_session = false;
+            s.cost = cost;
+            s.last_usage = usage;
+            s.checkpoint = checkpoint;
+            s.thinking = thinking;
+            if let Some(model) = model {
+                if let Some(backend) = s.backend.as_mut() {
+                    backend.model = Some(model);
+                }
+            }
+        }
+        UiEvent::Sessions(rows) => {
+            s.sessions = rows;
+        }
+        UiEvent::Approval { command, answer } => {
+            s.pending_approval = Some(state::PendingApproval { command, answer });
+        }
+    }
+}
+
+/// Folds the live turn's streamed text into a settled assistant row.
+fn finish_live_text(s: &mut App, live: LiveTurn) {
+    if !live.text.trim().is_empty() {
+        s.rows.push(Row::Assistant { text: live.text, streaming: false });
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Global keys: esc cancels a running turn, Ctrl+N a new conversation,
+/// Ctrl+, opens settings, Ctrl+B the sidebar.
+fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Escape if s.pending_approval.is_some() => {
+            if let Some(pending) = s.pending_approval.take() {
+                let _ = pending.answer.send(false);
+            }
+            true
+        }
+        Key::Escape if s.running => {
+            if let Some(cancel) = s.cancel.clone() {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            s.cmds.send(Cmd::Cancel).ok();
+            true
+        }
+        Key::Command('n') => {
+            s.cmds.send(Cmd::NewSession).ok();
+            true
+        }
+        Key::Command(',') => {
+            s.settings_open = !s.settings_open;
+            true
+        }
+        Key::Command('b') => {
+            s.sidebar_open = !s.sidebar_open;
+            let mut prefs = s.prefs.clone();
+            prefs.sidebar_open = Some(s.sidebar_open);
+            config::save_prefs(&s.cfg.home, &prefs);
+            true
+        }
+        _ => false,
+    }
+}

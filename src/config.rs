@@ -1,0 +1,359 @@
+//! The config layer: the rhema config document, the profile a
+//! workspace runs under, provider instance CRUD, the saved-session
+//! cache, and the desktop's own tiny preference file.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use rhema_config::SettingsDocument;
+use rhema_config::Home;
+use rhema_config::ProviderInstance;
+use rhema_config::Profile;
+
+use crate::palette::Appearance;
+
+/// The config the app runs under: the discovered home, the loaded
+/// document, the profile name this workspace resolves to.
+#[derive(Clone)]
+pub struct Cfg {
+    pub home: Home,
+    pub doc: SettingsDocument,
+    pub profile_name: String,
+    pub workspace: PathBuf,
+}
+
+impl Cfg {
+    /// Boots the config: discovers the home, loads the document,
+    /// migrates literal keys into the secret store, and picks the
+    /// profile this workspace last used (the default profile when none
+    /// can serve, the TUI's own startup order).
+    pub fn boot(workspace: &Path) -> Result<Self> {
+        let home = Home::discover().context("cannot discover the rhema config home")?;
+        let mut doc = SettingsDocument::load().context("cannot read the rhema config")?;
+        let secrets = home.secret_store();
+        doc.settings.migrate_secrets(secrets.as_ref());
+        let profile_name = startup_profile(&doc, workspace, Some(secrets.as_ref()));
+        Ok(Cfg {
+            home,
+            doc,
+            profile_name,
+            workspace: workspace.to_path_buf(),
+        })
+    }
+
+    /// The profile this session runs under.
+    pub fn profile(&self) -> Profile {
+        self.doc.settings.effective(Some(&self.profile_name))
+    }
+
+    /// Persists the document (the whole file, other consumers' keys
+    /// carried through `rest`).
+    pub fn save(&self) -> Result<()> {
+        SettingsDocument::save_to(&self.home.config_file(), &self.doc)
+            .context("cannot save the rhema config")
+    }
+
+    /// The logged-in provider instances of the running profile, with
+    /// which one is active.
+    pub fn instance_rows(&self) -> Vec<crate::state::InstanceRow> {
+        let profile = self.profile();
+        let active_instance = profile.instance.clone();
+        let active_kind = profile.provider.clone();
+        profile
+            .instances
+            .iter()
+            .map(|(name, instance)| crate::state::InstanceRow {
+                name: name.clone(),
+                kind: instance.provider.clone(),
+                has_key: instance.secret_ref.is_some() || instance.api_key.is_some(),
+                active: active_instance.as_deref() == Some(name.as_str())
+                    || (active_instance.is_none()
+                        && active_kind.as_deref() == Some(instance.provider.as_str())),
+            })
+            .collect()
+    }
+
+    /// Adds a provider instance: names it, stores the key in the
+    /// secret store, makes it the profile's active provider.
+    pub fn add_instance(&mut self, name: &str, kind: &str, key: &str, base_url: &str) -> Result<()> {
+        let secrets = self.home.secret_store();
+        let mut instance = ProviderInstance {
+            provider: kind.to_owned(),
+            api_key: None,
+            secret_ref: None,
+            base_url: (!base_url.trim().is_empty()).then(|| base_url.trim().to_owned()),
+            api: None,
+            upstream: None,
+        };
+        // The key goes into the encrypted store when one is given; the
+        // llama-cpp kind needs none.
+        if !key.trim().is_empty() {
+            let id = rhema_config::secrets::fresh_id();
+            secrets
+                .set(&id, key.trim())
+                .context("cannot store the API key in the secret store")?;
+            instance.secret_ref = Some(id);
+        }
+        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
+            profile.instances.insert(name.to_owned(), instance);
+            profile.provider = Some(kind.to_owned());
+            profile.instance = Some(name.to_owned());
+        });
+        self.save()
+    }
+
+    /// Removes an instance from the running profile; clears its secret.
+    pub fn remove_instance(&mut self, name: &str) -> Result<()> {
+        let secrets = self.home.secret_store();
+        let mut profile = self.profile();
+        if let Some(instance) = profile.remove_instance(name) {
+            if let Some(secret_ref) = &instance.secret_ref {
+                let _ = secrets.delete(secret_ref);
+            }
+        }
+        self.doc.settings.set_for_profile(Some(&self.profile_name), |stored| {
+            *stored = profile.clone();
+        });
+        self.save()
+    }
+
+    /// Makes `name` the active provider instance.
+    pub fn activate_instance(&mut self, name: &str) -> Result<()> {
+        let kind = self.profile().instances.get(name).map(|i| i.provider.clone());
+        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
+            profile.instance = Some(name.to_owned());
+            if let Some(kind) = kind.clone() {
+                profile.provider = Some(kind);
+            }
+        });
+        self.save()
+    }
+
+    /// Sets the profile's model.
+    pub fn set_model(&mut self, model: &str) -> Result<()> {
+        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
+            profile.model = Some(model.to_owned());
+        });
+        self.save()
+    }
+
+    /// Sets the profile's thinking effort name.
+    pub fn set_thinking(&mut self, name: &str) -> Result<()> {
+        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
+            profile.thinking = Some(name.to_owned());
+        });
+        self.save()
+    }
+}
+
+/// The profile `workspace` last served a turn under: the
+/// `last_profile_by_workspace` key the reference terminal writes, its
+/// nearest recorded ancestor inheriting, a subfolder's own record
+/// winning over the ancestor's.
+fn last_profile_in(doc: &SettingsDocument, workspace: &Path) -> Option<String> {
+    let map: serde_json::Map<String, serde_json::Value> = doc
+        .rest
+        .get("last_profile_by_workspace")
+        .and_then(|v| v.as_object().cloned())?;
+    workspace
+        .ancestors()
+        .filter(|path| !path.as_os_str().is_empty())
+        .find_map(|path| {
+            map.get(path.to_string_lossy().as_ref())
+                .and_then(|v| v.as_str().map(str::to_owned))
+        })
+}
+
+/// The profile this workspace runs under: the workspace's last-used
+/// profile when it can serve turns, else the default profile when it
+/// can, else the first profile that can, else the default name (whose
+/// missing credentials open the onboarding). The TUI's own rule.
+fn startup_profile(
+    doc: &SettingsDocument,
+    workspace: &Path,
+    secrets: Option<&dyn rhema_config::secrets::SecretStore>,
+) -> String {
+    let ready = |name: &str| {
+        doc.settings
+            .profiles
+            .get(name)
+            .map(|profile| profile_can_serve(profile, secrets).is_some())
+            .unwrap_or(false)
+    };
+    if let Some(last) = last_profile_in(doc, workspace).filter(|n| ready(n)) {
+        return last;
+    }
+    if ready(rhema_config::DEFAULT_PROFILE) {
+        return rhema_config::DEFAULT_PROFILE.to_owned();
+    }
+    doc.settings
+        .profiles
+        .keys()
+        .find(|name| ready(name))
+        .cloned()
+        .unwrap_or_else(|| rhema_config::DEFAULT_PROFILE.to_owned())
+}
+
+/// Whether a profile can serve a turn, and with which kind: the
+/// provider kind with a resolvable credential. Mirrors the TUI's
+/// `Backend::from_profile`.
+pub fn profile_can_serve(
+    profile: &Profile,
+    secrets: Option<&dyn rhema_config::secrets::SecretStore>,
+) -> Option<String> {
+    let kind = profile.provider_name()?;
+    match kind.as_str() {
+        // The server-backed kind needs no key; its URL is the profile's
+        // or the default.
+        "llama-cpp" => Some(kind),
+        _ => {
+            profile.api_key(&kind, secrets)?;
+            Some(kind)
+        }
+    }
+}
+
+/// The saved-sessions base: the TUI's own cache
+/// (`$XDG_CACHE_HOME/rhema/sessions`), so a session saved here resumes
+/// there and the other way around.
+pub fn sessions_base(home: &Home) -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
+        if !dir.trim().is_empty() {
+            return Path::new(&dir).join("rhema").join("sessions");
+        }
+    }
+    rhema_config::user_home()
+        .map(|user| user.join(".cache").join("rhema").join("sessions"))
+        .unwrap_or_else(|_| home.config.join("sessions"))
+}
+
+/// A saved session's on-disk facts.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct SavedSessionFile {
+    pub path: PathBuf,
+    pub saved_ms: u64,
+    pub title: Option<String>,
+    pub workspace: Option<PathBuf>,
+}
+
+/// Lists the saved sessions, newest first. The store scopes files
+/// under per-workspace directories (`FileStore::scoped`), so both
+/// levels are read; the file format is the engine's `Session` JSON and
+/// the title rides the first user message.
+pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
+    let mut out = Vec::new();
+    let Ok(workspaces) = std::fs::read_dir(base) else {
+        return out;
+    };
+    for workspace in workspaces.flatten() {
+        let Ok(files) = std::fs::read_dir(workspace.path()) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let saved_ms = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_millis() as u64)
+                .unwrap_or(0);
+            let title = read_title(&path);
+            out.push(SavedSessionFile {
+                path,
+                saved_ms,
+                title,
+                workspace: None,
+            });
+        }
+    }
+    out.sort_by_key(|file| std::cmp::Reverse(file.saved_ms));
+    out
+}
+
+/// Reads a saved session's first user prompt for the picker row.
+fn read_title(path: &Path) -> Option<String> {
+    let raw = std::fs::read(path).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let history = value.get("history")?.as_array()?;
+    for message in history {
+        if message.get("role").and_then(|r| r.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(blocks) = message.get("content").and_then(|c| c.as_array()) else {
+            continue;
+        };
+        for block in blocks {
+            // Text blocks ride as plain strings; anything else is a
+            // tool block, not a prompt.
+            let text = block.as_str().map(str::to_owned).or_else(|| {
+                block
+                    .get("Text")
+                    .and_then(|t| t.as_str())
+                    .map(str::to_owned)
+            });
+            if let Some(text) = text {
+                let line = text.lines().next().unwrap_or("").trim();
+                if !line.is_empty() {
+                    return Some(if line.chars().count() > 44 {
+                        format!("{}…", line.chars().take(44).collect::<String>())
+                    } else {
+                        line.to_owned()
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The desktop's own preferences, beside the shared config: things the
+/// terminal has no use for.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct Prefs {
+    #[serde(default)]
+    pub appearance: Option<Appearance>,
+    #[serde(default)]
+    pub sidebar_open: Option<bool>,
+    #[serde(default)]
+    pub window_size: Option<(f32, f32)>,
+}
+
+/// Reads the prefs file; missing or unreadable is default.
+pub fn load_prefs(home: &Home) -> Prefs {
+    let path = prefs_file(home);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Persists the prefs; best effort.
+pub fn save_prefs(home: &Home, prefs: &Prefs) {
+    let path = prefs_file(home);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn prefs_file(home: &Home) -> PathBuf {
+    home.config.join("desktop.json")
+}
+
+/// Allocates the next session checkpoint path for a workspace, the
+/// store's own id scheme.
+pub fn next_session_path(base: &Path, workspace: &Path) -> Result<PathBuf> {
+    let store = rhema_session_store_file::FileStore::scoped(base, workspace);
+    let id = store
+        .next_id()
+        .map_err(|err| anyhow::anyhow!("cannot allocate a session id: {err}"))?;
+    Ok(store.path_for(&id))
+}
+
