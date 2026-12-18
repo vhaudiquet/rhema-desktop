@@ -54,13 +54,6 @@ fn rail(s: &App, t: &Theme) -> El {
         .px(space::S2)
         .gap(2.0)
         .fill(t.surface);
-    rail = rail.child(
-        text("Settings")
-            .font(type_::SECTION)
-            .color(t.text3)
-            .px(space::S2)
-            .pb(space::S2),
-    );
     for section in SettingsSection::ALL {
         rail = rail.child(rail_row(s, t, *section));
     }

@@ -306,6 +306,8 @@ pub struct App {
     pub gate: Arc<crate::agent::ApprovalGate>,
     /// The window title as last set, so the poll only writes on change.
     pub window_title: Option<String>,
+    /// The composer took its startup focus once.
+    pub focused_once: bool,
 }
 
 /// The backend's UI-facing facts, resolved at boot and on provider changes.

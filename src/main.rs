@@ -91,6 +91,7 @@ fn main() {
         prefs,
         gate,
         window_title: None,
+        focused_once: false,
     };
 
     let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view::view);
@@ -126,6 +127,27 @@ fn main() {
                 thinking_tail: "skimming the parser module for the flaky retry path".into(),
                 started_ms: now_ms().saturating_sub(7_000),
                 phase: LivePhase::Thinking,
+            });
+        }),
+        ("settings-models", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Models;
+            s.catalog = CatalogState::Fetching;
+            let cmds = s.cmds.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(4_000));
+                cmds.send(Cmd::FetchCatalog).ok();
+            });
+        }),
+        ("picker", |s: &mut App| {
+            demo_rows(s);
+            s.picker.open = true;
+            s.catalog = CatalogState::Fetching;
+            let cmds = s.cmds.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(4_000));
+                cmds.send(Cmd::FetchCatalog).ok();
             });
         }),
         ("approval", |s: &mut App| {
@@ -221,6 +243,11 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     while let Ok(event) = s.events.try_recv() {
         apply_event(s, event);
         changed = true;
+    }
+    // The composer takes focus once, so the window opens ready to type.
+    if !s.focused_once {
+        s.focused_once = true;
+        tx.focus("composer-input", false);
     }
     // The window title reads like the TUI's terminal title: mark, then
     // the workspace folder the footer spells.
@@ -387,8 +414,16 @@ fn apply_event(s: &mut App, event: UiEvent) {
             s.notices.truncate(8);
         }
         UiEvent::BackendReady(info) => {
+            // A changed provider invalidates the catalog; a rebuild of
+            // the same one keeps it.
+            let changed = match &s.backend {
+                Some(current) => current.kind != info.kind || current.instance != info.instance,
+                None => true,
+            };
             s.backend = Some(info);
-            s.catalog = CatalogState::Idle;
+            if changed {
+                s.catalog = CatalogState::Idle;
+            }
         }
         UiEvent::BackendFailed(err) => {
             s.backend = None;

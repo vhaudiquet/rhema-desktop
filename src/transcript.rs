@@ -20,6 +20,9 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                 }
             }
             Role::Assistant => {
+                // Blocks render in content order: text before the call
+                // that follows it, so a mid-message call does not jump
+                // ahead of the words that led there.
                 let mut text = String::new();
                 for block in &message.content {
                     match block {
@@ -30,6 +33,12 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                             text.push_str(part);
                         }
                         Content::ToolCall(call) => {
+                            if !text.trim().is_empty() {
+                                rows.push(Row::Assistant {
+                                    text: std::mem::take(&mut text),
+                                    streaming: false,
+                                });
+                            }
                             rows.push(Row::Tool(ToolRow {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
@@ -111,4 +120,86 @@ fn first_text(message: &Message) -> Option<String> {
         }
     }
     (!out.trim().is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhema_core::message::Content;
+    use rhema_core::tool::{ToolCall, ToolResult};
+
+    fn session(history: Vec<Message>) -> Session {
+        Session {
+            history,
+            driver_state: serde_json::Value::Null,
+            cost_usd: 0.0,
+            usage_stats: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn a_session_reads_back_as_rows() {
+        let s = session(vec![
+            Message::text(Role::User, "fix the test"),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Content::Text("running it now".into()),
+                    Content::ToolCall(ToolCall {
+                        id: "t1".into(),
+                        name: "bash".into(),
+                        args: serde_json::json!({"command": "cargo test"}),
+                        provider_data: serde_json::Value::Null,
+                    }),
+                ],
+                annotations: Default::default(),
+            },
+            Message {
+                role: Role::Tool,
+                content: vec![Content::ToolResult(ToolResult {
+                    id: "t1".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    code: Some(0),
+                    images: Vec::new(),
+                })],
+                annotations: Default::default(),
+            },
+        ]);
+        let rows = rows_from_history(&s);
+        assert!(matches!(rows[0], Row::Meta(_)), "the resume note leads");
+        assert!(matches!(rows[1], Row::User(_)));
+        assert!(matches!(rows[2], Row::Assistant { .. }));
+        match &rows[3] {
+            Row::Tool(tool) => {
+                assert_eq!(tool.name, "bash");
+                assert_eq!(tool.output, "ok");
+                assert_eq!(tool.exit, Some(0));
+                assert!(!tool.running);
+            }
+            other => panic!("expected a tool row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_session_reads_back_as_no_rows() {
+        assert!(rows_from_history(&session(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn bash_args_read_as_their_command() {
+        let tool = crate::state::ToolRow {
+            id: "t".into(),
+            name: "bash".into(),
+            args: r#"{"command":"ls -la"}"#.into(),
+            output: String::new(),
+            output_lines: 0,
+            exit: None,
+            error: false,
+            running: false,
+            expanded: false,
+        };
+        assert_eq!(tool.pretty_args(), "ls -la");
+        assert_eq!(tool.label(), "ls -la");
+    }
 }

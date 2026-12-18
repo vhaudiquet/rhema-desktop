@@ -378,7 +378,7 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
 fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize) -> El {
     let _ = s;
     match row_data {
-        Row::User(prompt) => user_row(t, prompt),
+        Row::User(prompt) => user_row(t, prompt, index),
         Row::Assistant { text, .. } => col()
             .key(format!("assistant-{index}"))
             .w_full()
@@ -424,9 +424,9 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
     }
 }
 
-fn user_row(t: &Theme, prompt: &str) -> El {
+fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
     col()
-        .key("user-row")
+        .key(format!("user-{index}"))
         .w_full()
         .px(space::S3)
         .py(space::S2)
