@@ -47,6 +47,21 @@ fn main() {
     };
     let prefs = config::load_prefs(&cfg.home);
 
+    // The saved font choices seed the window: the body size through the
+    // capture preset (read once, at the runtime's creation), and the
+    // family through the spec's font slots (leaked: lives for the
+    // process, like every other spec string).
+    if let Some(px) = prefs.font_size {
+        std::env::set_var("RUNE_TEXT_SCALE", format!("{}", px / 13.0));
+    }
+    let sans: &'static str = Box::leak(
+        prefs
+            .font_family
+            .clone()
+            .unwrap_or_else(|| "Inter".into())
+            .into_boxed_str(),
+    );
+
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
     let (cmds, events, gate) = agent::start(cfg.clone(), waker.clone());
 
@@ -92,12 +107,17 @@ fn main() {
 
     let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view::view);
     spec.min_size = Some((760.0, 520.0));
+    spec.families = (sans, "ui-monospace");
     spec.setup = Some(setup);
     spec.poll = Some(poll);
     spec.on_key = Some(on_key);
     spec.scenes = &[
         ("settings", |s: &mut App| {
             s.settings_open = true;
+        }),
+        ("appearance", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Appearance;
         }),
         ("resume", |s: &mut App| {
             // The newest saved session, whenever one exists. Scenes run

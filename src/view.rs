@@ -53,6 +53,17 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     root(shell, overlays)
 }
 
+/// One decoded copy of the rhema mark, shared by every frame.
+fn logo() -> rune::Pixels {
+    static LOGO: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        let bytes = include_bytes!("../assets/logo.png");
+        let (w, h, rgba) = rune::image::png_rgba_bytes(bytes).expect("the bundled logo decodes");
+        rune::Pixels::from_rgba(w, h, rgba)
+    })
+    .clone()
+}
+
 fn theme_of(s: &App) -> Theme {
     match s.appearance {
         Appearance::Dark => palette::dark(),
@@ -335,25 +346,14 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
 fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
     let onboarding = s.backend.is_none();
     let mut parts: Vec<El> = Vec::new();
-    parts.push(
-        row()
-            .key("empty-mark")
-            .size(40.0, 40.0)
-            .center()
-            .radius(10.0)
-            .fill(t.accent)
-            .child(text("\u{3df}").font(type_::BODY).color(t.on_accent)),
-    );
+    parts.push(el().key("empty-mark").size(72.0, 72.0).pixels(&logo()));
     let project = s
         .cfg
         .workspace
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "your project".into());
-    let headline = TextStyle {
-        weight: 700.0,
-        ..type_::TITLE
-    };
+    let headline = TextStyle::new(22.0, 700.0);
     parts.push(
         text(if onboarding {
             "Welcome to Rhema.".to_owned()
@@ -363,16 +363,16 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
         .font(headline)
         .color(t.text),
     );
-    parts.push(
-        text(if onboarding {
-            "No provider is connected yet. Add one - an API key or a local server -\nand the session starts right away."
-        } else {
-            "The same agent as rhema-code: skills, bash, and your workspace.\nAsk for a change and it will make it."
-        })
-        .font(type_::BODY)
-        .color(t.text2)
-        .wrap(),
-    );
+    if onboarding {
+        parts.push(
+            text(
+                "No provider is connected yet. Add one - an API key or a local server -\nand the session starts right away.",
+            )
+            .font(type_::BODY)
+            .color(t.text2)
+            .wrap(),
+        );
+    }
     if onboarding {
         parts.push(
             el().key("onboarding-cta")

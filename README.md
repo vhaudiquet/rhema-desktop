@@ -43,7 +43,9 @@ rendered) instead of a terminal grid.
   that asks before every bash call, with an "Always" answer that
   approves the command for the rest of the session.
 - **Appearance** switches between the Jadeite dark and light themes,
-  the terminal's palette, ported color for color.
+  the terminal's palette, ported color for color. The font family
+  (Inter, the system face, or Georgia) switches live; the body size
+  (12-16 px) applies on restart.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
   of the titlebar (Rune's chrome insets); the full-screen menu bar
   push-down is honored too.

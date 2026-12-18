@@ -3,7 +3,7 @@
 //! Providers, Models, Agent, Appearance, About.
 
 use rune::tok::{radius, space, type_};
-use rune::{col, el, icon, row, text, Color, El};
+use rune::{col, el, icon, row, text, Color, El, Tx};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, Switch, TextField};
 
 use crate::icons;
@@ -609,7 +609,7 @@ fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
 
 // --- Appearance ----------------------------------------------------------
 
-fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
+fn appearance_pane(s: &App, t: &Theme, _k: &Kit) -> El {
     col()
         .key("appearance-pane")
         .w_full()
@@ -630,47 +630,32 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .border(1.0, t.border)
                 .child(text("Theme").font(type_::LABEL).color(t.text))
                 .child(rune::el().grow(1.0).min_w(0.0))
-                .child(
-                    row().gap(4.0).children(
-                        [Appearance::Dark, Appearance::Light]
-                            .into_iter()
-                            .map(|choice| {
-                                let selected = s.appearance == choice;
-                                el().key(format!("appearance-{choice:?}"))
-                                    .role("button")
-                                    .label(match choice {
-                                        Appearance::Dark => "Dark",
-                                        Appearance::Light => "Light",
-                                    })
-                                    .h(26.0)
-                                    .px(space::S2)
-                                    .center_y()
-                                    .radius(radius::SM)
-                                    .fill(if selected {
-                                        t.accent.alpha(0.18)
-                                    } else {
-                                        t.surface
-                                    })
-                                    .border(1.0, if selected { t.accent } else { t.border })
-                                    .on_press(move |s: &mut App| {
-                                        s.appearance = choice;
-                                        let mut prefs = s.prefs.clone();
-                                        prefs.appearance = Some(choice);
-                                        s.prefs = prefs.clone();
-                                        crate::config::save_prefs(&s.cfg.home, &prefs);
-                                    })
-                                    .child(
-                                        text(match choice {
-                                            Appearance::Dark => "Dark",
-                                            Appearance::Light => "Light",
-                                        })
-                                        .font(type_::LABEL)
-                                        .color(if selected { t.accent_text } else { t.text2 }),
-                                    )
-                            })
-                            .collect::<Vec<El>>(),
-                    ),
-                ),
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "appearance",
+                    &[("Dark", "dark"), ("Light", "light")],
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        let choice = if value == "dark" {
+                            Appearance::Dark
+                        } else {
+                            Appearance::Light
+                        };
+                        s.appearance = choice;
+                        let mut prefs = s.prefs.clone();
+                        prefs.appearance = Some(choice);
+                        s.prefs = prefs.clone();
+                        crate::config::save_prefs(&s.cfg.home, &prefs);
+                    },
+                    |s: &App, value| {
+                        s.appearance
+                            == if value == "dark" {
+                                Appearance::Dark
+                            } else {
+                                Appearance::Light
+                            }
+                    },
+                )),
         )
         .child(
             row()
@@ -684,24 +669,32 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(
                     col()
                         .gap(2.0)
-                        .child(text("Session sidebar").font(type_::LABEL).color(t.text))
+                        .child(text("Font family").font(type_::LABEL).color(t.text))
                         .child(
-                            text("The saved-sessions column on the window's left.")
+                            text("The app's text face; code stays monospace.")
                                 .font(type_::LABEL)
                                 .color(t.text3),
                         ),
                 )
                 .child(rune::el().grow(1.0).min_w(0.0))
-                .child(
-                    Switch::new(s.sidebar_open)
-                        .on_toggle(|s: &mut App| {
-                            s.sidebar_open = !s.sidebar_open;
-                            let mut prefs = s.prefs.clone();
-                            prefs.sidebar_open = Some(s.sidebar_open);
-                            crate::config::save_prefs(&s.cfg.home, &prefs);
-                        })
-                        .build(k),
-                ),
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "font-family",
+                    &[
+                        ("Inter", "Inter"),
+                        ("System", "system-ui"),
+                        ("Georgia", "Georgia"),
+                    ],
+                    |s: &mut App, tx: &mut Tx, value| {
+                        let mut prefs = s.prefs.clone();
+                        prefs.font_family = Some(value.to_owned());
+                        s.prefs = prefs.clone();
+                        crate::config::save_prefs(&s.cfg.home, &prefs);
+                        tx.set_font_families(value, "ui-monospace");
+                    },
+                    |s: &App, value| s.prefs.font_family.as_deref().unwrap_or("Inter") == value,
+                )),
         )
         .child(
             row()
@@ -715,31 +708,72 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(
                     col()
                         .gap(2.0)
-                        .child(text("Palette").font(type_::LABEL).color(t.text))
+                        .child(text("Font size").font(type_::LABEL).color(t.text))
                         .child(
-                            text("Jadeite \u{b7} the reference terminal's palette")
+                            text("Body text in px; the UI scales to match. Applies on restart.")
                                 .font(type_::LABEL)
                                 .color(t.text3),
                         ),
                 )
                 .child(rune::el().grow(1.0).min_w(0.0))
-                .child(
-                    row().gap(4.0).children(
-                        [t.accent, t.accent_text, t.ok, t.warn, t.error]
-                            .into_iter()
-                            .map(|color| {
-                                el().key("swatch")
-                                    .size(16.0, 16.0)
-                                    .radius(4.0)
-                                    .fill(color)
-                                    .size(16.0, 16.0)
-                                    .radius(4.0)
-                                    .fill(color)
-                            })
-                            .collect::<Vec<El>>(),
-                    ),
-                ),
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "font-size",
+                    &[
+                        ("12 px", "12"),
+                        ("13 px", "13"),
+                        ("14 px", "14"),
+                        ("16 px", "16"),
+                    ],
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        let mut prefs = s.prefs.clone();
+                        prefs.font_size = value.parse::<f32>().ok();
+                        s.prefs = prefs.clone();
+                        crate::config::save_prefs(&s.cfg.home, &prefs);
+                    },
+                    |s: &App, value| format!("{}", s.prefs.font_size.unwrap_or(13.0)) == value,
+                )),
         )
+}
+
+/// One row of segmented choice buttons, shared by the pane's settings.
+fn choice_buttons(
+    s: &App,
+    t: &Theme,
+    group: &str,
+    choices: &'static [(&'static str, &'static str)],
+    on_pick: fn(&mut App, &mut Tx, &str),
+    is_selected: fn(&App, &str) -> bool,
+) -> El {
+    row().gap(4.0).children(
+        choices
+            .iter()
+            .map(|(label, value)| {
+                let selected = is_selected(s, value);
+                let (label, value) = (*label, *value);
+                el().key(format!("{group}-{value}"))
+                    .role("button")
+                    .label(label)
+                    .h(26.0)
+                    .px(space::S2)
+                    .center_y()
+                    .radius(radius::SM)
+                    .fill(if selected {
+                        t.accent.alpha(0.18)
+                    } else {
+                        t.surface
+                    })
+                    .border(1.0, if selected { t.accent } else { t.border })
+                    .on_press(move |s: &mut App, tx: &mut Tx| on_pick(s, tx, value))
+                    .child(text(label).font(type_::LABEL).color(if selected {
+                        t.accent_text
+                    } else {
+                        t.text2
+                    }))
+            })
+            .collect::<Vec<El>>(),
+    )
 }
 
 // --- About ---------------------------------------------------------------
