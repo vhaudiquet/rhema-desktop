@@ -27,6 +27,20 @@ impl Cfg {
     /// migrates literal keys into the secret store, and picks the
     /// profile this workspace last used (the default profile when none
     /// can serve, the TUI's own startup order).
+    /// The config without touching the secret store: file reads only,
+    /// so the window opens before the keychain can block startup. The
+    /// worker reboots with [`Cfg::boot`] and reports the full config.
+    pub fn boot_light(workspace: &Path) -> Result<Self> {
+        let home = Home::discover().context("cannot discover the rhema config home")?;
+        let doc = SettingsDocument::load().context("cannot read the rhema config")?;
+        Ok(Cfg {
+            home,
+            doc,
+            profile_name: String::new(),
+            workspace: workspace.to_path_buf(),
+        })
+    }
+
     pub fn boot(workspace: &Path) -> Result<Self> {
         let home = Home::discover().context("cannot discover the rhema config home")?;
         let mut doc = SettingsDocument::load().context("cannot read the rhema config")?;

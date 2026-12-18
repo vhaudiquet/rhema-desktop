@@ -415,6 +415,9 @@ pub enum UiEvent {
         error: Option<String>,
         cost: f64,
     },
+    /// The full config resolved in the worker (secret store included)
+    /// after the window opened on the light one.
+    Booted(Cfg),
     /// The catalog arrived.
     Catalog(Vec<ModelCard>),
     /// The session's model changed (settings or picker).

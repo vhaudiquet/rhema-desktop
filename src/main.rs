@@ -36,7 +36,9 @@ fn main() {
         });
     let workspace = workspace.canonicalize().unwrap_or(workspace);
 
-    let cfg = match config::Cfg::boot(&workspace) {
+    // The light config keeps the keychain off the startup path: the
+    // window opens on it, the worker boots fully and reports back.
+    let cfg = match config::Cfg::boot_light(&workspace) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("rhema-desktop: {err:#}");
@@ -47,16 +49,6 @@ fn main() {
 
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
     let (cmds, events, gate) = agent::start(cfg.clone(), waker.clone());
-
-    let sessions = config::list_sessions(&config::sessions_base(&cfg.home))
-        .into_iter()
-        .map(|file| state::SessionRow {
-            path: file.path,
-            title: file.title.unwrap_or_else(|| "Saved session".into()),
-            saved_ms: file.saved_ms,
-            active: false,
-        })
-        .collect();
 
     // The headless test hook: a prompt submitted through the composer's
     // own path once the frame loop runs, so a real turn can be watched
@@ -83,7 +75,7 @@ fn main() {
         last_usage: None,
         context_window: None,
         checkpoint: None,
-        sessions,
+        sessions: Vec::new(),
         loading_session: false,
         sidebar_open: prefs.sidebar_open.unwrap_or(true),
         appearance: prefs.appearance.unwrap_or(palette::Appearance::Dark),
@@ -108,9 +100,13 @@ fn main() {
             s.settings_open = true;
         }),
         ("resume", |s: &mut App| {
-            // The newest saved session, whenever one exists.
-            if let Some(session) = s.sessions.first() {
-                s.cmds.send(Cmd::Resume(session.path.clone())).ok();
+            // The newest saved session, whenever one exists. Scenes run
+            // before the worker reports its list, so scan directly.
+            if let Some(session) = config::list_sessions(&config::sessions_base(&s.cfg.home))
+                .into_iter()
+                .next()
+            {
+                s.cmds.send(Cmd::Resume(session.path)).ok();
             }
         }),
         ("light", |s: &mut App| {
@@ -134,7 +130,10 @@ fn main() {
             // Load the newest saved session's rows synchronously, so
             // headless snaps exercise the exact resumed content without
             // the worker round-trip.
-            if let Some(file) = s.sessions.first() {
+            if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
+                .into_iter()
+                .next()
+            {
                 if let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path) {
                     s.rows = crate::transcript::rows_from_history(&session);
                 }
@@ -489,6 +488,10 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 NoticeKind::Info => text,
             }));
             s.notices.truncate(8);
+        }
+        UiEvent::Booted(cfg) => {
+            s.thinking = cfg.profile().thinking_effort();
+            s.cfg = cfg;
         }
         UiEvent::BackendReady(info) => {
             // A changed provider invalidates the catalog; a rebuild of

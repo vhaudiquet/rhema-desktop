@@ -20,9 +20,9 @@ rendered) instead of a terminal grid.
   carries its exit code and expands to the full output.
 - **Icons** are Lucide throughout, one SVG set at a 24 view box,
   stroke drawn, tinted per element.
-- **Scroll bar** tracks the transcript: a native-style thumb on the
-  right edge, always visible while the conversation overflows, wheel
-  and drag like the platform's own.
+- **Startup** opens the window immediately on a light config; the
+  secret store, backend, and session list resolve in the background
+  and fill in.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar lists

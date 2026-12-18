@@ -30,6 +30,13 @@ anyhow = "1"
 [profile.release]
 opt-level = 2
 
+# Dev builds stay linkable on macOS: full debuginfo pushes __eh_frame
+# past ld's 16 MB compact-unwind budget, which the linker warns about
+# and which slows every rebuild. Line tables keep panic backtraces
+# readable without the type-level DWARF.
+[profile.dev]
+debug = "line-tables-only"
+
 # Rune is pre-release: depend on one pinned dev rev and patch every
 # forked transitive crate out of the same rev of Rune's repository (the
 # path patches inside Rune's own checkout do not reach a workspace that
@@ -42,9 +49,3 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "641a856038701
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
-
-# The default full debuginfo blows past macOS's 16 MB __eh_frame limit
-# (the linker warns) and doubles build time. Line tables keep panic
-# locations without the bulk.
-[profile.dev]
-debug = "line-tables-only"

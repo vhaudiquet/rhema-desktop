@@ -217,6 +217,20 @@ impl Worker {
             }
         };
 
+        // The window opened on the light config; resolve the profile
+        // with the secret store now and hand the full one to the view.
+        match crate::config::Cfg::boot(&self.cfg.workspace) {
+            Ok(cfg) => {
+                let _ = self.events.send(UiEvent::Booted(cfg.clone()));
+                self.cfg = cfg;
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("config: {err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
         // The backend resolves first; its failure is the onboarding state.
         match self.resolve_backend() {
             Ok(info) => {

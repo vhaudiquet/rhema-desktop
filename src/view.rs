@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
 use rune::{col, el, icon, row, text, Color, Cx, El, ScrollSpec, Tx};
-use rune_kit::{root, Button, ButtonVariant, Markdown, ScrollBar, Spinner};
+use rune_kit::{root, Button, ButtonVariant, Markdown, Spinner};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -287,12 +287,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .min_w(0.0)
         .scroll(ScrollSpec::stick_bottom())
         .grow(1.0)
-        .min_h(0.0)
-        .scroll_bar_styled(
-            rune_kit::ScrollBarStyle::native(t.border, t.border_strong)
-                .gutter()
-                .always_visible(),
-        );
+        .min_h(0.0);
 
     let mut content = col()
         .key("transcript-content")
