@@ -6,8 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Markdown, Spinner, root};
+use rune::{col, el, icon, row, text, Color, Cx, El, ScrollSpec, Tx};
+use rune_kit::{root, Button, ButtonVariant, Markdown, ScrollBar, Spinner};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -45,13 +45,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // when it reveals itself.
         .mt(insets.top)
         .child(titlebar)
-        .child(
-            el()
-                .key("hairline-title")
-                .w_full()
-                .h(HAIR)
-                .fill(t.border),
-        )
+        .child(el().key("hairline-title").w_full().h(HAIR).fill(t.border))
         .child(body);
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
@@ -77,9 +71,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .radius(6.0)
         .fill(t.accent)
         .child(text("ῥ").font(type_::LABEL).color(t.on_accent));
-    let wordmark = text("rhema")
-        .font(type_::TITLE)
-        .color(t.text);
+    let wordmark = text("rhema").font(type_::TITLE).color(t.text);
     let workspace_chip = row()
         .key("workspace-chip")
         .h(24.0)
@@ -108,12 +100,26 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .child(wordmark)
         .child(workspace_chip)
         .child(spacer())
-        .child(title_button(s, "tb-sidebar", "Toggle session sidebar", &icons::PANEL_LEFT, t, |s: &mut App| {
-            s.sidebar_open = !s.sidebar_open;
-        }))
-        .child(title_button(s, "tb-new", "New conversation (Ctrl+N)", &icons::PLUS, t, |s: &mut App| {
-            s.cmds.send(crate::state::Cmd::NewSession).ok();
-        }))
+        .child(title_button(
+            s,
+            "tb-sidebar",
+            "Toggle session sidebar",
+            &icons::PANEL_LEFT,
+            t,
+            |s: &mut App| {
+                s.sidebar_open = !s.sidebar_open;
+            },
+        ))
+        .child(title_button(
+            s,
+            "tb-new",
+            "New conversation (Ctrl+N)",
+            &icons::PLUS,
+            t,
+            |s: &mut App| {
+                s.cmds.send(crate::state::Cmd::NewSession).ok();
+            },
+        ))
         .child(title_button(
             s,
             "tb-settings",
@@ -136,8 +142,7 @@ fn title_button(
     press: impl Fn(&mut App) + 'static,
 ) -> El {
     let _ = s;
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label)
         .size(28.0, 28.0)
@@ -160,15 +165,10 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .px(space::S3)
         .gap(space::S2)
         .center_y()
-        .child(
-            text("Sessions")
-                .font(type_::SECTION)
-                .color(t.text3),
-        )
+        .child(text("Sessions").font(type_::SECTION).color(t.text3))
         .child(spacer())
         .child(
-            el()
-                .key("sidebar-new")
+            el().key("sidebar-new")
                 .role("button")
                 .label("New conversation")
                 .size(26.0, 26.0)
@@ -185,7 +185,7 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .key("session-list")
         .w_full()
         .gap(2.0)
-        .scroll(ScrollSpec::default())
+        .scroll(ScrollSpec::stick_bottom())
         .grow(1.0)
         .min_h(0.0)
         .px(space::S2);
@@ -194,11 +194,15 @@ fn sidebar(s: &App, t: &Theme) -> El {
     }
     if s.sessions.is_empty() {
         list = list.child(
-            text(if s.loading_session { "Loading…" } else { "No saved sessions yet" })
-                .font(type_::LABEL)
-                .color(t.text3)
-                .px(space::S2)
-                .pt(space::S2),
+            text(if s.loading_session {
+                "Loading…"
+            } else {
+                "No saved sessions yet"
+            })
+            .font(type_::LABEL)
+            .color(t.text3)
+            .px(space::S2)
+            .pt(space::S2),
         );
     }
 
@@ -212,8 +216,14 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .center_y()
         .fill(t.surface)
         .child(icon(&icons::SPARKLES, 13.0).color(t.accent_text))
-        .child(text(profile).font(type_::LABEL).color(t.text2))
-        .child(spacer());
+        .child(
+            text(profile)
+                .font(type_::LABEL)
+                .color(t.text2)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
     col()
         .key("sidebar")
@@ -222,13 +232,7 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .fill(t.surface)
         .child(header)
         .child(list)
-        .child(
-            el()
-                .key("hairline-sidebar")
-                .w_full()
-                .h(HAIR)
-                .fill(t.border),
-        )
+        .child(el().key("hairline-sidebar").w_full().h(HAIR).fill(t.border))
         .child(footer)
 }
 
@@ -238,7 +242,11 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
     let active = session.active;
     let title = session.title.clone();
     let when = ago_text(session.saved_ms);
-    let bg = if active { t.elevated } else { Color::TRANSPARENT };
+    let bg = if active {
+        t.elevated
+    } else {
+        Color::TRANSPARENT
+    };
     row()
         .key(format!("session-{index}"))
         .w_full()
@@ -257,14 +265,14 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
         })
         .child(
             col()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
-                .child(
-                    text(title)
-                        .font(type_::LABEL)
-                        .truncate()
-                        .color(if active { t.accent_text } else { t.text })
-                        .max_h(32.0),
-                )
+                .child(text(title).font(type_::LABEL).truncate().color(if active {
+                    t.accent_text
+                } else {
+                    t.text
+                }))
                 .child(text(when).font(type_::MONO_CAPTION.mono()).color(t.text3)),
         )
 }
@@ -276,15 +284,24 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     let transcript = col()
         .key("transcript")
         .w_full()
+        .min_w(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::native(t.border, t.border_strong)
+                .gutter()
+                .always_visible(),
+        );
+
+    let mut content = col()
+        .key("transcript-content")
+        .w_full()
+        .min_w(0.0)
         .px(20.0)
         .pt(space::S3)
         .pb(space::S3)
-        .gap(10.0)
-        .scroll(ScrollSpec::stick_bottom())
-        .grow(1.0)
-        .min_h(0.0);
-
-    let mut content = col().key("transcript-content").w_full().gap(10.0);
+        .gap(10.0);
     if s.rows.is_empty() && s.live.is_none() && !s.running {
         content = content.child(empty_state(s, t, k));
     }
@@ -294,10 +311,12 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     if let Some(live) = &s.live {
         if !live.text.is_empty() {
             content = content.child(
-                col()
-                    .key("live-assistant")
-                    .w_full()
-                    .child(Markdown::new(live.text.as_str()).build(k)),
+                col().key("live-assistant").w_full().child(
+                    Markdown::new(live.text.as_str())
+                        .wrap_code(true)
+                        .wrap_anywhere(true)
+                        .build(k),
+                ),
             );
         }
     }
@@ -314,6 +333,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     col()
         .key("main")
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .fill(t.ground)
         .children(parts)
@@ -354,8 +374,7 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
     );
     if onboarding {
         parts.push(
-            el()
-                .key("onboarding-cta")
+            el().key("onboarding-cta")
                 .role("button")
                 .label("Open settings, Providers")
                 .h(30.0)
@@ -368,7 +387,11 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
                     s.settings_open = true;
                     s.settings.section = SettingsSection::Providers;
                 })
-                .child(text("Open settings, Providers").font(type_::LABEL).color(t.on_accent)),
+                .child(
+                    text("Open settings, Providers")
+                        .font(type_::LABEL)
+                        .color(t.on_accent),
+                ),
         );
     }
     col()
@@ -389,7 +412,14 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
         Row::Assistant { text, .. } => col()
             .key(format!("assistant-{index}"))
             .w_full()
-            .child(Markdown::new(text.as_str()).build(k)),
+            .min_w(0.0)
+            .child(
+                Markdown::new(text.as_str())
+                    .wrap_code(true)
+                    .wrap_anywhere(true)
+                    .build(k)
+                    .min_w(0.0),
+            ),
         Row::Tool(tool) => tool_row(t, tool, index),
         Row::Meta(note) => text(note.clone())
             .key(format!("meta-{index}"))
@@ -405,25 +435,23 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .py(space::S2)
             .radius(radius::MD)
             .fill(t.error.alpha(0.10))
-            .child(
-                text("turn failed")
-                    .font(type_::SECTION)
-                    .color(t.error),
-            )
-            .child(
-                text(err.clone())
-                    .font(type_::LABEL)
-                    .color(t.error)
-                    .wrap(),
-            ),
+            .child(text("turn failed").font(type_::SECTION).color(t.error))
+            .child(text(err.clone()).font(type_::LABEL).color(t.error).wrap()),
         Row::ApprovalDone { command, approved } => row()
             .key(format!("approval-done-{index}"))
             .w_full()
             .gap(space::S2)
             .center_y()
             .child(
-                icon(if *approved { &icons::SQUARE_TERMINAL } else { &icons::X }, 12.0)
-                    .color(if *approved { t.ok } else { t.error }),
+                icon(
+                    if *approved {
+                        &icons::SQUARE_TERMINAL
+                    } else {
+                        &icons::X
+                    },
+                    12.0,
+                )
+                .color(if *approved { t.ok } else { t.error }),
             )
             .child(
                 text(if *approved {
@@ -439,21 +467,18 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
 }
 
 fn user_row(t: &Theme, prompt: &str, index: usize) -> El {
-    col()
-        .key(format!("user-{index}"))
-        .w_full()
-        .child(
-            text(prompt.to_owned())
-                .font(type_::BODY)
-                .color(t.text)
-                .wrap()
-                .px(space::S3)
-                .py(space::S2)
-                .max_w(560.0)
-                .self_end()
-                .radius(14.0)
-                .fill(t.surface),
-        )
+    col().key(format!("user-{index}")).w_full().child(
+        text(prompt.to_owned())
+            .font(type_::BODY)
+            .color(t.text)
+            .wrap_anywhere()
+            .px(space::S3)
+            .py(space::S2)
+            .max_w(560.0)
+            .self_end()
+            .radius(14.0)
+            .fill(t.surface),
+    )
 }
 
 fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
@@ -474,38 +499,36 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let is_bash = tool.name == "bash";
 
     // One line per call: the sentence the command reads as, or the
-    // raw command when no intent models it. The full output stays one
-    // click away on the row itself.
+    // raw command when no intent models it. Quieter than assistant
+    // prose and indented under it, like the terminal's own tool lines.
     let command = is_bash.then(|| tool.pretty_args());
-    let (head_icon, head_label, label_mono) = match command
-        .as_deref()
-        .and_then(crate::intents::summary)
-    {
-        Some((icon, sentence, more)) => {
-            let mut label = sentence;
-            if more > 0 {
-                label.push_str(&format!("  ·  +{more}"));
+    let (head_icon, head_label, label_mono) =
+        match command.as_deref().and_then(crate::intents::summary) {
+            Some((icon, sentence, more)) => {
+                let mut label = sentence;
+                if more > 0 {
+                    label.push_str(&format!("  ·  +{more}"));
+                }
+                (icon, label, false)
             }
-            (icon, label, false)
-        }
-        None => (
-            &icons::SQUARE_TERMINAL,
-            command.unwrap_or_else(|| tool.label()),
-            true,
-        ),
-    };
+            None => (
+                &icons::SQUARE_TERMINAL,
+                command.unwrap_or_else(|| tool.label()),
+                true,
+            ),
+        };
 
     let head = row()
         .key(format!("tool-head-{index}"))
         .w_full()
-        .gap(8.0)
+        .gap(10.0)
         .center_y()
         .on_press(move |s: &mut App| {
             if let Some(tool) = crate::state::tool_row_mut(&mut s.rows, &id) {
                 tool.expanded = !tool.expanded;
             }
         })
-        .child(icon(head_icon, 13.0).color(t.text3))
+        .child(icon(head_icon, 12.0).color(t.text3))
         .child(
             text(head_label)
                 .font(if label_mono {
@@ -513,16 +536,21 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 } else {
                     type_::LABEL
                 })
-                .color(if tool.running { t.running } else { t.text })
-                .grow(1.0)
+                .color(if tool.running { t.running } else { t.text2 })
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(text(badge).font(type_::MONO_CAPTION.mono()).color(badge_color));
+        .child(
+            text(badge)
+                .font(type_::MONO_CAPTION.mono())
+                .color(badge_color),
+        );
 
     let mut card = col()
         .key(format!("tool-{index}"))
         .w_full()
+        .pl(26.0)
+        .py(2.0)
         .gap(2.0)
         .child(head);
     if tool.expanded && !tool.output.is_empty() {
@@ -531,7 +559,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 .font(type_::MONO_CAPTION.mono())
                 .color(if tool.error { t.error } else { t.text3 })
                 .wrap_anywhere()
-                .pl(21.0)
+                .pl(22.0)
                 .max_h(240.0),
         );
     }
@@ -567,13 +595,10 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                         .gap(6.0)
                         .grow(1.0)
                         .min_w(0.0)
+                        .child(text("Run this command?").font(type_::TITLE).color(t.text))
                         .child(
-                            text("Run this command?")
-                                .font(type_::TITLE)
-                                .color(t.text),
-                        )
-                        .child(
-                            text(command_display).wrap_anywhere()
+                            text(command_display)
+                                .wrap_anywhere()
                                 .font(type_::MONO_CAPTION.mono())
                                 .color(t.text2),
                         ),
@@ -596,7 +621,9 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                                 .on_press(move |s: &mut App, _tx: &mut Tx| {
                                     let _ = pending_answer(&command_always, s, true);
                                     s.cmds
-                                        .send(crate::state::Cmd::AllowAlways(command_always.clone()))
+                                        .send(crate::state::Cmd::AllowAlways(
+                                            command_always.clone(),
+                                        ))
                                         .ok();
                                 })
                                 .build(k),
@@ -638,7 +665,12 @@ fn running_strip(s: &App, t: &Theme) -> El {
     let phase = match &live.phase {
         crate::state::LivePhase::Thinking => ("thinking".to_owned(), t.running),
         crate::state::LivePhase::Running => ("running".to_owned(), t.info),
-        crate::state::LivePhase::Retrying { error, attempt, total, deadline_ms } => {
+        crate::state::LivePhase::Retrying {
+            error,
+            attempt,
+            total,
+            deadline_ms,
+        } => {
             let wait = deadline_ms.saturating_sub(now_ms()).div_ceil(1000);
             (
                 format!("{error} · attempt {attempt} of {total} · retrying in {wait}s"),
@@ -695,9 +727,8 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .key("composer-input")
         .label("Prompt")
         .w_full()
-        .min_h(44.0)
-        .max_h(160.0)
-        .padding(space::S3)
+        .h(34.0)
+        .py(8.0)
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
@@ -707,15 +738,26 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .key("send")
         .role("button")
         .label("Send")
-        .size(30.0, 30.0)
+        .size(28.0, 28.0)
         .center()
         .radius(radius::SM)
-        .fill(if running { Color::TRANSPARENT } else { t.accent })
-        .hover(if running { Color::TRANSPARENT } else { t.accent.alpha(0.85) })
+        .fill(if running {
+            Color::TRANSPARENT
+        } else {
+            t.accent
+        })
+        .hover(if running {
+            Color::TRANSPARENT
+        } else {
+            t.accent.alpha(0.85)
+        })
         .on_press(|s: &mut App| submit(s))
         .child(
-            icon(if running { &icons::X } else { &icons::ARROW_UP }, 15.0)
-                .color(if running { t.text2 } else { t.on_accent }),
+            icon(if running { &icons::X } else { &icons::ARROW_UP }, 15.0).color(if running {
+                t.text2
+            } else {
+                t.on_accent
+            }),
         );
 
     let hints = row()
@@ -742,24 +784,14 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             row()
                 .key("composer-box")
                 .w_full()
-                .min_h(48.0)
-                .px(space::S2)
-                .py(6.0)
+                .h(48.0)
+                .pl(space::S3)
+                .pr(6.0)
                 .gap(space::S2)
                 .center_y()
                 .radius(radius::MD)
                 .fill(t.surface)
                 .border(if running { 1.0 } else { 1.0 }, border)
-                .child(
-                    row()
-                        .gap(4.0)
-                        .pt(2.0)
-                        .child(
-                            text("❯")
-                                .font(type_::BODY.mono())
-                                .color(if running { t.text3 } else { t.accent_text }),
-                        ),
-                )
                 .child(input.grow(1.0).min_w(0.0))
                 .child(send_button),
         )
@@ -767,9 +799,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
 }
 
 fn model_chip(s: &App, t: &Theme) -> El {
-    let model = s
-        .footer_model()
-        .unwrap_or_else(|| "no model".to_owned());
+    let model = s.footer_model().unwrap_or_else(|| "no model".to_owned());
     let effort = effort_letter(s.thinking);
     row()
         .key("model-chip")
@@ -794,7 +824,11 @@ fn model_chip(s: &App, t: &Theme) -> El {
             }
         })
         .child(text(model).font(type_::MONO_CAPTION.mono()).color(t.text2))
-        .child(text(effort).font(type_::MONO_CAPTION.mono()).color(t.accent_text))
+        .child(
+            text(effort)
+                .font(type_::MONO_CAPTION.mono())
+                .color(t.accent_text),
+        )
 }
 
 fn submit(s: &mut App) {
@@ -849,7 +883,10 @@ fn effort_letter(effort: rhema_core::request::ThinkingEffort) -> &'static str {
 
 pub(crate) fn window_title(workspace: &std::path::Path, home: &std::path::Path) -> String {
     let (prefix, parents, folder) = footer_folder(workspace, home);
-    format!("\u{3c1} \u{b7} {}", folder_label(&prefix, &parents, &folder))
+    format!(
+        "\u{3c1} \u{b7} {}",
+        folder_label(&prefix, &parents, &folder)
+    )
 }
 
 pub(crate) fn format_tokens(tokens: Option<u64>) -> String {
@@ -887,7 +924,10 @@ fn ago_text(saved_ms: u64) -> String {
 
 /// The TUI's footer folder: the home and its `Documents` trimmed, at
 /// most two parents kept, `…/` when more fell off.
-pub fn footer_folder(workspace: &std::path::Path, home: &std::path::Path) -> (String, Vec<String>, String) {
+pub fn footer_folder(
+    workspace: &std::path::Path,
+    home: &std::path::Path,
+) -> (String, Vec<String>, String) {
     const PARENTS: usize = 2;
     let mut rel = std::path::PathBuf::from(workspace.to_string_lossy().replace('\\', "/"));
     let home = std::path::PathBuf::from(home.to_string_lossy().replace('\\', "/"));

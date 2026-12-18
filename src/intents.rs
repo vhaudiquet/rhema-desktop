@@ -68,7 +68,9 @@ fn icon_for(kind: IntentKind) -> &'static Icon {
             GitIntent::Commit { .. } | GitIntent::Stage { .. } | GitIntent::StageAll => {
                 &icons::GIT_BRANCH
             }
-            GitIntent::Status { .. } | GitIntent::Log | GitIntent::Diff { .. } => &icons::GIT_BRANCH,
+            GitIntent::Status { .. } | GitIntent::Log | GitIntent::Diff { .. } => {
+                &icons::GIT_BRANCH
+            }
             _ => &icons::GIT_BRANCH,
         },
         _ => &icons::SQUARE_TERMINAL,
@@ -95,7 +97,8 @@ mod tests {
 
     #[test]
     fn a_sequence_counts_its_effects() {
-        let (_, _, more) = summary("printf 'ahoy' > hello.txt && git add hello.txt").expect("parses");
+        let (_, _, more) =
+            summary("printf 'ahoy' > hello.txt && git add hello.txt").expect("parses");
         assert_eq!(more, 1);
     }
 

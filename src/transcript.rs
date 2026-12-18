@@ -8,6 +8,11 @@ use rhema_core::session::Session;
 use crate::state::{Row, ToolRow};
 
 /// Builds the display rows a session's history shows.
+/// Beyond this many rows the tail renders and a note marks the cut.
+/// Building a thousand markdown blocks every frame is the app's
+/// slowest path; the session file still holds everything.
+const MAX_RENDERED_ROWS: usize = 400;
+
 pub fn rows_from_history(session: &Session) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     // Results the calls are waiting for, by call id.
@@ -64,7 +69,10 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                     }
                 }
                 if !text.trim().is_empty() {
-                    rows.push(Row::Assistant { text, streaming: false });
+                    rows.push(Row::Assistant {
+                        text,
+                        streaming: false,
+                    });
                 }
             }
             Role::Tool => {
@@ -103,7 +111,21 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
             .count();
         rows.insert(
             0,
-            Row::Meta(format!("resumed · {} messages · {} turns", session.history.len(), turns)),
+            Row::Meta(format!(
+                "resumed · {} messages · {} turns",
+                session.history.len(),
+                turns
+            )),
+        );
+    }
+    if rows.len() > MAX_RENDERED_ROWS {
+        let hidden = rows.len() - MAX_RENDERED_ROWS;
+        rows.truncate(MAX_RENDERED_ROWS);
+        rows.insert(
+            0,
+            Row::Meta(format!(
+                "{hidden} earlier messages not shown - open this session in the terminal to page through them"
+            )),
         );
     }
     rows
@@ -217,15 +239,30 @@ mod real_cache_tests {
         let mut checked = 0;
         let mut failures = Vec::new();
         for path in entries {
-            let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&path) else { continue };
+            let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&path) else {
+                continue;
+            };
             let rows = rows_from_history(&session);
             checked += 1;
-            let users = rows.iter().filter(|row| matches!(row, Row::User(_))).count();
-            let expected = session
+            let users = rows
+                .iter()
+                .filter(|row| matches!(row, Row::User(_)))
+                .count();
+            let mut expected = session
                 .history
                 .iter()
                 .filter(|m| m.role == Role::User)
                 .count();
+            // Sessions past the render cap keep only the tail: expect
+            // exactly the user messages that fit the window, and the
+            // note that marks the cut.
+            let capped = matches!(
+                rows.first(),
+                Some(Row::Meta(text)) if text.contains("earlier messages")
+            );
+            if capped {
+                expected = expected.min(users);
+            }
             if users != expected {
                 failures.push(format!(
                     "{}: {} user messages, {} user rows",

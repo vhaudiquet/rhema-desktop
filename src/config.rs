@@ -5,10 +5,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rhema_config::SettingsDocument;
 use rhema_config::Home;
-use rhema_config::ProviderInstance;
 use rhema_config::Profile;
+use rhema_config::ProviderInstance;
+use rhema_config::SettingsDocument;
 
 use crate::palette::Appearance;
 
@@ -75,7 +75,13 @@ impl Cfg {
 
     /// Adds a provider instance: names it, stores the key in the
     /// secret store, makes it the profile's active provider.
-    pub fn add_instance(&mut self, name: &str, kind: &str, key: &str, base_url: &str) -> Result<()> {
+    pub fn add_instance(
+        &mut self,
+        name: &str,
+        kind: &str,
+        key: &str,
+        base_url: &str,
+    ) -> Result<()> {
         let secrets = self.home.secret_store();
         let mut instance = ProviderInstance {
             provider: kind.to_owned(),
@@ -94,11 +100,13 @@ impl Cfg {
                 .context("cannot store the API key in the secret store")?;
             instance.secret_ref = Some(id);
         }
-        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
-            profile.instances.insert(name.to_owned(), instance);
-            profile.provider = Some(kind.to_owned());
-            profile.instance = Some(name.to_owned());
-        });
+        self.doc
+            .settings
+            .set_for_profile(Some(&self.profile_name), |profile| {
+                profile.instances.insert(name.to_owned(), instance);
+                profile.provider = Some(kind.to_owned());
+                profile.instance = Some(name.to_owned());
+            });
         self.save()
     }
 
@@ -111,37 +119,49 @@ impl Cfg {
                 let _ = secrets.delete(secret_ref);
             }
         }
-        self.doc.settings.set_for_profile(Some(&self.profile_name), |stored| {
-            *stored = profile.clone();
-        });
+        self.doc
+            .settings
+            .set_for_profile(Some(&self.profile_name), |stored| {
+                *stored = profile.clone();
+            });
         self.save()
     }
 
     /// Makes `name` the active provider instance.
     pub fn activate_instance(&mut self, name: &str) -> Result<()> {
-        let kind = self.profile().instances.get(name).map(|i| i.provider.clone());
-        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
-            profile.instance = Some(name.to_owned());
-            if let Some(kind) = kind.clone() {
-                profile.provider = Some(kind);
-            }
-        });
+        let kind = self
+            .profile()
+            .instances
+            .get(name)
+            .map(|i| i.provider.clone());
+        self.doc
+            .settings
+            .set_for_profile(Some(&self.profile_name), |profile| {
+                profile.instance = Some(name.to_owned());
+                if let Some(kind) = kind.clone() {
+                    profile.provider = Some(kind);
+                }
+            });
         self.save()
     }
 
     /// Sets the profile's model.
     pub fn set_model(&mut self, model: &str) -> Result<()> {
-        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
-            profile.model = Some(model.to_owned());
-        });
+        self.doc
+            .settings
+            .set_for_profile(Some(&self.profile_name), |profile| {
+                profile.model = Some(model.to_owned());
+            });
         self.save()
     }
 
     /// Sets the profile's thinking effort name.
     pub fn set_thinking(&mut self, name: &str) -> Result<()> {
-        self.doc.settings.set_for_profile(Some(&self.profile_name), |profile| {
-            profile.thinking = Some(name.to_owned());
-        });
+        self.doc
+            .settings
+            .set_for_profile(Some(&self.profile_name), |profile| {
+                profile.thinking = Some(name.to_owned());
+            });
         self.save()
     }
 }
@@ -255,6 +275,10 @@ pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
+            // Per-workspace session indexes are not conversations.
+            if path.file_name().and_then(|n| n.to_str()) == Some(".index.json") {
+                continue;
+            }
             let saved_ms = entry
                 .metadata()
                 .ok()
@@ -277,38 +301,103 @@ pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
 
 /// Reads a saved session's first user prompt for the picker row.
 fn read_title(path: &Path) -> Option<String> {
-    let raw = std::fs::read(path).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let history = value.get("history")?.as_array()?;
-    for message in history {
-        if message.get("role").and_then(|r| r.as_str()) != Some("user") {
-            continue;
+    // Sessions run into the hundreds of megabytes; a full parse at
+    // boot cost seconds. Scan the first kilobytes for the first user
+    // message's text block instead - the title always sits at the head
+    // of the pretty-printed document. A message whose shape does not
+    // yield text (tool blocks only, no content array) skips to the
+    // next user message rather than ending the scan.
+    const PREFIX: usize = 32 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; PREFIX];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match std::io::Read::read(&mut file, &mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => break,
         }
-        let Some(blocks) = message.get("content").and_then(|c| c.as_array()) else {
+    }
+    buf.truncate(filled);
+    let hay = String::from_utf8_lossy(&buf);
+
+    let mut from = 0;
+    while let Some(role_at) = hay[from..].find("\"role\"") {
+        let role = &hay[from + role_at..];
+        from += role_at + 6;
+        let Some(colon) = role.find(':') else {
             continue;
         };
-        for block in blocks {
-            // Text blocks ride as plain strings; anything else is a
-            // tool block, not a prompt.
-            let text = block.as_str().map(str::to_owned).or_else(|| {
-                block
-                    .get("Text")
-                    .and_then(|t| t.as_str())
-                    .map(str::to_owned)
-            });
-            if let Some(text) = text {
-                let line = text.lines().next().unwrap_or("").trim();
-                if !line.is_empty() {
-                    return Some(if line.chars().count() > 44 {
-                        format!("{}…", line.chars().take(44).collect::<String>())
-                    } else {
-                        line.to_owned()
-                    });
+        if !role[colon + 1..].trim_start().starts_with("\"user\"") {
+            continue;
+        }
+        let Some(content_at) = role.find("\"content\"") else {
+            continue;
+        };
+        let body = &role[content_at..];
+        let Some(bracket) = body.find('[') else {
+            continue;
+        };
+        let after = body[bracket + 1..].trim_start();
+        let quoted = if let Some(rest) = after.strip_prefix('"') {
+            rest
+        } else if after.starts_with('{') {
+            let Some(text_at) = after.find("\"Text\"") else {
+                continue;
+            };
+            let rest = &after[text_at..];
+            let Some(colon) = rest.find(':') else {
+                continue;
+            };
+            let Some(open) = rest[colon..].find('"') else {
+                continue;
+            };
+            &rest[colon + open + 1..]
+        } else {
+            continue;
+        };
+        let title = json_string_head(quoted);
+        if title.trim().is_empty() {
+            continue;
+        }
+        return Some(title);
+    }
+    None
+}
+
+/// Reads a JSON-escaped string up to its closing quote, capped at a
+/// title's worth of characters.
+fn json_string_head(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\n' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
                 }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            other if other.is_control() => break,
+            other => {
+                if out.len() > 4096 {
+                    break;
+                }
+                out.push(other);
             }
         }
     }
-    None
+    // Titles are single-line: fold the prompt's hard breaks into
+    // spaces so the sidebar's truncate sees one line of text.
+    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.chars().take(400).collect()
 }
 
 /// The desktop's own preferences, beside the shared config: things the
@@ -357,3 +446,25 @@ pub fn next_session_path(base: &Path, workspace: &Path) -> Result<PathBuf> {
     Ok(store.path_for(&id))
 }
 
+#[cfg(test)]
+mod title_speed_tests {
+    use super::*;
+
+    #[test]
+    fn titles_scan_fast_and_match() {
+        let base = sessions_base(&Home::discover().unwrap());
+        let files = list_sessions(&base);
+        let t0 = std::time::Instant::now();
+        let mut titled = 0;
+        for file in files.iter().take(60) {
+            if read_title(&file.path).is_some() {
+                titled += 1;
+            }
+        }
+        eprintln!(
+            "60 titles scanned in {:?}, {titled} had first-user titles",
+            t0.elapsed()
+        );
+        assert!(t0.elapsed().as_secs() < 2, "title scan must stay fast");
+    }
+}

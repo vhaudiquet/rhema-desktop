@@ -18,7 +18,10 @@ use std::sync::Mutex;
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
-use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, ModelRow, Notice, NoticeKind, Row, ToolRow, UiEvent};
+use state::{
+    App, CatalogState, Cmd, LivePhase, LiveTurn, ModelRow, Notice, NoticeKind, Row, ToolRow,
+    UiEvent,
+};
 
 fn main() {
     // A workspace arrives as a bare path argument; anything else in the
@@ -28,10 +31,10 @@ fn main() {
         .iter()
         .find(|arg| !arg.starts_with('-') && std::path::Path::new(arg.as_str()).is_dir())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
-    let workspace = workspace
-        .canonicalize()
-        .unwrap_or(workspace);
+        .unwrap_or_else(|| {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+        });
+    let workspace = workspace.canonicalize().unwrap_or(workspace);
 
     let cfg = match config::Cfg::boot(&workspace) {
         Ok(cfg) => cfg,
@@ -58,7 +61,9 @@ fn main() {
     // The headless test hook: a prompt submitted through the composer's
     // own path once the frame loop runs, so a real turn can be watched
     // end to end.
-    let test_prompt = std::env::var("RHEMA_DESKTOP_PROMPT").ok().filter(|p| !p.is_empty());
+    let test_prompt = std::env::var("RHEMA_DESKTOP_PROMPT")
+        .ok()
+        .filter(|p| !p.is_empty());
 
     let state = App {
         events,
@@ -105,9 +110,7 @@ fn main() {
         ("resume", |s: &mut App| {
             // The newest saved session, whenever one exists.
             if let Some(session) = s.sessions.first() {
-                s.cmds
-                    .send(Cmd::Resume(session.path.clone()))
-                    .ok();
+                s.cmds.send(Cmd::Resume(session.path.clone())).ok();
             }
         }),
         ("light", |s: &mut App| {
@@ -117,6 +120,26 @@ fn main() {
             s.backend = None;
         }),
         ("demo", demo_rows),
+        ("tiny-resume", |s: &mut App| {
+            // The resumed tail's first rows, verbatim: a long user
+            // prompt, two tool calls, one prose paragraph.
+            let raw_command = "git -C /tmp/rune rev-parse HEAD; echo ===; curl -s https://crates.io/api/v1/crates/rhema-core | jq -r '.versions[0].version'".to_owned();
+            s.rows = vec![
+                Row::Meta("resumed · 6 messages · 1 turn".into()),
+                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: format!("{raw_command}"), output: String::new(), output_lines: 0, exit: Some(0), error: false, running: false, expanded: false }),
+                Row::Assistant { text: "Empty workspace, so I'm building from scratch. Let me explore the sibling projects to understand what \"Rhema\" looks like and what frameworks are available.".into(), streaming: false },
+            ];
+        }),
+        ("resume-sync", |s: &mut App| {
+            // Load the newest saved session's rows synchronously, so
+            // headless snaps exercise the exact resumed content without
+            // the worker round-trip.
+            if let Some(file) = s.sessions.first() {
+                if let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path) {
+                    s.rows = crate::transcript::rows_from_history(&session);
+                }
+            }
+        }),
         ("running", |s: &mut App| {
             demo_rows(s);
             s.running = true;
@@ -368,13 +391,22 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 tool.output_lines += lines.max(1);
                 // The running tail stays bounded.
                 if tool.output.lines().count() > 60 {
-                    let keep: Vec<&str> = tool.output.lines().skip(tool.output.lines().count() - 60).collect();
+                    let keep: Vec<&str> = tool
+                        .output
+                        .lines()
+                        .skip(tool.output.lines().count() - 60)
+                        .collect();
                     tool.output = keep.join("\n");
                 }
             }
         }
         UiEvent::ToolStatusNote { id: _, note: _ } => {}
-        UiEvent::ToolResult { id, content, is_error, code } => {
+        UiEvent::ToolResult {
+            id,
+            content,
+            is_error,
+            code,
+        } => {
             if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
                 tool.output = content;
                 tool.output_lines = tool.output.lines().count();
@@ -386,7 +418,12 @@ fn apply_event(s: &mut App, event: UiEvent) {
         UiEvent::Usage(usage) => {
             s.last_usage = Some(usage);
         }
-        UiEvent::RetryWait { error, delay_ms, attempt, total } => {
+        UiEvent::RetryWait {
+            error,
+            delay_ms,
+            attempt,
+            total,
+        } => {
             if let Some(live) = s.live.as_mut() {
                 live.phase = LivePhase::Retrying {
                     error,
@@ -443,7 +480,10 @@ fn apply_event(s: &mut App, event: UiEvent) {
             }
         }
         UiEvent::Notice(text, kind) => {
-            s.notices.push(Notice { text: text.clone(), kind });
+            s.notices.push(Notice {
+                text: text.clone(),
+                kind,
+            });
             s.rows.push(Row::Meta(match kind {
                 NoticeKind::Error => format!("error · {text}"),
                 NoticeKind::Info => text,
@@ -464,10 +504,20 @@ fn apply_event(s: &mut App, event: UiEvent) {
         }
         UiEvent::BackendFailed(err) => {
             s.backend = None;
-            s.notices.push(Notice { text: err.clone(), kind: NoticeKind::Error });
+            s.notices.push(Notice {
+                text: err.clone(),
+                kind: NoticeKind::Error,
+            });
             s.rows.push(Row::Meta(format!("error · {err}")));
         }
-        UiEvent::SessionLoaded { rows, checkpoint, cost, usage, model, thinking } => {
+        UiEvent::SessionLoaded {
+            rows,
+            checkpoint,
+            cost,
+            usage,
+            model,
+            thinking,
+        } => {
             s.rows = rows;
             s.live = None;
             s.running = false;
@@ -494,7 +544,10 @@ fn apply_event(s: &mut App, event: UiEvent) {
 /// Folds the live turn's streamed text into a settled assistant row.
 fn finish_live_text(s: &mut App, live: LiveTurn) {
     if !live.text.trim().is_empty() {
-        s.rows.push(Row::Assistant { text: live.text, streaming: false });
+        s.rows.push(Row::Assistant {
+            text: live.text,
+            streaming: false,
+        });
     }
 }
 

@@ -8,16 +8,16 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use rhema_core::EventSink;
 use rhema_core::output::Usage;
 use rhema_core::request::ThinkingEffort;
+use rhema_core::EventSink;
 use rhema_core::{Event, ModelProvider, Session};
 use rhema_host_agent::{HostAgent, HostAgentConfig};
 use rhema_provider::Pricing;
 use rhema_provider_registry as registry;
 
 use crate::config::{self, Cfg};
-use crate::state::{BackendInfo, Cmd, UiEvent, wake};
+use crate::state::{wake, BackendInfo, Cmd, UiEvent};
 
 /// The worker thread's whole state.
 pub struct Worker {
@@ -134,7 +134,10 @@ impl rhema_host_agent::Approval for ApprovalGate {
             };
             // Unbounded send: cannot block, cannot fail while the UI lives.
             if events
-                .send(UiEvent::Approval { command: command.clone(), answer: answer_tx })
+                .send(UiEvent::Approval {
+                    command: command.clone(),
+                    answer: answer_tx,
+                })
                 .is_err()
             {
                 // The UI is gone; fail open rather than hang the turn.
@@ -336,7 +339,10 @@ impl Worker {
             Some((_, instance)) => (
                 profile.instance_url(instance),
                 instance.api.as_ref().map(|api| api.as_str()),
-                instance.upstream.as_ref().and_then(|up| up.provider_object()),
+                instance
+                    .upstream
+                    .as_ref()
+                    .and_then(|up| up.provider_object()),
             ),
             None => (None, None, None),
         };
@@ -429,7 +435,9 @@ impl Worker {
         if self.busy {
             return;
         }
-        let Some(agent) = self.agent.take() else { return };
+        let Some(agent) = self.agent.take() else {
+            return;
+        };
         let session = agent.session().clone();
         if let Err(err) = self.build_agent(Some(session)) {
             let _ = self.events.send(UiEvent::Notice(
@@ -451,7 +459,8 @@ impl Worker {
     /// stable from the first request.
     fn allocate_checkpoint(&mut self) {
         if self.checkpoint.is_none() {
-            self.checkpoint = config::next_session_path(&self.sessions_base, &self.cfg.workspace).ok();
+            self.checkpoint =
+                config::next_session_path(&self.sessions_base, &self.cfg.workspace).ok();
         }
     }
 
@@ -507,7 +516,10 @@ impl Worker {
         let rows = config::list_sessions(&self.sessions_base)
             .into_iter()
             .map(|file| {
-                let active_here = active.as_ref().map(|mine| mine == &file.path).unwrap_or(false);
+                let active_here = active
+                    .as_ref()
+                    .map(|mine| mine == &file.path)
+                    .unwrap_or(false);
                 crate::state::SessionRow {
                     path: file.path,
                     title: file.title.unwrap_or_else(|| "Saved session".into()),
@@ -596,8 +608,12 @@ impl Worker {
 
     fn save_session(&mut self) {
         self.allocate_checkpoint();
-        let Some(path) = self.checkpoint.clone() else { return };
-        let Some(agent) = self.agent.as_ref() else { return };
+        let Some(path) = self.checkpoint.clone() else {
+            return;
+        };
+        let Some(agent) = self.agent.as_ref() else {
+            return;
+        };
         if agent.session().history.is_empty() {
             return;
         }
@@ -634,14 +650,24 @@ impl EventSink for Sink {
                 id: id.to_owned(),
                 note: format!("{status:?}"),
             },
-            Event::ToolResult { id, content, is_error, code } => UiEvent::ToolResult {
+            Event::ToolResult {
+                id,
+                content,
+                is_error,
+                code,
+            } => UiEvent::ToolResult {
                 id: id.to_owned(),
                 content: content.to_owned(),
                 is_error,
                 code,
             },
             Event::Usage(usage) => UiEvent::Usage(usage),
-            Event::RetryWait { error, delay, attempt, total } => UiEvent::RetryWait {
+            Event::RetryWait {
+                error,
+                delay,
+                attempt,
+                total,
+            } => UiEvent::RetryWait {
                 error: error.to_owned(),
                 delay_ms: delay.as_millis() as u64,
                 attempt,

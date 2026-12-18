@@ -2,8 +2,8 @@
 //! events the worker sends, and the commands the UI sends back.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use rhema_core::output::Usage;
@@ -112,7 +112,12 @@ pub enum LivePhase {
     #[default]
     Thinking,
     Running,
-    Retrying { error: String, attempt: u32, total: u32, deadline_ms: u64 },
+    Retrying {
+        error: String,
+        attempt: u32,
+        total: u32,
+        deadline_ms: u64,
+    },
 }
 
 /// One provider instance row in the settings' Providers page.
@@ -333,7 +338,8 @@ impl App {
 
     /// The footer's model read: bare of its vendor prefix.
     pub fn footer_model(&self) -> Option<String> {
-        self.model().map(|m| m.rsplit('/').next().unwrap_or(m).to_owned())
+        self.model()
+            .map(|m| m.rsplit('/').next().unwrap_or(m).to_owned())
     }
 }
 
@@ -366,19 +372,49 @@ pub enum Cmd {
 pub enum UiEvent {
     /// A turn began.
     TurnStart,
-    StepStart { iteration: u32 },
+    StepStart {
+        iteration: u32,
+    },
     ThinkingDelta(String),
     TextDelta(String),
-    ToolCallStart { id: String, name: String },
-    ToolCallArgsDelta { id: String, delta: String },
-    ToolOutputDelta { id: String, chunk: String },
-    ToolStatusNote { id: String, note: String },
-    ToolResult { id: String, content: String, is_error: bool, code: Option<i32> },
+    ToolCallStart {
+        id: String,
+        name: String,
+    },
+    ToolCallArgsDelta {
+        id: String,
+        delta: String,
+    },
+    ToolOutputDelta {
+        id: String,
+        chunk: String,
+    },
+    ToolStatusNote {
+        id: String,
+        note: String,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+        code: Option<i32>,
+    },
     Usage(Usage),
-    RetryWait { error: String, delay_ms: u64, attempt: u32, total: u32 },
-    StepEnd { usage: Usage },
+    RetryWait {
+        error: String,
+        delay_ms: u64,
+        attempt: u32,
+        total: u32,
+    },
+    StepEnd {
+        usage: Usage,
+    },
     /// The turn finished: the full reply, the session's cost so far.
-    TurnDone { ok: bool, error: Option<String>, cost: f64 },
+    TurnDone {
+        ok: bool,
+        error: Option<String>,
+        cost: f64,
+    },
     /// The catalog arrived.
     Catalog(Vec<ModelCard>),
     /// The session's model changed (settings or picker).
@@ -402,7 +438,10 @@ pub enum UiEvent {
     /// The saved-session list.
     Sessions(Vec<SessionRow>),
     /// An approval gate hit.
-    Approval { command: String, answer: Sender<bool> },
+    Approval {
+        command: String,
+        answer: Sender<bool>,
+    },
 }
 
 /// The waker helper: wakes the UI thread when events land.
@@ -421,4 +460,3 @@ pub fn tool_row_mut<'a>(rows: &'a mut Vec<Row>, id: &str) -> Option<&'a mut Tool
         _ => None,
     })
 }
-

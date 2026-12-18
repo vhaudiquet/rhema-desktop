@@ -3,14 +3,12 @@
 //! Providers, Models, Agent, Appearance, About.
 
 use rune::tok::{radius, space, type_};
-use rune::{Color, El, col, el, icon, row, text};
+use rune::{col, el, icon, row, text, Color, El};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, Switch, TextField};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
-use crate::state::{
-    App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_KINDS, SettingsSection,
-};
+use crate::state::{App, CatalogState, SettingsSection, KIND_TAKES_BASE_URL, PROVIDER_KINDS};
 
 /// Builds the settings dialog into `layer`.
 pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -31,7 +29,10 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             s.settings.pos = at;
         })
         .resizable(s.settings.size, |s: &mut App, size| {
-            let clamped = [size[0].max(640.0).min(1280.0), size[1].max(420.0).min(900.0)];
+            let clamped = [
+                size[0].max(640.0).min(1280.0),
+                size[1].max(420.0).min(900.0),
+            ];
             s.settings.size = clamped;
             clamped
         })
@@ -63,8 +64,7 @@ fn rail(s: &App, t: &Theme) -> El {
 fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
     let active = s.settings.section == section;
     let key = format!("rail-{section:?}");
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(section.label())
         .w_full()
@@ -72,14 +72,18 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
         .px(space::S2)
         .center_y()
         .radius(radius::SM)
-        .fill(if active { t.elevated } else { Color::TRANSPARENT })
+        .fill(if active {
+            t.elevated
+        } else {
+            Color::TRANSPARENT
+        })
         .hover(t.elevated)
         .on_press(move |s: &mut App| s.settings.section = section)
-        .child(
-            text(section.label())
-                .font(type_::LABEL)
-                .color(if active { t.accent_text } else { t.text2 }),
-        )
+        .child(text(section.label()).font(type_::LABEL).color(if active {
+            t.accent_text
+        } else {
+            t.text2
+        }))
 }
 
 /// The active section's page.
@@ -117,7 +121,12 @@ fn page_header(title: &str, hint: &str, t: &Theme) -> El {
         .w_full()
         .gap(2.0)
         .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-        .child(text(hint.to_owned()).font(type_::LABEL).color(t.text3).wrap())
+        .child(
+            text(hint.to_owned())
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        )
 }
 
 // --- Providers -----------------------------------------------------------
@@ -199,13 +208,13 @@ fn instance_row(
                         .gap(space::S2)
                         .center_y()
                         .child(
-                            text(instance.name.clone()).truncate()
+                            text(instance.name.clone())
+                                .truncate()
                                 .font(type_::LABEL)
                                 .color(if active { t.accent_text } else { t.text }),
                         )
                         .children(instance.active.then(|| {
-                            el()
-                                .key("active-pill")
+                            el().key("active-pill")
                                 .h(18.0)
                                 .px(space::S2)
                                 .center_y()
@@ -262,15 +271,18 @@ fn add_provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvid
     for (index, (_, label)) in PROVIDER_KINDS.iter().enumerate() {
         let selected = add.kind == index;
         row_buf.push(
-            el()
-                .key(format!("kind-{index}"))
+            el().key(format!("kind-{index}"))
                 .role("button")
                 .label(*label)
                 .h(26.0)
                 .px(space::S2)
                 .center_y()
                 .radius(radius::SM)
-                .fill(if selected { t.accent.alpha(0.18) } else { t.surface })
+                .fill(if selected {
+                    t.accent.alpha(0.18)
+                } else {
+                    t.surface
+                })
                 .border(1.0, if selected { t.accent } else { t.border })
                 .on_press(move |s: &mut App| {
                     if let Some(add) = s.settings.add.as_mut() {
@@ -310,9 +322,7 @@ fn add_provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvid
             row()
                 .w_full()
                 .gap(space::S3)
-                .child(
-                    field("Name", &add.name, "personal", t).grow(1.0),
-                )
+                .child(field("Name", &add.name, "personal", t).grow(1.0))
                 .child(field("API key", &add.key, "sk-…", t).grow(2.0)),
         );
     if takes_base_url {
@@ -350,7 +360,9 @@ fn field(label: &'static str, edit: &rune::TextEdit, placeholder: &str, t: &Them
 
 fn save_provider(s: &mut App) {
     let (name, kind, key, base_url) = {
-        let Some(add) = s.settings.add.as_ref() else { return };
+        let Some(add) = s.settings.add.as_ref() else {
+            return;
+        };
         let kind = PROVIDER_KINDS
             .get(add.kind)
             .map(|(kind, _)| kind.to_owned())
@@ -404,13 +416,13 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(match &s.catalog {
-                    CatalogState::Idle => text("catalog not loaded").font(type_::LABEL).color(t.text3),
-                    CatalogState::Fetching => text("fetching…").font(type_::LABEL).color(t.text3),
-                    CatalogState::Ready(rows) => {
-                        text(format!("{} models", rows.len()))
-                            .font(type_::LABEL)
-                            .color(t.text3)
+                    CatalogState::Idle => {
+                        text("catalog not loaded").font(type_::LABEL).color(t.text3)
                     }
+                    CatalogState::Fetching => text("fetching…").font(type_::LABEL).color(t.text3),
+                    CatalogState::Ready(rows) => text(format!("{} models", rows.len()))
+                        .font(type_::LABEL)
+                        .color(t.text3),
                     CatalogState::Failed(err) => {
                         text(err.clone()).font(type_::LABEL).color(t.error).wrap()
                     }
@@ -440,7 +452,12 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
     let price = model
         .card
         .pricing
-        .map(|p| format!("${:.2}/${:.2} per Mtok", p.input_per_mtok, p.output_per_mtok))
+        .map(|p| {
+            format!(
+                "${:.2}/${:.2} per Mtok",
+                p.input_per_mtok, p.output_per_mtok
+            )
+        })
         .unwrap_or_else(|| "price n/a".to_owned());
     let selected = model.selected;
     row()
@@ -450,7 +467,11 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .gap(space::S3)
         .center_y()
         .radius(radius::MD)
-        .fill(if selected { t.accent.alpha(0.10) } else { t.surface })
+        .fill(if selected {
+            t.accent.alpha(0.10)
+        } else {
+            t.surface
+        })
         .border(1.0, if selected { t.accent } else { t.border })
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
@@ -466,13 +487,18 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
                         .color(if selected { t.accent_text } else { t.text }),
                 )
                 .child(
-                    text(model.card.id.clone()).truncate()
+                    text(model.card.id.clone())
+                        .truncate()
                         .font(type_::MONO_CAPTION.mono())
                         .color(t.text3),
                 ),
         )
         .child(rune::el().grow(1.0).min_w(0.0))
-        .child(text(context).font(type_::MONO_CAPTION.mono()).color(t.text3))
+        .child(
+            text(context)
+                .font(type_::MONO_CAPTION.mono())
+                .color(t.text3),
+        )
         .child(text(price).font(type_::MONO_CAPTION.mono()).color(t.text3))
         .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
 }
@@ -486,11 +512,7 @@ fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .key("agent-pane")
         .w_full()
         .gap(space::S3)
-        .child(page_header(
-            "Agent",
-            "How the session runs its turns.",
-            t,
-        ))
+        .child(page_header("Agent", "How the session runs its turns.", t))
         .child(
             row()
                 .w_full()
@@ -515,9 +537,7 @@ fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
                     Switch::new(asks)
                         .on_toggle(|s: &mut App| {
                             let next = !s.gate.ask.load(std::sync::atomic::Ordering::Relaxed);
-                            s.gate
-                                .ask
-                                .store(next, std::sync::atomic::Ordering::Relaxed);
+                            s.gate.ask.store(next, std::sync::atomic::Ordering::Relaxed);
                         })
                         .build(k),
                 ),
@@ -543,45 +563,46 @@ fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 )
                 .child(rune::el().grow(1.0).min_w(0.0))
                 .child(
-                    row()
-                        .gap(4.0)
-                        .children(
-                            [("Low", rhema_core::request::ThinkingEffort::Low),
-                             ("Medium", rhema_core::request::ThinkingEffort::Medium),
-                             ("High", rhema_core::request::ThinkingEffort::High)]
-                                .into_iter()
-                                .map(|(label, value)| {
-                                    let selected = effort == value;
-                                    el()
-                                        .key(format!("effort-{label}"))
-                                        .role("button")
-                                        .label(label)
-                                        .h(26.0)
-                                        .px(space::S2)
-                                        .center_y()
-                                        .radius(radius::SM)
-                                        .fill(if selected { t.accent.alpha(0.18) } else { t.surface })
-                                        .border(1.0, if selected { t.accent } else { t.border })
-                                        .on_press(move |s: &mut App| {
-                                            s.thinking = value;
-                                            s.cmds
-                                                .send(crate::state::Cmd::SetThinking(value))
-                                                .ok();
-                                            let name = match value {
-                                                rhema_core::request::ThinkingEffort::Low => "low",
-                                                rhema_core::request::ThinkingEffort::Medium => "medium",
-                                                _ => "high",
-                                            };
-                                            let _ = s.cfg.set_thinking(name);
-                                        })
-                                        .child(
-                                            text(label)
-                                                .font(type_::LABEL)
-                                                .color(if selected { t.accent_text } else { t.text2 }),
-                                        )
+                    row().gap(4.0).children(
+                        [
+                            ("Low", rhema_core::request::ThinkingEffort::Low),
+                            ("Medium", rhema_core::request::ThinkingEffort::Medium),
+                            ("High", rhema_core::request::ThinkingEffort::High),
+                        ]
+                        .into_iter()
+                        .map(|(label, value)| {
+                            let selected = effort == value;
+                            el().key(format!("effort-{label}"))
+                                .role("button")
+                                .label(label)
+                                .h(26.0)
+                                .px(space::S2)
+                                .center_y()
+                                .radius(radius::SM)
+                                .fill(if selected {
+                                    t.accent.alpha(0.18)
+                                } else {
+                                    t.surface
                                 })
-                                .collect::<Vec<El>>(),
-                        ),
+                                .border(1.0, if selected { t.accent } else { t.border })
+                                .on_press(move |s: &mut App| {
+                                    s.thinking = value;
+                                    s.cmds.send(crate::state::Cmd::SetThinking(value)).ok();
+                                    let name = match value {
+                                        rhema_core::request::ThinkingEffort::Low => "low",
+                                        rhema_core::request::ThinkingEffort::Medium => "medium",
+                                        _ => "high",
+                                    };
+                                    let _ = s.cfg.set_thinking(name);
+                                })
+                                .child(text(label).font(type_::LABEL).color(if selected {
+                                    t.accent_text
+                                } else {
+                                    t.text2
+                                }))
+                        })
+                        .collect::<Vec<El>>(),
+                    ),
                 ),
         )
 }
@@ -593,7 +614,11 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .key("appearance-pane")
         .w_full()
         .gap(space::S3)
-        .child(page_header("Appearance", "The window's own look, saved beside the config.", t))
+        .child(page_header(
+            "Appearance",
+            "The window's own look, saved beside the config.",
+            t,
+        ))
         .child(
             row()
                 .w_full()
@@ -606,14 +631,12 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(text("Theme").font(type_::LABEL).color(t.text))
                 .child(rune::el().grow(1.0).min_w(0.0))
                 .child(
-                    row()
-                        .gap(4.0)
-                        .children([Appearance::Dark, Appearance::Light]
+                    row().gap(4.0).children(
+                        [Appearance::Dark, Appearance::Light]
                             .into_iter()
                             .map(|choice| {
                                 let selected = s.appearance == choice;
-                                el()
-                                    .key(format!("appearance-{choice:?}"))
+                                el().key(format!("appearance-{choice:?}"))
                                     .role("button")
                                     .label(match choice {
                                         Appearance::Dark => "Dark",
@@ -623,7 +646,11 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                                     .px(space::S2)
                                     .center_y()
                                     .radius(radius::SM)
-                                    .fill(if selected { t.accent.alpha(0.18) } else { t.surface })
+                                    .fill(if selected {
+                                        t.accent.alpha(0.18)
+                                    } else {
+                                        t.surface
+                                    })
                                     .border(1.0, if selected { t.accent } else { t.border })
                                     .on_press(move |s: &mut App| {
                                         s.appearance = choice;
@@ -641,7 +668,8 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                                         .color(if selected { t.accent_text } else { t.text2 }),
                                     )
                             })
-                            .collect::<Vec<El>>()),
+                            .collect::<Vec<El>>(),
+                    ),
                 ),
         )
         .child(
@@ -685,7 +713,8 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .fill(t.surface)
                 .border(1.0, t.border)
                 .child(
-                    col().gap(2.0)
+                    col()
+                        .gap(2.0)
                         .child(text("Palette").font(type_::LABEL).color(t.text))
                         .child(
                             text("Jadeite \u{b7} the reference terminal's palette")
@@ -695,14 +724,20 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 )
                 .child(rune::el().grow(1.0).min_w(0.0))
                 .child(
-                    row()
-                        .gap(4.0)
-                        .children([t.accent, t.accent_text, t.ok, t.warn, t.error]
+                    row().gap(4.0).children(
+                        [t.accent, t.accent_text, t.ok, t.warn, t.error]
                             .into_iter()
                             .map(|color| {
-                                el().key("swatch").size(16.0, 16.0).radius(4.0).fill(color).size(16.0, 16.0).radius(4.0).fill(color)
+                                el().key("swatch")
+                                    .size(16.0, 16.0)
+                                    .radius(4.0)
+                                    .fill(color)
+                                    .size(16.0, 16.0)
+                                    .radius(4.0)
+                                    .fill(color)
                             })
-                            .collect::<Vec<El>>()),
+                            .collect::<Vec<El>>(),
+                    ),
                 ),
         )
 }

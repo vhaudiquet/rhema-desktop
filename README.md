@@ -7,9 +7,11 @@ rendered) instead of a terminal grid.
 ## What works
 
 - **Turns** stream live: assistant text renders as markdown with
-  highlighted code blocks, prompts sit in chat bubbles, and a spinner
-  strip shows the thinking phase with the reasoning tail. Esc cancels
-  the running turn.
+  highlighted code blocks (long lines wrap), prompts sit in chat
+  bubbles, and a spinner strip shows the thinking phase with the
+  reasoning tail. Esc cancels the running turn. Sessions past 400
+  rows render the tail with a note marking the cut, so huge resumed
+  histories stay at full frame rate.
 - **Tool calls** read as sentences: `cat README.md` renders as "Read
   file README.md" under a Lucide document glyph, `rg` as "Grepped
   'pattern' in src/", `printf > file` as "Write file x". The labels
@@ -18,6 +20,9 @@ rendered) instead of a terminal grid.
   carries its exit code and expands to the full output.
 - **Icons** are Lucide throughout, one SVG set at a 24 view box,
   stroke drawn, tinted per element.
+- **Scroll bar** tracks the transcript: a native-style thumb on the
+  right edge, always visible while the conversation overflows, wheel
+  and drag like the platform's own.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar lists

@@ -40,7 +40,5 @@ lucide!(GIT_BRANCH, "git-branch");
 
 lucide!(PLAY, "play");
 
-
-
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");

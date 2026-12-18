@@ -42,3 +42,9 @@ sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "641a856038701
 parley_engine = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
 naga = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+
+# The default full debuginfo blows past macOS's 16 MB __eh_frame limit
+# (the linker warns) and doubles build time. Line tables keep panic
+# locations without the bulk.
+[profile.dev]
+debug = "line-tables-only"
