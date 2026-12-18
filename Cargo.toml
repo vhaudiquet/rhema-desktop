@@ -29,13 +29,15 @@ anyhow = "1"
 [profile.release]
 opt-level = 2
 
-# Rune vendors patched versions of these five crates (its root workspace
-# patches them; a dependency's [patch] never propagates, so every app
-# building Rune repeats them). The copies under ~/.cache/rhema/rune-vendor
-# are the rune repo's vendor/ crates at rev 641a8560.
+# Rune is pre-release: depend on one pinned dev rev and patch every
+# forked transitive crate out of the same rev of Rune's repository (the
+# path patches inside Rune's own checkout do not reach a workspace that
+# depends on it; see crates/rune/README.md, "Depending on Rune"). Every
+# entry below must share the rev of the `rune` dependency above; bump
+# them together.
 [patch.crates-io]
-wgpu-hal = { path = "/home/vhaudiquet/.cache/rhema/rune-vendor/wgpu-hal" }
-naga = { path = "/home/vhaudiquet/.cache/rhema/rune-vendor/naga" }
-winit = { path = "/home/vhaudiquet/.cache/rhema/rune-vendor/winit" }
-sctk-adwaita = { path = "/home/vhaudiquet/.cache/rhema/rune-vendor/sctk-adwaita" }
-parley_engine = { path = "/home/vhaudiquet/.cache/rhema/rune-vendor/parley_engine" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
