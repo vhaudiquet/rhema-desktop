@@ -719,7 +719,7 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                             Button::new("Deny")
                                 .variant(ButtonVariant::Outline)
                                 .on_press(move |_s: &mut App, _tx: &mut Tx| {
-                                    let _ = answer.send(false);
+                                    let _ = answer.send(crate::state::PermissionChoice::Deny);
                                 })
                                 .build(k),
                         )
@@ -727,7 +727,10 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                             Button::new("Always")
                                 .variant(ButtonVariant::Outline)
                                 .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    let _ = pending_answer(&command_always, s, true);
+                                    let _ = pending_answer(
+                                        s,
+                                        crate::state::PermissionChoice::AllowAlways,
+                                    );
                                     s.cmds
                                         .send(crate::state::Cmd::AllowAlways(
                                             command_always.clone(),
@@ -740,7 +743,7 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                             Button::new("Allow")
                                 .variant(ButtonVariant::Submit)
                                 .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    let _ = pending_answer(&command, s, true);
+                                    let _ = pending_answer(s, crate::state::PermissionChoice::Allow);
                                 })
                                 .build(k),
                         ),
@@ -748,9 +751,9 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         )
 }
 
-fn pending_answer(_command: &str, s: &mut App, approved: bool) -> Result<(), ()> {
+fn pending_answer(s: &mut App, choice: crate::state::PermissionChoice) -> Result<(), ()> {
     if let Some(pending) = s.pending_approval.take() {
-        let _ = pending.answer.send(approved);
+        let _ = pending.answer.send(choice);
         Ok(())
     } else {
         Err(())
@@ -763,7 +766,12 @@ fn running_strip(s: &App, t: &Theme) -> El {
     if !s.running {
         return el();
     }
-    let live = s.live.clone().unwrap_or_default();
+    // A running marker without a live turn (the strip rendered in the
+    // gap before the first event) counts from now, not the epoch.
+    let live = s.live.clone().unwrap_or_else(|| crate::state::LiveTurn {
+        started_ms: now_ms(),
+        ..crate::state::LiveTurn::default()
+    });
     // Clamped so a clock jump mid-run cannot spell nonsense.
     let elapsed = now_ms()
         .checked_sub(live.started_ms)

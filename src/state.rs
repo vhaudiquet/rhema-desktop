@@ -196,11 +196,22 @@ pub enum CatalogState {
     Failed(String),
 }
 
-/// A pending command approval: the worker is blocked on the answer.
+/// What the user chose on an approval card. The embedded gate reads
+/// allow and deny; "always" also lands in its session set. The ACP
+/// agent reads all three off the wire and remembers "always" itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionChoice {
+    Deny,
+    Allow,
+    AllowAlways,
+}
+
+/// A pending command approval: the worker (embedded) or the agent's
+/// permission request (ACP) is waiting on the answer.
 #[derive(Clone)]
 pub struct PendingApproval {
     pub command: String,
-    pub answer: Sender<bool>,
+    pub answer: Sender<PermissionChoice>,
 }
 
 /// A toast notice: a worker-side failure worth showing.
@@ -518,6 +529,12 @@ pub enum UiEvent {
         id: String,
         name: String,
     },
+    /// A call's display line arrived after the call did (the ACP wire
+    /// names a call in its completed update, not its announce).
+    ToolCallName {
+        id: String,
+        name: String,
+    },
     ToolCallArgsDelta {
         id: String,
         delta: String,
@@ -553,8 +570,9 @@ pub enum UiEvent {
         cost: f64,
     },
     /// The full config resolved in the worker (secret store included)
-    /// after the window opened on the light one.
-    Booted(Cfg),
+    /// after the window opened on the light one. Boxed: the enum's
+    /// small variants dominate every frame's move.
+    Booted(Box<Cfg>),
     /// The catalog arrived.
     Catalog(Vec<ModelRow>),
     /// The session's model changed (settings or picker).
@@ -580,7 +598,7 @@ pub enum UiEvent {
     /// An approval gate hit.
     Approval {
         command: String,
-        answer: Sender<bool>,
+        answer: Sender<PermissionChoice>,
     },
 }
 

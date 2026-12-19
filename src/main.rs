@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-mod wire;
+mod acp;
 mod agent;
 mod config;
 mod icons;
@@ -13,13 +13,16 @@ mod settings;
 mod state;
 mod transcript;
 mod view;
+mod wire;
 
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
-use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, Notice, NoticeKind, Row, ToolRow, UiEvent};
+use state::{
+    App, CatalogState, Cmd, LivePhase, LiveTurn, Notice, NoticeKind, Row, ToolRow, UiEvent,
+};
 
 fn main() {
     // A workspace arrives as a bare path argument; anything else in the
@@ -246,7 +249,7 @@ fn main() {
         }),
         ("approval", |s: &mut App| {
             demo_rows(s);
-            let (tx, _rx) = std::sync::mpsc::channel::<bool>();
+            let (tx, _rx) = std::sync::mpsc::channel::<state::PermissionChoice>();
             s.pending_approval = Some(state::PendingApproval {
                 command: "cargo test -p parser -- --ignored".into(),
                 answer: tx,
@@ -539,6 +542,11 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 live.phase = LivePhase::Running;
             }
         }
+        UiEvent::ToolCallName { id, name } => {
+            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                tool.name = name;
+            }
+        }
         UiEvent::ToolCallArgsDelta { id, delta } => {
             if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
                 tool.args.push_str(&delta);
@@ -646,6 +654,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
             s.notices.truncate(8);
         }
         UiEvent::Booted(cfg) => {
+            let cfg = *cfg;
             s.thinking = cfg.profile().thinking_effort();
             s.cfg = cfg;
         }
@@ -660,8 +669,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
             // A catalog the user is looking at keeps its rows; the
             // next open or refresh re-fetches against the new instance.
             let watching = s.picker.open
-                || (s.settings_open
-                    && s.settings.section == crate::state::SettingsSection::Models);
+                || (s.settings_open && s.settings.section == crate::state::SettingsSection::Models);
             if changed && !watching {
                 s.catalog = CatalogState::Idle;
             }
@@ -729,7 +737,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match ev.key {
         Key::Escape if s.pending_approval.is_some() => {
             if let Some(pending) = s.pending_approval.take() {
-                let _ = pending.answer.send(false);
+                let _ = pending.answer.send(state::PermissionChoice::Deny);
             }
             true
         }

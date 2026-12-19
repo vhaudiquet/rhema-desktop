@@ -8,17 +8,17 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use rhema_core::EventSink;
 use rhema_core::output::Usage;
 use rhema_core::request::ThinkingEffort;
-use rhema_core::EventSink;
 use rhema_core::{Event, ModelProvider, Session};
 use rhema_host_agent::HostAgent;
 use rhema_provider::Pricing;
 use rhema_provider_registry as registry;
 
 use crate::config::{self, Cfg};
+use crate::state::{BackendInfo, Cmd, UiEvent, wake};
 use crate::wire;
-use crate::state::{wake, BackendInfo, Cmd, UiEvent};
 
 /// The worker thread's whole state.
 pub struct Worker {
@@ -46,6 +46,9 @@ pub struct Worker {
     /// The session wiring: the jobs subscription, the subagent
     /// registry, and the endpoint keepalives, held beside the agent.
     wiring: Option<wire::SessionWiring>,
+    /// The ACP backend, when the spawn is enabled and survived the
+    /// handshake. `None` is the embedded agent, the default.
+    acp: Option<crate::acp::Acp>,
 }
 
 /// The approval gate: the desktop's counterpart of the TUI's
@@ -127,7 +130,7 @@ impl rhema_host_agent::Approval for ApprovalGate {
                 return true;
             }
         }
-        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<bool>();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<crate::state::PermissionChoice>();
         {
             let events = self
                 .events
@@ -150,8 +153,9 @@ impl rhema_host_agent::Approval for ApprovalGate {
         }
         self.wake();
         match answer_rx.recv() {
-            Ok(true) => true,
-            Ok(false) => false,
+            Ok(crate::state::PermissionChoice::Allow)
+            | Ok(crate::state::PermissionChoice::AllowAlways) => true,
+            Ok(crate::state::PermissionChoice::Deny) => false,
             // The answerer dropped (window closed): decline, fail-safe.
             Err(_) => false,
         }
@@ -193,6 +197,7 @@ pub fn start(
         queued: Vec::new(),
         busy: false,
         wiring: None,
+        acp: None,
         cfg,
         home,
     };
@@ -206,8 +211,12 @@ pub fn start(
 
 impl Worker {
     fn run(mut self) {
+        // The ACP connection and the agent's own turn tasks share the
+        // runtime when the subprocess backend runs; four workers keep
+        // a parked approval from starving the dispatch.
+        let workers = if crate::acp::enabled() { 4 } else { 2 };
         let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .build()
         {
@@ -226,7 +235,7 @@ impl Worker {
         // with the secret store now and hand the full one to the view.
         match crate::config::Cfg::boot(&self.cfg.workspace) {
             Ok(cfg) => {
-                let _ = self.events.send(UiEvent::Booted(cfg.clone()));
+                let _ = self.events.send(UiEvent::Booted(Box::new(cfg.clone())));
                 self.cfg = cfg;
             }
             Err(err) => {
@@ -236,7 +245,37 @@ impl Worker {
                 ));
             }
         }
-        // The backend resolves first; its failure is the onboarding state.
+        // The ACP backend runs when enabled and its handshake is
+        // through (it emits its own backend and session events); the
+        // embedded agent is the default and the fallback, its failure
+        // the onboarding state.
+        if crate::acp::enabled() {
+            match crate::acp::Acp::start(
+                rt.handle(),
+                self.cfg.workspace.clone(),
+                self.events.clone(),
+                self.waker.clone(),
+            ) {
+                Ok(handle) => {
+                    self.acp = Some(handle);
+                    loop {
+                        match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
+                            Ok(cmd) => self.dispatch(&rt, cmd),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                        wake(&self.waker);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    let _ = self.events.send(UiEvent::Notice(
+                        format!("ACP agent unavailable ({err:#}); using the embedded agent"),
+                        crate::state::NoticeKind::Error,
+                    ));
+                }
+            }
+        }
         match self.resolve_backend() {
             Ok(info) => {
                 let _ = self.events.send(UiEvent::BackendReady(info));
@@ -261,43 +300,122 @@ impl Worker {
 
     /// One command's handling, the loop body.
     fn dispatch(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
-            match cmd {
-                Cmd::Submit { prompt, images } => {
-                    self.queued.push((prompt, images));
-                    // Every queued prompt is its own turn, in order.
-                    while let Some((prompt, images)) = self.next_prompt() {
-                        self.run_turn(&rt, prompt, images);
-                    }
-                }
-                Cmd::Cancel => {
-                    if let Some(cancel) = self.cancel_flag.clone() {
-                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                Cmd::Resume(path) => self.resume(path),
-                Cmd::NewSession => self.new_session(),
-                Cmd::SetModel(model) => self.set_model(model),
-                Cmd::FetchCatalog => self.fetch_catalog(&rt),
-                Cmd::RebuildBackend => {
-                    self.queued.clear();
-                    match self.resolve_backend() {
-                        Ok(info) => {
-                            let _ = self.events.send(UiEvent::BackendReady(info));
-                        }
-                        Err(err) => {
-                            let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
-                        }
-                    }
-                    self.refresh_sessions();
-                }
-                Cmd::AllowAlways(command) => {
-                    self.approval
-                        .allowed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(command);
+        if self.acp.is_some() {
+            self.dispatch_acp(cmd);
+            return;
+        }
+        match cmd {
+            Cmd::Submit { prompt, images } => {
+                self.queued.push((prompt, images));
+                // Every queued prompt is its own turn, in order.
+                while let Some((prompt, images)) = self.next_prompt() {
+                    self.run_turn(&rt, prompt, images);
                 }
             }
+            Cmd::Cancel => {
+                if let Some(cancel) = self.cancel_flag.clone() {
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Cmd::Resume(path) => self.resume(path),
+            Cmd::NewSession => self.new_session(),
+            Cmd::SetModel(model) => self.set_model(model),
+            Cmd::FetchCatalog => self.fetch_catalog(&rt),
+            Cmd::RebuildBackend => {
+                self.queued.clear();
+                match self.resolve_backend() {
+                    Ok(info) => {
+                        let _ = self.events.send(UiEvent::BackendReady(info));
+                    }
+                    Err(err) => {
+                        let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                    }
+                }
+                self.refresh_sessions();
+            }
+            Cmd::AllowAlways(command) => {
+                self.approval
+                    .allowed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(command);
+            }
+        }
+    }
+
+    /// A command on the ACP backend: forward it. Busy gating is the
+    /// agent's (it parks prompts), the UI already drew queued bubbles,
+    /// and only the actions the embedded path refuses mid-turn stay
+    /// refused for the same UX.
+    fn dispatch_acp(&mut self, cmd: Cmd) {
+        let Some(acp) = self.acp.as_ref() else {
+            return;
+        };
+        match cmd {
+            Cmd::Submit { prompt, images } => acp.submit(prompt, images),
+            Cmd::Cancel => acp.cancel(),
+            Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
+            Cmd::NewSession | Cmd::SetModel(_) | Cmd::RebuildBackend if self.busy_running() => {}
+            Cmd::NewSession => acp.new_session(),
+            Cmd::SetModel(qualified) => acp.set_model(qualified),
+            Cmd::FetchCatalog => acp.catalog(),
+            Cmd::RebuildBackend => self.restart_acp(),
+            Cmd::AllowAlways(command) => {
+                self.approval
+                    .allowed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(command);
+            }
+        }
+    }
+
+    /// Whether a turn is live: the worker's own marker on the
+    /// embedded path, the connection's Running/Idle mirror on ACP.
+    fn busy_running(&self) -> bool {
+        match self.acp.as_ref() {
+            Some(acp) => acp.busy.load(std::sync::atomic::Ordering::Relaxed),
+            None => self.busy,
+        }
+    }
+
+    /// Tears the ACP subprocess down and spawns a fresh one; the old
+    /// session survives in the agent's store.
+    fn restart_acp(&mut self) {
+        if let Some(old) = self.acp.take() {
+            old.shutdown();
+        }
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(_) => return,
+        };
+        match crate::acp::Acp::start(
+            &handle,
+            self.cfg.workspace.clone(),
+            self.events.clone(),
+            self.waker.clone(),
+        ) {
+            Ok(handle) => self.acp = Some(handle),
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("ACP agent unavailable ({err:#}); using the embedded agent"),
+                    crate::state::NoticeKind::Error,
+                ));
+                // The embedded agent takes over, the same fallback the
+                // boot has.
+                match self.resolve_backend() {
+                    Ok(info) => {
+                        let _ = self.events.send(UiEvent::BackendReady(info));
+                    }
+                    Err(fallback) => {
+                        let _ = self
+                            .events
+                            .send(UiEvent::BackendFailed(format!("{fallback:#}")));
+                    }
+                }
+                self.refresh_sessions();
+            }
+        }
     }
 
     /// Pushes finished-job notices to the UI, whatever turn is
@@ -340,7 +458,12 @@ impl Worker {
         }
     }
 
-    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, mut prompt: String, images: Vec<rhema_core::message::Image>) {
+    fn run_turn(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        mut prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    ) {
         // The idle path for finished background jobs: their
         // notification lines ride as this turn's prompt (the take
         // retires them, so the steering drain will not repeat them
@@ -367,9 +490,7 @@ impl Worker {
                 waker: waker.clone(),
             };
             if images.is_empty() {
-                agent
-                    .turn_with_cancel(prompt, &mut sink, cancel)
-                    .await
+                agent.turn_with_cancel(prompt, &mut sink, cancel).await
             } else {
                 let message = rhema_core::message::Message::text_with_images(
                     rhema_core::message::Role::User,
@@ -578,9 +699,7 @@ impl Worker {
         self.listing = None;
         let built = self
             .resolve_provider()
-            .and_then(|info| {
-                self.build_agent(session).map(|()| info)
-            });
+            .and_then(|info| self.build_agent(session).map(|()| info));
         let switched = built.is_ok();
         let _ = self.events.send(match built {
             Ok(info) => UiEvent::BackendReady(info),
