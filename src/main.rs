@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod wire;
 mod agent;
 mod config;
 mod icons;
@@ -61,7 +62,7 @@ fn main() {
     ];
 
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
-    let (cmds, events, gate) = agent::start(cfg.clone(), waker.clone());
+    let (cmds, events, _gate) = agent::start(cfg.clone(), waker.clone());
 
     // The headless test hook: a prompt submitted through the composer's
     // own path once the frame loop runs, so a real turn can be watched
@@ -100,7 +101,6 @@ fn main() {
         images: None,
         pending_approval: None,
         prefs,
-        gate,
         window_title: None,
         focused_once: false,
     };
@@ -247,6 +247,21 @@ fn main() {
                 answer: tx,
             });
         }),
+        ("add-provider", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Providers;
+            s.settings.add = Some(crate::state::AddProvider::open());
+        }),
+        ("provider-form", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Providers;
+            let mut add = crate::state::AddProvider::open();
+            add.picking = false;
+            add.kind = 5; // Anthropic, the first api-key entry.
+            s.settings.add = Some(add);
+        }),
     ];
 
     let app = rune::App::new_with(spec, move || state);
@@ -349,6 +364,17 @@ fn demo_rows(s: &mut App) {
             args: r#"{"command":"cargo test -p parser -- --nocapture"}"#.into(),
             output: "running 12 tests\ntest parser::tests::greedy_match ... FAILED\n\nfailures: greedy_match asserted Some(3) == None".into(),
             output_lines: 4,
+            exit: Some(0),
+            error: false,
+            running: false,
+            expanded: false,
+        }),
+        Row::Tool(ToolRow {
+            id: "te".into(),
+            name: "bash".into(),
+            args: r#"{"command":"sudo cp target/release/rhema-desktop /usr/local/bin/"}"#.into(),
+            output: String::new(),
+            output_lines: 0,
             exit: Some(0),
             error: false,
             running: false,
@@ -606,7 +632,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
         UiEvent::Notice(text, kind) => {
             s.notices.push(Notice {
                 text: text.clone(),
-                kind,
+                kind: kind.clone(),
             });
             s.rows.push(Row::Meta(match kind {
                 NoticeKind::Error => format!("error · {text}"),

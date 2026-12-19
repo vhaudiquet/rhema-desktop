@@ -14,8 +14,9 @@ use crate::icons;
 /// The sentence and icon for a bash command's effects. `None` when the
 /// command line does not parse; the caller falls back to the raw
 /// command. The count covers the effects past the first, so a
-/// two-effect line can say so.
-pub fn summary(command: &str) -> Option<(&'static Icon, String, usize)> {
+/// two-effect line can say so. `true` when any effect runs under
+/// `sudo`, `doas`, or `su`, the elevated call rhema-code marks.
+pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
     let report = analyze(command).ok()?;
     let first = report.intents.first()?;
     // A command with no modeled effect ("Ran cargo test") would only
@@ -25,7 +26,8 @@ pub fn summary(command: &str) -> Option<(&'static Icon, String, usize)> {
     }
     let icon = icon_for(first.kind.clone());
     let more = report.intents.len() - 1;
-    Some((icon, first.describe(), more))
+    let elevated = report.intents.iter().any(|intent| intent.elevated);
+    Some((icon, first.describe(), more, elevated))
 }
 
 /// The icon for one intent's kind.
@@ -83,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_read_reads_as_a_read() {
-        let (icon, label, more) = summary("cat README.md").expect("parses");
+        let (icon, label, more, _) = summary("cat README.md").expect("parses");
         assert!(std::ptr::eq(icon, &icons::FILE_TEXT));
         assert_eq!(label, "Read file README.md");
         assert_eq!(more, 0);
@@ -91,13 +93,13 @@ mod tests {
 
     #[test]
     fn a_remove_reads_as_a_remove() {
-        let (_, label, _) = summary("rm -rf build/").expect("parses");
+        let (_, label, _, _) = summary("rm -rf build/").expect("parses");
         assert_eq!(label, "Removed build/ (recursive, force)");
     }
 
     #[test]
     fn a_sequence_counts_its_effects() {
-        let (_, _, more) =
+        let (_, _, more, _) =
             summary("printf 'ahoy' > hello.txt && git add hello.txt").expect("parses");
         assert_eq!(more, 1);
     }

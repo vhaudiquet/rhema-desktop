@@ -129,7 +129,6 @@ pub struct InstanceRow {
     pub name: String,
     pub kind: String,
     pub has_key: bool,
-    pub active: bool,
 }
 
 /// A saved session row in the sidebar.
@@ -211,8 +210,12 @@ pub struct Notice {
     pub kind: NoticeKind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
+/// How long the worker's command wait idles before it drains the
+/// wiring's finish feed, so a background job's notice lands even with
+/// no command moving.
+pub const IDLE_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeKind {
     Error,
     Info,
@@ -229,6 +232,8 @@ pub struct SettingsUi {
     pub font_picker: bool,
     /// The picker's filter field.
     pub font_filter: rune::TextEdit,
+    /// The add-provider catalog's filter field.
+    pub add_filter: rune::TextEdit,
     /// The sheet's dragged position and its size.
     pub pos: [f32; 2],
     pub size: [f32; 2],
@@ -241,6 +246,7 @@ impl Default for SettingsUi {
             add: None,
             font_picker: false,
             font_filter: rune::TextEdit::default(),
+            add_filter: rune::TextEdit::default(),
             pos: [180.0, 90.0],
             size: [880.0, 600.0],
         }
@@ -252,7 +258,6 @@ pub enum SettingsSection {
     #[default]
     Providers,
     Models,
-    Agent,
     Appearance,
     About,
 }
@@ -261,7 +266,6 @@ impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
         SettingsSection::Providers,
         SettingsSection::Models,
-        SettingsSection::Agent,
         SettingsSection::Appearance,
         SettingsSection::About,
     ];
@@ -270,17 +274,20 @@ impl SettingsSection {
         match self {
             SettingsSection::Providers => "Providers",
             SettingsSection::Models => "Models",
-            SettingsSection::Agent => "Agent",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::About => "About",
         }
     }
 }
 
-/// The add-provider form's draft: the fields are editors, the kind a
-/// chip selection.
+/// The add-provider dialog's state: a catalog step first (filter and
+/// pick a provider), then the form for the picked kind.
 #[derive(Debug, Clone)]
 pub struct AddProvider {
+    /// True in the catalog step, false once a kind is picked.
+    pub picking: bool,
+    /// The access-kind chip: 0 all, 1 subscription, 2 api, 3 local.
+    pub access: usize,
     pub name: TextEdit,
     pub kind: usize,
     pub key: TextEdit,
@@ -288,24 +295,80 @@ pub struct AddProvider {
     pub error: Option<String>,
 }
 
-/// The provider kinds the add form offers, display label first.
-pub const PROVIDER_KINDS: &[(&str, &str)] = &[
-    ("anthropic", "Anthropic"),
-    ("openai", "OpenAI"),
-    ("openrouter", "OpenRouter"),
-    ("google", "Google"),
-    ("deepseek", "DeepSeek"),
-    ("zai", "Z.ai"),
-    ("mistral", "Mistral"),
-    ("mistral-vibe", "Mistral Vibe"),
-    ("opencode", "OpenCode"),
-    ("copilot", "Copilot"),
-    ("chatgpt", "ChatGPT"),
-    ("llama-cpp", "llama.cpp"),
-];
+impl AddProvider {
+    /// Opens the dialog at its catalog step.
+    pub fn open() -> Self {
+        Self {
+            picking: true,
+            access: 0,
+            name: TextEdit::default(),
+            kind: 0,
+            key: TextEdit::default(),
+            base_url: TextEdit::default(),
+            error: None,
+        }
+    }
+}
+
+/// How a provider kind is reached, the add dialog's filter chips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderAccess {
+    /// A logged-in plan (ChatGPT, GLM Coding Plan, Mistral Vibe,
+    /// OpenCode Go, Copilot).
+    Subscription,
+    /// An API key per use.
+    Api,
+    /// A server on this machine or the network.
+    Local,
+}
+
+impl ProviderAccess {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Subscription => "subscription",
+            Self::Api => "api",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// One kind in the add dialog's catalog: the registry kind, its label,
+/// its access kind, its icon.
+pub struct ProviderEntry {
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub access: ProviderAccess,
+    pub icon: &'static rune::Icon,
+}
 
 /// Kinds whose instance can point at a custom route.
 pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "zai", "mistral", "mistral-vibe", "llama-cpp"];
+
+/// The add dialog's catalog, one entry per kind the registry serves,
+/// in the order the dialog lists them: subscriptions, api keys,
+/// local servers.
+pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
+    ProviderEntry { kind: "chatgpt", label: "ChatGPT", access: ProviderAccess::Subscription, icon: &crate::icons::MESSAGE_SQUARE },
+    ProviderEntry { kind: "zai", label: "Z.ai (GLM)", access: ProviderAccess::Subscription, icon: &crate::icons::ZAP },
+    ProviderEntry { kind: "mistral-vibe", label: "Mistral Vibe", access: ProviderAccess::Subscription, icon: &crate::icons::ACTIVITY },
+    ProviderEntry { kind: "opencode", label: "OpenCode Go", access: ProviderAccess::Subscription, icon: &crate::icons::CODE },
+    ProviderEntry { kind: "copilot", label: "GitHub Copilot", access: ProviderAccess::Subscription, icon: &crate::icons::PLANE },
+    ProviderEntry { kind: "anthropic", label: "Anthropic", access: ProviderAccess::Api, icon: &crate::icons::GEM },
+    ProviderEntry { kind: "openai", label: "OpenAI", access: ProviderAccess::Api, icon: &crate::icons::BOT },
+    ProviderEntry { kind: "openrouter", label: "OpenRouter", access: ProviderAccess::Api, icon: &crate::icons::ROUTE },
+    ProviderEntry { kind: "google", label: "Google", access: ProviderAccess::Api, icon: &crate::icons::GLOBE },
+    ProviderEntry { kind: "deepseek", label: "DeepSeek", access: ProviderAccess::Api, icon: &crate::icons::WAVES },
+    ProviderEntry { kind: "mistral", label: "Mistral", access: ProviderAccess::Api, icon: &crate::icons::WIND },
+    ProviderEntry { kind: "llama-cpp", label: "llama.cpp", access: ProviderAccess::Local, icon: &crate::icons::CPU },
+];
+
+/// The access chips: all, then one per access kind.
+pub const ACCESS_CHIPS: &[(&str, usize)] = &[
+    ("All", 0),
+    ("Subscription", 1),
+    ("API", 2),
+    ("Local", 3),
+];
 
 /// The model picker popover's state.
 #[derive(Debug, Clone, Default)]
@@ -359,8 +422,6 @@ pub struct App {
     pub pending_approval: Option<PendingApproval>,
     /// The desktop's saved preferences.
     pub prefs: crate::config::Prefs,
-    /// The approval gate, shared with the worker.
-    pub gate: Arc<crate::agent::ApprovalGate>,
     /// The window title as last set, so the poll only writes on change.
     pub window_title: Option<String>,
     /// The composer took its startup focus once.
@@ -430,8 +491,6 @@ pub enum Cmd {
     NewSession,
     /// Switch the model (no restart, next turn).
     SetModel(String),
-    /// Switch the thinking effort.
-    SetThinking(ThinkingEffort),
     /// The catalog fetch.
     FetchCatalog,
     /// An instance was added/removed/activated: rebuild the backend.

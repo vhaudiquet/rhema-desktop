@@ -70,19 +70,13 @@ impl Cfg {
     /// The logged-in provider instances of the running profile, with
     /// which one is active.
     pub fn instance_rows(&self) -> Vec<crate::state::InstanceRow> {
-        let profile = self.profile();
-        let active_instance = profile.instance.clone();
-        let active_kind = profile.provider.clone();
-        profile
+        self.profile()
             .instances
             .iter()
             .map(|(name, instance)| crate::state::InstanceRow {
                 name: name.clone(),
                 kind: instance.provider.clone(),
                 has_key: instance.secret_ref.is_some() || instance.api_key.is_some(),
-                active: active_instance.as_deref() == Some(name.as_str())
-                    || (active_instance.is_none()
-                        && active_kind.as_deref() == Some(instance.provider.as_str())),
             })
             .collect()
     }
@@ -141,24 +135,6 @@ impl Cfg {
         self.save()
     }
 
-    /// Makes `name` the active provider instance.
-    pub fn activate_instance(&mut self, name: &str) -> Result<()> {
-        let kind = self
-            .profile()
-            .instances
-            .get(name)
-            .map(|i| i.provider.clone());
-        self.doc
-            .settings
-            .set_for_profile(Some(&self.profile_name), |profile| {
-                profile.instance = Some(name.to_owned());
-                if let Some(kind) = kind.clone() {
-                    profile.provider = Some(kind);
-                }
-            });
-        self.save()
-    }
-
     /// Points the profile at an instance's model: the instance and its
     /// kind become active, the model id is stored bare.
     pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
@@ -172,16 +148,6 @@ impl Cfg {
         self.save()
     }
 
-
-    /// Sets the profile's thinking effort name.
-    pub fn set_thinking(&mut self, name: &str) -> Result<()> {
-        self.doc
-            .settings
-            .set_for_profile(Some(&self.profile_name), |profile| {
-                profile.thinking = Some(name.to_owned());
-            });
-        self.save()
-    }
 }
 
 /// The profile `workspace` last served a turn under: the

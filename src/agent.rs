@@ -12,11 +12,12 @@ use rhema_core::output::Usage;
 use rhema_core::request::ThinkingEffort;
 use rhema_core::EventSink;
 use rhema_core::{Event, ModelProvider, Session};
-use rhema_host_agent::{HostAgent, HostAgentConfig};
+use rhema_host_agent::HostAgent;
 use rhema_provider::Pricing;
 use rhema_provider_registry as registry;
 
 use crate::config::{self, Cfg};
+use crate::wire;
 use crate::state::{wake, BackendInfo, Cmd, UiEvent};
 
 /// The worker thread's whole state.
@@ -42,6 +43,9 @@ pub struct Worker {
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     queued: Vec<(String, Vec<rhema_core::message::Image>)>,
     busy: bool,
+    /// The session wiring: the jobs subscription, the subagent
+    /// registry, and the endpoint keepalives, held beside the agent.
+    wiring: Option<wire::SessionWiring>,
 }
 
 /// The approval gate: the desktop's counterpart of the TUI's
@@ -188,6 +192,7 @@ pub fn start(
         cancel_flag: None,
         queued: Vec::new(),
         busy: false,
+        wiring: None,
         cfg,
         home,
     };
@@ -243,7 +248,19 @@ impl Worker {
         self.refresh_sessions();
         wake(&self.waker);
 
-        while let Ok(cmd) = self.cmds.recv() {
+        loop {
+            match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
+                Ok(cmd) => self.dispatch(&rt, cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            self.drain_jobs();
+            wake(&self.waker);
+        }
+    }
+
+    /// One command's handling, the loop body.
+    fn dispatch(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
             match cmd {
                 Cmd::Submit { prompt, images } => {
                     self.queued.push((prompt, images));
@@ -260,10 +277,6 @@ impl Worker {
                 Cmd::Resume(path) => self.resume(path),
                 Cmd::NewSession => self.new_session(),
                 Cmd::SetModel(model) => self.set_model(model),
-                Cmd::SetThinking(effort) => {
-                    self.thinking = effort;
-                    self.rebuild_in_place();
-                }
                 Cmd::FetchCatalog => self.fetch_catalog(&rt),
                 Cmd::RebuildBackend => {
                     self.queued.clear();
@@ -285,7 +298,26 @@ impl Worker {
                         .insert(command);
                 }
             }
-            wake(&self.waker);
+    }
+
+    /// Pushes finished-job notices to the UI, whatever turn is
+    /// running; the lines stay pending for the steering drain until a
+    /// take retires them. While a turn runs, notification lines
+    /// belong to the driver's steering, so only the notices land
+    /// here.
+    fn drain_jobs(&mut self) {
+        let Some(wiring) = self.wiring.as_ref() else {
+            return;
+        };
+        let Some(jobs) = wiring.jobs.as_ref() else {
+            return;
+        };
+        for finished in jobs.take_finished() {
+            let kind = match finished.exit_code {
+                Some(0) => crate::state::NoticeKind::Info,
+                _ => crate::state::NoticeKind::Error,
+            };
+            let _ = self.events.send(UiEvent::Notice(finished.line, kind));
         }
     }
 
@@ -308,7 +340,20 @@ impl Worker {
         }
     }
 
-    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, prompt: String, images: Vec<rhema_core::message::Image>) {
+    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, mut prompt: String, images: Vec<rhema_core::message::Image>) {
+        // The idle path for finished background jobs: their
+        // notification lines ride as this turn's prompt (the take
+        // retires them, so the steering drain will not repeat them
+        // mid-turn). While a turn runs, steering owns the lines.
+        if let Some(lines) = self
+            .wiring
+            .as_ref()
+            .and_then(|w| w.jobs.as_ref())
+            .map(|jobs| jobs.take_notifications())
+            .filter(|lines| !lines.is_empty())
+        {
+            prompt = format!("{}\n\n{}", lines.join("\n"), prompt);
+        }
         self.busy = true;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
@@ -436,51 +481,54 @@ impl Worker {
         self.home.secret_store()
     }
 
-    /// Builds the agent over the current provider and model. `session`
-    /// replaces the fresh conversation when resuming.
+    /// Builds the agent over the current provider and model, on the
+    /// full session wiring: jobs, vision, search, decision, MCP, the
+    /// environment probe, USER.md, and the subagent tool with the
+    /// steering chain. `session` replaces the fresh conversation when
+    /// resuming. The wiring is rebuilt whole each time, so a model
+    /// switch or a resume rewires the session exactly like the TUI's
+    /// own session assembly, and the previous wiring's handles drop
+    /// (the old jobs stream closes, the old endpoint socket goes).
     fn build_agent(&mut self, session: Option<Session>) -> Result<()> {
         let provider = self
             .provider
             .clone()
             .context("no provider resolved; nothing to build the agent on")?;
-        let config = HostAgentConfig {
-            transcript: Some(rhema_transcript::TranscriptSettings::default()),
+        // The checkpoint exists before the wiring reads its tag, so
+        // the jobs tag and the sticky-routing id are stable from the
+        // first build.
+        self.allocate_checkpoint();
+        let tag = self
+            .checkpoint
+            .as_deref()
+            .and_then(wire::tag_from_path)
+            .unwrap_or_else(wire::fallback_tag);
+        let (config, wiring) = wire::session_wire(wire::SessionSpec {
+            provider,
+            model: self.model.clone(),
+            workspace: self.cfg.workspace.clone(),
+            approval: self.approval.clone(),
             thinking: self.thinking,
             reasoning_levels: self.reasoning_levels.clone(),
             supports_vision: self.vision,
             session_id: self.session_id(),
+            tag,
             disabled_skills: self.cfg.doc.settings.skills_disabled.clone(),
-            ..HostAgentConfig::new(
-                provider,
-                self.model.clone(),
-                self.cfg.workspace.clone(),
-                self.approval.clone(),
-            )
-        };
-        self.agent = Some(match session {
+            disabled_mcp: self.cfg.doc.settings.disabled_mcp_servers.clone(),
+            subagent_jobs: self.cfg.doc.settings.subagent_jobs,
+            profile: self.cfg.profile(),
+            secrets: Some(self.secrets()),
+            events: self.events.clone(),
+            waker: self.waker.clone(),
+        });
+        let agent = match session {
             Some(session) => HostAgent::from_session(config, session)
                 .context("cannot rebuild the agent over the resumed session")?,
             None => HostAgent::new(config).context("cannot build the agent")?,
-        });
-        Ok(())
-    }
-
-    /// Rebuilds the agent over its current session (a settings change:
-    /// thinking, model). History, cost, and transcript carry over.
-    fn rebuild_in_place(&mut self) {
-        if self.busy {
-            return;
-        }
-        let Some(agent) = self.agent.take() else {
-            return;
         };
-        let session = agent.session().clone();
-        if let Err(err) = self.build_agent(Some(session)) {
-            let _ = self.events.send(UiEvent::Notice(
-                format!("agent rebuild failed: {err:#}"),
-                crate::state::NoticeKind::Error,
-            ));
-        }
+        self.agent = Some(agent);
+        self.wiring = Some(wiring);
+        Ok(())
     }
 
     fn session_id(&self) -> Option<String> {

@@ -389,6 +389,30 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(t.ground)
+        // A dropped image file attaches, same as the paperclip pick.
+        .on_drop_files(|s: &mut App, paths: &[std::path::PathBuf], _tx: &mut Tx| {
+            if !s.vision_enabled() {
+                s.notices.push(crate::state::Notice {
+                    text: "this model does not accept images".to_owned(),
+                    kind: crate::state::NoticeKind::Info,
+                });
+                return;
+            }
+            let room = 6usize.saturating_sub(s.pending.len());
+            for path in paths.iter().take(room) {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "dropped image".to_owned());
+                match std::fs::read(path) {
+                    Ok(bytes) => attach_bytes(s, &name, &bytes),
+                    Err(_) => s.notices.push(crate::state::Notice {
+                        text: format!("cannot read {name}"),
+                        kind: crate::state::NoticeKind::Error,
+                    }),
+                }
+            }
+        })
         .children(parts)
 }
 
@@ -567,24 +591,40 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     // One line per call: the sentence the command reads as, or the
     // raw command when no intent models it. Quieter than assistant
     // prose and indented under it, like the terminal's own tool lines.
+    // A sudo/doas command reads bold and warn-yellow, rhema-code's
+    // elevated mark; a failed call ends with a red `Failed.`
     let command = is_bash.then(|| tool.pretty_args());
-    let (head_icon, head_label, label_mono) =
+    let (head_icon, mut head_label, label_mono, elevated) =
         match command.as_deref().and_then(crate::intents::summary) {
-            Some((icon, sentence, more)) => {
+            Some((icon, sentence, more, elevated)) => {
                 let mut label = sentence;
                 if more > 0 {
                     label.push_str(&format!("  ·  +{more}"));
                 }
-                (icon, label, false)
+                (icon, label, false, elevated)
             }
             None => (
                 &icons::SQUARE_TERMINAL,
                 command.unwrap_or_else(|| tool.label()),
                 true,
+                false,
             ),
         };
+    if elevated {
+        head_label.push_str("  ·  elevated");
+    }
+    let label_style = if label_mono {
+        mono_ui()
+    } else if elevated {
+        TextStyle {
+            weight: 700.0,
+            ..type_::LABEL
+        }
+    } else {
+        type_::LABEL
+    };
 
-    let head = row()
+    let mut head = row()
         .key(format!("tool-head-{index}"))
         .w_full()
         .gap(10.0)
@@ -594,24 +634,25 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 tool.expanded = !tool.expanded;
             }
         })
-        .child(icon(head_icon, 12.0).color(t.text3))
+        .child(icon(head_icon, 12.0).color(if elevated { t.warn } else { t.text3 }))
         .child(
             text(head_label.replace('\n', " "))
-                .font(if label_mono {
-                    mono_ui()
-                } else {
-                    type_::LABEL
-                })
-                .color(if tool.running {
+                .font(label_style)
+                .color(if elevated {
+                    t.warn
+                } else if tool.running {
                     t.running
-                } else if failed {
-                    t.error
                 } else {
                     t.text2
                 })
                 .min_w(0.0)
                 .truncate(),
         );
+    if failed {
+        head = head.child(
+            text("Failed.").font(type_::LABEL).color(t.error),
+        );
+    }
 
     let mut card = col()
         .key(format!("tool-{index}"))
@@ -796,7 +837,23 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
-        .on_submit(|s: &mut App, _tx: &mut Tx| submit(s));
+        .on_submit(|s: &mut App, _tx: &mut Tx| submit(s))
+        // A pasted image attaches instead of landing in the text;
+        // plain text still pastes as usual (false falls through).
+        .on_input_paste(|s: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+            let Some(image) = content.image() else {
+                return false;
+            };
+            if !s.vision_enabled() {
+                s.notices.push(crate::state::Notice {
+                    text: "this model does not accept images".to_owned(),
+                    kind: crate::state::NoticeKind::Info,
+                });
+                return true;
+            }
+            attach_bytes(s, "pasted image.png", image.png());
+            true
+        });
     // One line at rest, growing to three, scrolling inside past that
     // with the caret kept in view.
     let input = rune::auto_grow(field, 1, 3);
@@ -868,26 +925,15 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             }),
         );
 
-    let hints = row()
-        .key("hints")
-        .w_full()
-        .px(4.0)
-        .pt(4.0)
-        .gap(space::S2)
-        .child(
-            text("enter send · shift+enter newline")
-                .font(mono_ui())
-                .color(t.text3),
-        )
-        .child(spacer())
-        .child(model_chip(s, t));
+    let foot = row().key("composer-foot").w_full().pt(2.0).child(spacer()).child(model_chip(s, t));
 
     col()
         .key("composer")
         .w_full()
         .px(16.0)
+        .pt(space::S3)
         .pb(space::S2)
-        .gap(4.0)
+        .gap(2.0)
         .child(
             col()
                 .key("composer-box")
@@ -922,7 +968,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                         .child(send_button.pb(1.0)),
                 ),
         )
-        .child(hints)
+        .child(foot)
 }
 
 /// One picked image waiting in the composer: its thumbnail with a
@@ -947,27 +993,34 @@ fn pending_chip(t: &Theme, image: &crate::state::PendingImage, n: usize) -> El {
         .child(icon(&icons::X, 9.0).color(t.text).radius(7.0).fill(t.ground.alpha(0.9)))
 }
 
-/// Reads a picked image into the pending strip: bytes sniffed, base64
-/// for the provider, a preview for the chip.
+/// Reads a picked file into the pending strip.
 fn attach_file(s: &mut App, handle: &rune::FileHandle) {
-    const MAX_BYTES: usize = 15 * 1024 * 1024;
+    let name = handle.name().to_owned();
     let Ok(bytes) = handle.read_bytes() else {
         s.notices.push(crate::state::Notice {
-            text: format!("cannot read {}", handle.name()),
+            text: format!("cannot read {name}"),
             kind: crate::state::NoticeKind::Error,
         });
         return;
     };
+    attach_bytes(s, &name, &bytes);
+}
+
+/// Puts one image's bytes in the pending strip: sniffed, base64 for
+/// the provider, a preview for the chip. The pick dialog, a clipboard
+/// paste, and a file drop all land here.
+fn attach_bytes(s: &mut App, name: &str, bytes: &[u8]) {
+    const MAX_BYTES: usize = 15 * 1024 * 1024;
     if bytes.len() > MAX_BYTES {
         s.notices.push(crate::state::Notice {
-            text: format!("{} is over 15 MB", handle.name()),
+            text: format!("{name} is over 15 MB"),
             kind: crate::state::NoticeKind::Error,
         });
         return;
     }
-    let Some(media) = rhema_core::message::ImageMediaType::sniff(&bytes) else {
+    let Some(media) = rhema_core::message::ImageMediaType::sniff(bytes) else {
         s.notices.push(crate::state::Notice {
-            text: format!("{} is not a PNG, JPEG, GIF, or WebP", handle.name()),
+            text: format!("{name} is not a PNG, JPEG, GIF, or WebP"),
             kind: crate::state::NoticeKind::Error,
         });
         return;
@@ -980,7 +1033,7 @@ fn attach_file(s: &mut App, handle: &rune::FileHandle) {
         .map(|cache| cache.load(bytes).pixels().clone())
         .unwrap_or_default();
     s.pending.push(crate::state::PendingImage {
-        name: handle.name().to_owned(),
+        name: name.to_owned(),
         media,
         b64,
         preview,

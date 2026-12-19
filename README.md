@@ -29,9 +29,11 @@ rendered) instead of a terminal grid.
   every saved session; click to resume.
 - **Providers** come from the shared config
   (`~/.config/rhema/config.yaml`) and its encrypted secret store. The
-  settings sheet adds a provider (name, kind, API key), switches the
-  active one, and rebuilds the backend without a restart. Twelve kinds
-  are supported, from Anthropic and OpenAI to a local llama.cpp server.
+  "+" button in the settings sheet opens a dialog that lists every
+  provider kind with its icon, filters by name and by access kind
+  (subscription, api, local), and asks for what the pick needs; saving
+  rebuilds the backend without a restart. Twelve kinds are supported,
+  from Anthropic and OpenAI to a local llama.cpp server.
 - **Models** list from the live catalog of the logged-in provider.
   Click a row to switch; pricing, context window, and the vision
   verdict follow the card.
@@ -39,9 +41,9 @@ rendered) instead of a terminal grid.
   config dir, `.agents` dirs). A trigger match reads its own SKILL.md
   through bash, exactly as rhema-code does.
 - **Approvals** are off by default (the terminal's own default: the
-  sandbox is the boundary). The Agent settings page turns on a gate
-  that asks before every bash call, with an "Always" answer that
-  approves the command for the rest of the session.
+  sandbox is the boundary). A pending bash call shows as a card with
+  deny, allow, and an "Always" answer that approves the command for
+  the rest of the session.
 - **Three faces, one job each**: Inter for the chrome (sidebar,
   buttons, settings), Plus Jakarta Sans for the conversation (user
   prompts, model replies), JetBrains Mono for tool calls and code
@@ -74,8 +76,7 @@ one:
 
 | Key | Action |
 | --- | --- |
-| enter | send the prompt |
-| shift+enter | newline in the composer |
+| enter | send the prompt (shift+enter makes a newline) |
 | esc | cancel the running turn, deny the pending approval |
 | ctrl+n | new conversation |
 | ctrl+b | toggle the session sidebar |

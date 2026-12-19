@@ -41,5 +41,15 @@ lucide!(GIT_BRANCH, "git-branch");
 
 lucide!(PLAY, "play");
 
+lucide!(GEM, "gem");
+lucide!(BOT, "bot");
+lucide!(ROUTE, "route");
+lucide!(WAVES, "waves");
+lucide!(ZAP, "zap");
+lucide!(WIND, "wind");
+lucide!(ACTIVITY, "activity");
+lucide!(PLANE, "plane");
+lucide!(CPU, "cpu");
+
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");

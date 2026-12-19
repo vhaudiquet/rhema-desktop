@@ -1,7 +1,7 @@
 [package]
 name = "rhema-desktop"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Rhema Code as a desktop app: the same agent on the Rune UI framework."
 license = "MIT"
 
@@ -21,8 +21,19 @@ rhema-host-agent = "0.6.3"
 rhema-provider = "0.6.3"
 rhema-provider-registry = "0.6.3"
 rhema-session-store-file = "0.6.3"
+rhema-session-store = "0.6.3"
 rhema-transcript = "0.6.3"
+# The session wirings (see src/wire.rs): the same crates rhema-code
+# wires its agent with, so the desktop's agent carries the same tools.
+rhema-bash = "0.6.3"
+rhema-subagents = "0.6.3"
+rhema-websearch = "0.6.3"
+rhema-websearch-registry = "0.6.3"
+rhema-decision = "0.6.3"
+rhema-decision-registry = "0.6.3"
 base64 = "0.22"
+rand = "0.10"
+tempfile = "3"
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde_json = "1"

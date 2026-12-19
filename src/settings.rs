@@ -1,14 +1,16 @@
 //! The settings sheet: a window in the window, the TUI's settings
 //! screen carried to a floating panel with its own sidebar. Sections:
-//! Providers, Models, Agent, Appearance, About.
+//! Providers, Models, Appearance, About.
 
 use rune::tok::{radius, space, type_};
 use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, Switch, TextField};
+use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextField};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
-use crate::state::{App, CatalogState, SettingsSection, KIND_TAKES_BASE_URL, PROVIDER_KINDS};
+use crate::state::{
+    App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, SettingsSection,
+};
 
 /// Builds the settings dialog into `layer`.
 pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -43,6 +45,8 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|s: &mut App| s.settings_open = false)
         .child(body)
         .build(k, layer);
+    // The add dialog stacks over the sheet when open.
+    add_dialog(s, t, k, layer);
 }
 
 /// The sheet's section rail, the TUI settings page's sidebar.
@@ -91,7 +95,6 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
     let pane = match s.settings.section {
         SettingsSection::Providers => providers_pane(s, t, k),
         SettingsSection::Models => models_pane(s, t, k),
-        SettingsSection::Agent => agent_pane(s, t, k),
         SettingsSection::Appearance => appearance_pane(s, t, k),
         SettingsSection::About => about_pane(s, t),
     };
@@ -136,46 +139,42 @@ fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .key("providers-pane")
         .w_full()
         .gap(space::S3)
-        .child(page_header(
-            "Providers",
-            "Where turns run. The active instance answers every request.",
-            t,
-        ));
+        .child(
+            row()
+                .key("providers-header")
+                .w_full()
+                .center_y()
+                .child(
+                    page_header(
+                        "Providers",
+                        "The instances this profile talks to.",
+                        t,
+                    )
+                    .grow(1.0),
+                )
+                .child(
+                    el()
+                        .key("add-provider")
+                        .role("button")
+                        .label("Add provider")
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(radius::SM)
+                        .hover(t.elevated)
+                        .on_press(|s: &mut App| s.settings.add = Some(crate::state::AddProvider::open()))
+                        .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+                ),
+        );
 
     for (index, instance) in s.cfg.instance_rows().iter().enumerate() {
         pane = pane.child(instance_row(s, t, k, instance, index));
     }
     if s.cfg.instance_rows().is_empty() {
         pane = pane.child(
-            text("No provider is connected yet. Add one below.")
+            text("No provider is connected yet. Add one with the plus button.")
                 .font(type_::LABEL)
                 .color(t.text3),
         );
-    }
-
-    pane = pane.child(
-        row()
-            .key("providers-actions")
-            .w_full()
-            .gap(space::S2)
-            .child(
-                Button::new("Add provider")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|s: &mut App| {
-                        s.settings.add = Some(crate::state::AddProvider {
-                            name: rune::TextEdit::default(),
-                            kind: 0,
-                            key: rune::TextEdit::default(),
-                            base_url: rune::TextEdit::default(),
-                            error: None,
-                        });
-                    })
-                    .build(k),
-            ),
-    );
-
-    if let Some(add) = &s.settings.add {
-        pane = pane.child(add_provider_form(s, t, k, add));
     }
     pane
 }
@@ -189,8 +188,6 @@ fn instance_row(
 ) -> El {
     let name = instance.name.clone();
     let name_remove = instance.name.clone();
-    let name_activate = instance.name.clone();
-    let active = instance.active;
     row()
         .key(format!("instance-{index}"))
         .w_full()
@@ -199,33 +196,15 @@ fn instance_row(
         .center_y()
         .radius(radius::MD)
         .fill(t.surface)
-        .border(1.0, if active { t.border_strong } else { t.border })
+        .border(1.0, t.border)
         .child(
             col()
                 .gap(2.0)
                 .child(
-                    row()
-                        .gap(space::S2)
-                        .center_y()
-                        .child(
-                            text(instance.name.clone())
-                                .truncate()
-                                .font(type_::LABEL)
-                                .color(if active { t.accent_text } else { t.text }),
-                        )
-                        .children(instance.active.then(|| {
-                            el().key("active-pill")
-                                .h(18.0)
-                                .px(space::S2)
-                                .center_y()
-                                .radius(9.0)
-                                .fill(t.accent.alpha(0.16))
-                                .child(
-                                    text("active")
-                                        .font(crate::view::mono_ui())
-                                        .color(t.accent_text),
-                                )
-                        })),
+                    text(instance.name.clone())
+                        .truncate()
+                        .font(type_::LABEL)
+                        .color(t.text),
                 )
                 .child(
                     text(if instance.has_key {
@@ -238,16 +217,6 @@ fn instance_row(
                 ),
         )
         .child(rune::el().grow(1.0).min_w(0.0))
-        .children((!active).then(|| {
-            Button::new("Set active")
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut App| {
-                    if s.cfg.activate_instance(&name_activate).is_ok() {
-                        s.cmds.send(crate::state::Cmd::RebuildBackend).ok();
-                    }
-                })
-                .build(k)
-        }))
         .child(
             Button::new("Remove")
                 .variant(ButtonVariant::Ghost)
@@ -261,70 +230,178 @@ fn instance_row(
         )
 }
 
-fn add_provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -> El {
-    let kind_names: Vec<String> = PROVIDER_KINDS
-        .iter()
-        .map(|(kind, label)| format!("{label} ({kind})"))
-        .collect();
-    let mut chips = col().key("kind-chips").w_full().gap(4.0);
-    let mut row_buf: Vec<El> = Vec::new();
-    for (index, (_, label)) in PROVIDER_KINDS.iter().enumerate() {
-        let selected = add.kind == index;
-        row_buf.push(
-            el().key(format!("kind-{index}"))
-                .role("button")
-                .label(*label)
-                .h(26.0)
-                .px(space::S2)
+/// The add dialog, a window over the settings sheet: its catalog step
+/// lists every provider kind with its icon, filtered by name and
+/// access kind; the form step asks what the picked kind needs.
+pub fn add_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.add else {
+        return;
+    };
+    let body = if add.picking {
+        provider_catalog(s, t, k, add)
+    } else {
+        provider_form(s, t, k, add)
+    };
+    Dialog::new("add-provider-dialog", "Add a provider")
+        .open(true)
+        .width(520.0)
+        .height(520.0)
+        .body_padded(false)
+        .on_close(|s: &mut App| s.settings.add = None)
+        .child(body)
+        .build(k, layer);
+}
+
+/// The catalog step: a filter field, access chips, one row per kind.
+fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvider) -> El {
+    let needle = s.settings.add_filter.text.to_lowercase();
+    let mut list = col().key("provider-list").w_full().gap(2.0);
+    let mut shown = 0;
+    for (index, entry) in crate::state::PROVIDER_CATALOG.iter().enumerate() {
+        let matches_access =
+            add.access == 0 || (entry.access as usize) == add.access - 1;
+        let haystack = format!("{} {}", entry.label, entry.kind).to_lowercase();
+        if !matches_access || (!needle.is_empty() && !haystack.contains(&needle)) {
+            continue;
+        }
+        shown += 1;
+        let access = entry.access.label();
+        list = list.child(
+            row()
+                .key(format!("provider-{index}"))
+                .w_full()
+                .padding(space::S2)
+                .gap(space::S2)
                 .center_y()
                 .radius(radius::SM)
-                .fill(if selected {
-                    t.accent.alpha(0.18)
-                } else {
-                    t.surface
-                })
-                .border(1.0, if selected { t.accent } else { t.border })
+                .hover(t.elevated)
                 .on_press(move |s: &mut App| {
                     if let Some(add) = s.settings.add.as_mut() {
+                        add.picking = false;
                         add.kind = index;
                     }
                 })
+                .child(icon(entry.icon, 15.0).color(t.text2))
                 .child(
-                    text((*label).to_owned())
-                        .font(type_::LABEL)
-                        .color(if selected { t.accent_text } else { t.text2 }),
-                ),
+                    col()
+                        .gap(1.0)
+                        .child(
+                            text(entry.label.to_owned())
+                                .font(type_::LABEL)
+                                .color(t.text),
+                        )
+                        .child(
+                            text(entry.kind.to_owned())
+                                .font(crate::view::mono_ui())
+                                .color(t.text3),
+                        ),
+                )
+                .child(rune::el().grow(1.0).min_w(0.0))
+                .child(text(access).font(type_::SECTION).color(t.text3)),
         );
-        if row_buf.len() == 4 {
-            chips = chips.child(row().gap(4.0).children(std::mem::take(&mut row_buf)));
-        }
     }
-    if !row_buf.is_empty() {
-        chips = chips.child(row().gap(4.0).children(row_buf));
-    }
-
-    let takes_base_url = PROVIDER_KINDS
-        .get(add.kind)
-        .map(|(kind, _)| KIND_TAKES_BASE_URL.contains(kind))
-        .unwrap_or(false);
-
-    let mut form = col()
-        .key("add-form")
+    let mut pane = col()
+        .key("provider-catalog")
         .w_full()
-        .padding(space::S3)
+        .h_full()
+        .px(space::S3)
+        .py(space::S3)
+        .gap(space::S2)
+        .child(
+            rune::text_input(&s.settings.add_filter, type_::LABEL)
+                .key("provider-filter")
+                .label("Filter")
+                .w_full()
+                .placeholder("Filter providers…", t.text3)
+                .color(t.text)
+                .on_edit(|s: &mut App| &mut s.settings.add_filter),
+        );
+    pane = pane.child(
+        row()
+            .key("access-chips")
+            .w_full()
+            .gap(4.0)
+            .children(
+                crate::state::ACCESS_CHIPS
+                    .iter()
+                    .enumerate()
+                    .map(|(chip_index, (label, value))| {
+                        let selected = add.access == *value;
+                        el()
+                            .key(format!("access-{chip_index}"))
+                            .role("button")
+                            .label(*label)
+                            .h(24.0)
+                            .px(space::S2)
+                            .center_y()
+                            .radius(radius::SM)
+                            .fill(if selected {
+                                t.accent.alpha(0.18)
+                            } else {
+                                t.surface
+                            })
+                            .border(1.0, if selected { t.accent } else { t.border })
+                            .on_press(move |s: &mut App| {
+                                if let Some(add) = s.settings.add.as_mut() {
+                                    add.access = *value;
+                                }
+                            })
+                            .child(text((*label).to_owned()).font(type_::LABEL).color(
+                                if selected { t.accent_text } else { t.text2 },
+                            ))
+                    })
+                    .collect::<Vec<El>>(),
+            ),
+    );
+    pane = pane.child(
+        col()
+            .key("provider-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec::default())
+            .child(list),
+    );
+    if shown == 0 {
+        pane = pane.child(
+            text("no provider matches")
+                .font(type_::LABEL)
+                .color(t.text3),
+        );
+    }
+    pane
+}
+
+/// The form step: name, key, and a base URL for the kinds that take
+/// one. The kind is fixed by the pick.
+fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -> El {
+    let entry = PROVIDER_CATALOG
+        .get(add.kind)
+        .expect("the form only opens on a catalog pick");
+    let takes_base_url = KIND_TAKES_BASE_URL.contains(&entry.kind);
+    let mut form = col()
+        .key("provider-form")
+        .w_full()
+        .h_full()
+        .px(space::S3)
+        .py(space::S3)
         .gap(space::S3)
-        .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .child(text("Add a provider").font(type_::TITLE).color(t.text))
-        .child(chips)
         .child(
             row()
                 .w_full()
-                .gap(space::S3)
-                .child(field("Name", &add.name, "personal", t).grow(1.0))
-                .child(field("API key", &add.key, "sk-…", t).grow(2.0)),
+                .gap(space::S2)
+                .center_y()
+                .child(icon(entry.icon, 18.0).color(t.text2))
+                .child(
+                    text(format!("Add {}", entry.label))
+                        .font(type_::TITLE)
+                        .color(t.text),
+                ),
         );
+    form = form.child(field("Name", &add.name, "personal", t).w_full());
+    if entry.kind != "llama-cpp" {
+        form = form.child(field("API key", &add.key, "sk-…", t).w_full());
+    }
     if takes_base_url {
         form = form.child(field("Base URL (optional)", &add.base_url, "https://…", t).w_full());
     }
@@ -333,21 +410,28 @@ fn add_provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvid
     }
     form = form.child(
         row()
+            .w_full()
+            .pt(space::S2)
             .gap(space::S2)
             .child(
-                Button::new("Cancel")
+                Button::new("Back")
                     .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut App| s.settings.add = None)
+                    .on_press(|s: &mut App| {
+                        if let Some(add) = s.settings.add.as_mut() {
+                            add.picking = true;
+                            add.error = None;
+                        }
+                    })
                     .build(k),
             )
+            .child(rune::el().grow(1.0).min_w(0.0))
             .child(
-                Button::new("Save and use")
+                Button::new("Save")
                     .variant(ButtonVariant::Submit)
                     .on_press(|s: &mut App| save_provider(s))
                     .build(k),
             ),
     );
-    let _ = kind_names;
     form
 }
 
@@ -363,9 +447,9 @@ fn save_provider(s: &mut App) {
         let Some(add) = s.settings.add.as_ref() else {
             return;
         };
-        let kind = PROVIDER_KINDS
+        let kind = PROVIDER_CATALOG
             .get(add.kind)
-            .map(|(kind, _)| kind.to_owned())
+            .map(|entry| entry.kind.to_owned())
             .unwrap_or_default();
         let name = add.name.text.trim().to_owned();
         let key = add.key.text.trim().to_owned();
@@ -551,110 +635,6 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         )
         .child(text(price).font(crate::view::mono_ui()).color(t.text3))
         .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
-}
-
-// --- Agent ---------------------------------------------------------------
-
-fn agent_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let asks = s.gate.ask.load(std::sync::atomic::Ordering::Relaxed);
-    let effort = s.thinking;
-    col()
-        .key("agent-pane")
-        .w_full()
-        .gap(space::S3)
-        .child(page_header("Agent", "How the session runs its turns.", t))
-        .child(
-            row()
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S3)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Approve commands").font(type_::LABEL).color(t.text))
-                        .child(
-                            text("Ask before every bash call the model makes.")
-                                .font(type_::LABEL)
-                                .color(t.text3),
-                        ),
-                )
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(
-                    Switch::new(asks)
-                        .on_toggle(|s: &mut App| {
-                            let next = !s.gate.ask.load(std::sync::atomic::Ordering::Relaxed);
-                            s.gate.ask.store(next, std::sync::atomic::Ordering::Relaxed);
-                        })
-                        .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S3)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    col()
-                        .gap(2.0)
-                        .child(text("Thinking effort").font(type_::LABEL).color(t.text))
-                        .child(
-                            text("How hard the model reasons before answering.")
-                                .font(type_::LABEL)
-                                .color(t.text3),
-                        ),
-                )
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(
-                    row().gap(4.0).children(
-                        [
-                            ("Low", rhema_core::request::ThinkingEffort::Low),
-                            ("Medium", rhema_core::request::ThinkingEffort::Medium),
-                            ("High", rhema_core::request::ThinkingEffort::High),
-                        ]
-                        .into_iter()
-                        .map(|(label, value)| {
-                            let selected = effort == value;
-                            el().key(format!("effort-{label}"))
-                                .role("button")
-                                .label(label)
-                                .h(26.0)
-                                .px(space::S2)
-                                .center_y()
-                                .radius(radius::SM)
-                                .fill(if selected {
-                                    t.accent.alpha(0.18)
-                                } else {
-                                    t.surface
-                                })
-                                .border(1.0, if selected { t.accent } else { t.border })
-                                .on_press(move |s: &mut App| {
-                                    s.thinking = value;
-                                    s.cmds.send(crate::state::Cmd::SetThinking(value)).ok();
-                                    let name = match value {
-                                        rhema_core::request::ThinkingEffort::Low => "low",
-                                        rhema_core::request::ThinkingEffort::Medium => "medium",
-                                        _ => "high",
-                                    };
-                                    let _ = s.cfg.set_thinking(name);
-                                })
-                                .child(text(label).font(type_::LABEL).color(if selected {
-                                    t.accent_text
-                                } else {
-                                    t.text2
-                                }))
-                        })
-                        .collect::<Vec<El>>(),
-                    ),
-                ),
-        )
 }
 
 // --- Appearance ----------------------------------------------------------
