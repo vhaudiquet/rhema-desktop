@@ -95,7 +95,12 @@ fn main() {
         appearance: prefs.appearance.unwrap_or(palette::Appearance::Dark),
         composer: rune::TextEdit::default(),
         settings_open: false,
-        settings: state::SettingsUi::default(),
+        settings: state::SettingsUi {
+            size_field: rune_kit::NumberFieldState::new(Some(f64::from(
+                prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT),
+            ))),
+            ..Default::default()
+        },
         picker: state::ModelPicker::default(),
         pending: Vec::new(),
         images: None,

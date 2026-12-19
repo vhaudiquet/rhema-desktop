@@ -4,7 +4,7 @@
 
 use rune::tok::{radius, space, type_};
 use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
-use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextField};
+use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -699,17 +699,7 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                     },
                 )),
         )
-        .child(message_font_row(s, t, k))
-        .child(message_size_row(s, t, k))
-        .child(
-            text("The quick brown fox jumps over the lazy dog. 0123456789")
-                .font(content_style_named(
-                    s.prefs.content_font.as_deref(),
-                    s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
-                ))
-                .color(t.text2)
-                .wrap_anywhere(),
-        )
+        .child(typography_card(s, t, k))
 }
 
 /// The message text style, straight from the saved prefs (no kit needed).
@@ -735,93 +725,100 @@ fn save_content_font(s: &mut App, name: Option<String>) {
     crate::config::save_prefs(&s.cfg.home, &prefs);
 }
 
-/// The message font row: the current face, and the picker's entry point.
-fn message_font_row(s: &App, t: &Theme, k: &Kit) -> El {
-    let current = s
+/// The typography card: the face row, a size spinner, and a preview
+/// well, the whole appearance of message text in one panel.
+fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
+    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
+    let family = s
         .prefs
         .content_font
         .clone()
         .unwrap_or_else(|| "Plus Jakarta Sans".into());
-    row()
+    col()
+        .key("typography-card")
         .w_full()
         .padding(space::S3)
         .gap(space::S3)
-        .center_y()
         .radius(radius::MD)
         .fill(t.surface)
         .border(1.0, t.border)
+        // The face row: the label, the current family drawn in its own
+        // face, and the picker's entry point.
         .child(
-            col()
-                .gap(2.0)
+            row()
+                .w_full()
+                .gap(space::S3)
+                .center_y()
                 .child(text("Message font").font(type_::LABEL).color(t.text))
+                .child(rune::el().grow(1.0).min_w(0.0))
                 .child(
-                    text("For your and the model's text. The UI keeps its own face.")
-                        .font(type_::LABEL)
-                        .color(t.text3),
+                    text(family)
+                        .font(content_style_named(s.prefs.content_font.as_deref(), px))
+                        .color(t.text2)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Choose...")
+                        .on_press(|s: &mut App| {
+                            s.settings.font_filter = rune::TextEdit::default();
+                            s.settings.font_picker = true;
+                        })
+                        .build(k),
                 ),
         )
-        .child(rune::el().grow(1.0).min_w(0.0))
+        .child(Divider::horizontal().build(k))
+        // The size spinner: whole pixels, 10 to 28, unit outside the box.
         .child(
-            text(current)
-                .font(content_style_named(
-                    s.prefs.content_font.as_deref(),
-                    s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
-                ))
-                .color(t.text2),
+            col()
+                .gap(space::S1)
+                .child(text("Font size").font(type_::LABEL).color(t.text2))
+                .child(
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            NumberField::new(&s.settings.size_field)
+                                .label("Font size")
+                                .integer()
+                                .min(10.0)
+                                .max(28.0)
+                                .step(1.0)
+                                .prefix("AA")
+                                .width(Some(124.0))
+                                .stepper(true)
+                                .on_edit(|s: &mut App| &mut s.settings.size_field)
+                                .on_change(save_content_size)
+                                .build(k),
+                        )
+                        .child(text("px").font(type_::LABEL).color(t.text3)),
+                ),
         )
+        // The preview well: the picked face and size as messages read.
         .child(
-            Button::new("Choose...")
-                .on_press(|s: &mut App| {
-                    s.settings.font_filter = rune::TextEdit::default();
-                    s.settings.font_picker = true;
-                })
-                .build(k),
+            col()
+                .key("typography-preview")
+                .w_full()
+                .padding(space::S3)
+                .radius(radius::SM)
+                .fill(t.sunken)
+                .child(
+                    text("The quick brown fox jumps over the lazy dog. 0123456789")
+                        .font(content_style_named(s.prefs.content_font.as_deref(), px))
+                        .color(t.text2)
+                        .wrap_anywhere(),
+                ),
         )
 }
 
-/// The message size row: a stepper over any size from 10 to 28 px.
-fn message_size_row(s: &App, t: &Theme, k: &Kit) -> El {
-    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
-    row()
-        .w_full()
-        .padding(space::S3)
-        .gap(space::S3)
-        .center_y()
-        .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .child(
-            col()
-                .gap(2.0)
-                .child(text("Message size").font(type_::LABEL).color(t.text))
-                .child(
-                    text("Whole pixels, 10 to 28. The preview below shows it.")
-                        .font(type_::LABEL)
-                        .color(t.text3),
-                ),
-        )
-        .child(rune::el().grow(1.0).min_w(0.0))
-        .child(
-            Button::new("-")
-                .on_press(|s: &mut App| {
-                    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
-                    s.prefs.content_size = Some((px - 1.0).max(10.0));
-                    let prefs = s.prefs.clone();
-                    crate::config::save_prefs(&s.cfg.home, &prefs);
-                })
-                .build(k),
-        )
-        .child(text(format!("{px} px")).font(type_::LABEL).color(t.text))
-        .child(
-            Button::new("+")
-                .on_press(|s: &mut App| {
-                    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
-                    s.prefs.content_size = Some((px + 1.0).min(28.0));
-                    let prefs = s.prefs.clone();
-                    crate::config::save_prefs(&s.cfg.home, &prefs);
-                })
-                .build(k),
-        )
+/// Applies a spinner edit to the saved prefs; an empty field keeps the
+/// last committed size.
+fn save_content_size(s: &mut App, value: Option<f64>) {
+    let Some(px) = value else { return };
+    let mut prefs = s.prefs.clone();
+    prefs.content_size = Some(px as f32);
+    s.prefs = prefs.clone();
+    crate::config::save_prefs(&s.cfg.home, &prefs);
 }
 
 /// The font picker: a filter over every installed family, each row drawn

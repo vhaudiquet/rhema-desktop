@@ -10,6 +10,7 @@ use rhema_core::output::Usage;
 use rhema_core::request::ThinkingEffort;
 use rhema_provider::ModelCard;
 use rune::TextEdit;
+use rune_kit::NumberFieldState;
 
 use crate::config::Cfg;
 use crate::palette::Appearance;
@@ -232,6 +233,8 @@ pub struct SettingsUi {
     pub font_picker: bool,
     /// The picker's filter field.
     pub font_filter: rune::TextEdit,
+    /// The message-size spinner on the appearance pane.
+    pub size_field: NumberFieldState,
     /// The add-provider catalog's filter field.
     pub add_filter: rune::TextEdit,
     /// The sheet's dragged position and its size.
@@ -246,6 +249,7 @@ impl Default for SettingsUi {
             add: None,
             font_picker: false,
             font_filter: rune::TextEdit::default(),
+            size_field: NumberFieldState::default(),
             add_filter: rune::TextEdit::default(),
             pos: [180.0, 90.0],
             size: [880.0, 600.0],
