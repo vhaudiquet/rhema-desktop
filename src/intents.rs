@@ -5,7 +5,7 @@
 //! (recursive, force)" under a trash glyph.
 
 use bash_intent_filter::{
-    analyze, DirIntent, EnvIntent, FileIntent, GitIntent, IntentKind, NetworkIntent, ProcessIntent,
+    DirIntent, EnvIntent, FileIntent, GitIntent, IntentKind, NetworkIntent, ProcessIntent, analyze,
 };
 use rune::Icon;
 

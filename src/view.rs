@@ -6,8 +6,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
-use rune::{col, el, icon, row, text, Color, Cx, El, ScrollSpec, TextStyle, Tx};
-use rune_kit::{root, Button, ButtonVariant, Markdown, ScrollBar, Spinner};
+use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, Markdown, ScrollBar, Spinner, root};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -93,7 +93,11 @@ pub fn named_family(name: &str) -> rune::tok::Family {
 /// The text style for user and model message text: the saved family and
 /// size, or the kit's own when nothing is set.
 fn content_style(s: &App, k: &rune_kit::Kit) -> TextStyle {
-    let px = s.prefs.content_size.unwrap_or(CONTENT_SIZE_DEFAULT).clamp(9.0, 40.0);
+    let px = s
+        .prefs
+        .content_size
+        .unwrap_or(CONTENT_SIZE_DEFAULT)
+        .clamp(9.0, 40.0);
     let family = match &s.prefs.content_font {
         Some(name) => named_family(name),
         None => named_family("Plus Jakarta Sans"),
@@ -557,8 +561,7 @@ fn user_row(
         let mut strip = row().key(format!("user-images-{index}")).gap(space::S2);
         for (n, image) in images.iter().enumerate() {
             strip = strip.child(
-                el()
-                    .key(format!("user-image-{index}-{n}"))
+                el().key(format!("user-image-{index}-{n}"))
                     .size(132.0, 96.0)
                     .radius(radius::SM)
                     .fill(t.surface)
@@ -649,9 +652,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 .truncate(),
         );
     if failed {
-        head = head.child(
-            text("Failed.").font(type_::LABEL).color(t.error),
-        );
+        head = head.child(text("Failed.").font(type_::LABEL).color(t.error));
     }
 
     let mut card = col()
@@ -743,7 +744,8 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                             Button::new("Allow")
                                 .variant(ButtonVariant::Submit)
                                 .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    let _ = pending_answer(s, crate::state::PermissionChoice::Allow);
+                                    let _ =
+                                        pending_answer(s, crate::state::PermissionChoice::Allow);
                                 })
                                 .build(k),
                         ),
@@ -808,16 +810,8 @@ fn running_strip(s: &App, t: &Theme) -> El {
                 .build(&palette::kit(*t)),
         )
         .child(text(phase.0).font(type_::LABEL).color(phase.1))
-        .child(
-            text(format!("{elapsed}s"))
-                .font(mono_ui())
-                .color(t.text3),
-        )
-        .child(
-            text("· esc cancels")
-                .font(mono_ui())
-                .color(t.text3),
-        );
+        .child(text(format!("{elapsed}s")).font(mono_ui()).color(t.text3))
+        .child(text("· esc cancels").font(mono_ui()).color(t.text3));
     if !live.thinking_tail.is_empty() {
         strip = strip.child(spacer()).child(
             text(format!("· {}", live.thinking_tail))
@@ -848,20 +842,22 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .on_submit(|s: &mut App, _tx: &mut Tx| submit(s))
         // A pasted image attaches instead of landing in the text;
         // plain text still pastes as usual (false falls through).
-        .on_input_paste(|s: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
-            let Some(image) = content.image() else {
-                return false;
-            };
-            if !s.vision_enabled() {
-                s.notices.push(crate::state::Notice {
-                    text: "this model does not accept images".to_owned(),
-                    kind: crate::state::NoticeKind::Info,
-                });
-                return true;
-            }
-            attach_bytes(s, "pasted image.png", image.png());
-            true
-        });
+        .on_input_paste(
+            |s: &mut App, content: &rune::ClipboardContent, _tx: &mut Tx| {
+                let Some(image) = content.image() else {
+                    return false;
+                };
+                if !s.vision_enabled() {
+                    s.notices.push(crate::state::Notice {
+                        text: "this model does not accept images".to_owned(),
+                        kind: crate::state::NoticeKind::Info,
+                    });
+                    return true;
+                }
+                attach_bytes(s, "pasted image.png", image.png());
+                true
+            },
+        );
     // One line at rest, growing to three, scrolling inside past that
     // with the caret kept in view.
     let input = rune::auto_grow(field, 1, 3);
@@ -893,19 +889,20 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 )],
                 ..Default::default()
             };
-            tx.pick_files(options, |s: &mut App, answer: rune::FileHandlesResult, _tx: &mut Tx| {
-                let Ok(Some(handles)) = answer else {
-                    return;
-                };
-                let room = 6usize.saturating_sub(s.pending.len());
-                for handle in handles.into_iter().take(room) {
-                    attach_file(s, &handle);
-                }
-            });
+            tx.pick_files(
+                options,
+                |s: &mut App, answer: rune::FileHandlesResult, _tx: &mut Tx| {
+                    let Ok(Some(handles)) = answer else {
+                        return;
+                    };
+                    let room = 6usize.saturating_sub(s.pending.len());
+                    for handle in handles.into_iter().take(room) {
+                        attach_file(s, &handle);
+                    }
+                },
+            );
         })
-        .child(
-            icon(&icons::PAPERCLIP, 14.0).color(if can_attach { t.text2 } else { t.text3 }),
-        );
+        .child(icon(&icons::PAPERCLIP, 14.0).color(if can_attach { t.text2 } else { t.text3 }));
 
     let send_button = el()
         .key("send")
@@ -933,7 +930,12 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             }),
         );
 
-    let foot = row().key("composer-foot").w_full().pt(2.0).child(spacer()).child(model_chip(s, t));
+    let foot = row()
+        .key("composer-foot")
+        .w_full()
+        .pt(2.0)
+        .child(spacer())
+        .child(model_chip(s, t));
 
     col()
         .key("composer")
@@ -954,16 +956,12 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 .fill(t.surface)
                 .border(1.0, border)
                 .children((!s.pending.is_empty()).then(|| {
-                    row()
-                        .key("pending-strip")
-                        .w_full()
-                        .gap(space::S2)
-                        .children(
-                            s.pending
-                                .iter()
-                                .enumerate()
-                                .map(|(n, image)| pending_chip(t, image, n)),
-                        )
+                    row().key("pending-strip").w_full().gap(space::S2).children(
+                        s.pending
+                            .iter()
+                            .enumerate()
+                            .map(|(n, image)| pending_chip(t, image, n)),
+                    )
                 }))
                 .child(
                     row()
@@ -998,7 +996,12 @@ fn pending_chip(t: &Theme, image: &crate::state::PendingImage, n: usize) -> El {
             s.pending.remove(n);
         })
         .pixels_fit(&image.preview, rune::SurfaceFit::Fit)
-        .child(icon(&icons::X, 9.0).color(t.text).radius(7.0).fill(t.ground.alpha(0.9)))
+        .child(
+            icon(&icons::X, 9.0)
+                .color(t.text)
+                .radius(7.0)
+                .fill(t.ground.alpha(0.9)),
+        )
 }
 
 /// Reads a picked file into the pending strip.
@@ -1074,11 +1077,7 @@ fn model_chip(s: &App, t: &Theme) -> El {
             }
         })
         .child(text(model).font(mono_ui()).color(t.text2))
-        .child(
-            text(effort)
-                .font(mono_ui())
-                .color(t.accent_text),
-        )
+        .child(text(effort).font(mono_ui()).color(t.accent_text))
 }
 
 fn submit(s: &mut App) {

@@ -3,52 +3,91 @@
 //! mpsc channel, and wakes the UI thread per event. The UI never
 //! blocks on the worker and the worker never touches the UI's state.
 
+#[cfg(feature = "embedded")]
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "embedded")]
 use anyhow::{Context, Result};
-use rhema_core::EventSink;
-use rhema_core::output::Usage;
-use rhema_core::request::ThinkingEffort;
-use rhema_core::{Event, ModelProvider, Session};
-use rhema_host_agent::HostAgent;
-use rhema_provider::Pricing;
-use rhema_provider_registry as registry;
 
-use crate::config::{self, Cfg};
-use crate::state::{BackendInfo, Cmd, UiEvent, wake};
+#[cfg(feature = "embedded")]
+use crate::config;
+use crate::config::Cfg;
+#[cfg(feature = "embedded")]
+use crate::state::BackendInfo;
+use crate::state::{Cmd, UiEvent, wake};
+
+// The embedded agent's pieces: the crates behind the `embedded`
+// feature. Without the feature the worker drives the ACP subprocess
+// and carries none of them.
+#[cfg(feature = "embedded")]
 use crate::wire;
+#[cfg(feature = "embedded")]
+use rhema_core::EventSink;
+#[cfg(feature = "embedded")]
+use rhema_core::output::Usage;
+#[cfg(feature = "embedded")]
+use rhema_core::request::ThinkingEffort;
+#[cfg(feature = "embedded")]
+use rhema_core::{Event, ModelProvider, Session};
+#[cfg(feature = "embedded")]
+use rhema_host_agent::HostAgent;
+#[cfg(feature = "embedded")]
+use rhema_provider::Pricing;
+#[cfg(feature = "embedded")]
+use rhema_provider_registry as registry;
 
 /// The worker thread's whole state.
 pub struct Worker {
     cfg: Cfg,
-    home: rhema_config::Home,
     cmds: std::sync::mpsc::Receiver<Cmd>,
     events: Sender<UiEvent>,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
-    checkpoint: Option<PathBuf>,
-    sessions_base: PathBuf,
-    agent: Option<HostAgent>,
-    provider: Option<Arc<dyn ModelProvider>>,
-    listing: Option<Arc<dyn rhema_provider::ModelListing>>,
-    pricing: Option<Pricing>,
-    context_window: Option<u64>,
-    reasoning_levels: Vec<ThinkingEffort>,
-    vision: Option<bool>,
-    catalog_cards: Vec<rhema_provider::ModelCard>,
-    model: String,
-    thinking: ThinkingEffort,
+    #[cfg(feature = "embedded")]
     approval: Arc<ApprovalGate>,
+    /// The ACP backend, when the spawn is enabled and survived the
+    /// handshake. The default backend; `None` falls back to the
+    /// embedded agent, when the build carries it.
+    acp: Option<crate::acp::Acp>,
+    // The embedded backend's state: present only when the binary
+    // carries the `embedded` feature.
+    #[cfg(feature = "embedded")]
+    home: rhema_config::Home,
+    #[cfg(feature = "embedded")]
+    checkpoint: Option<PathBuf>,
+    #[cfg(feature = "embedded")]
+    sessions_base: PathBuf,
+    #[cfg(feature = "embedded")]
+    agent: Option<HostAgent>,
+    #[cfg(feature = "embedded")]
+    provider: Option<Arc<dyn ModelProvider>>,
+    #[cfg(feature = "embedded")]
+    listing: Option<Arc<dyn rhema_provider::ModelListing>>,
+    #[cfg(feature = "embedded")]
+    pricing: Option<Pricing>,
+    #[cfg(feature = "embedded")]
+    context_window: Option<u64>,
+    #[cfg(feature = "embedded")]
+    reasoning_levels: Vec<ThinkingEffort>,
+    #[cfg(feature = "embedded")]
+    vision: Option<bool>,
+    #[cfg(feature = "embedded")]
+    catalog_cards: Vec<rhema_provider::ModelCard>,
+    #[cfg(feature = "embedded")]
+    model: String,
+    #[cfg(feature = "embedded")]
+    thinking: ThinkingEffort,
+    #[cfg(feature = "embedded")]
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(feature = "embedded")]
     queued: Vec<(String, Vec<rhema_core::message::Image>)>,
+    #[cfg(feature = "embedded")]
     busy: bool,
     /// The session wiring: the jobs subscription, the subagent
     /// registry, and the endpoint keepalives, held beside the agent.
+    #[cfg(feature = "embedded")]
     wiring: Option<wire::SessionWiring>,
-    /// The ACP backend, when the spawn is enabled and survived the
-    /// handshake. `None` is the embedded agent, the default.
-    acp: Option<crate::acp::Acp>,
 }
 
 /// The approval gate: the desktop's counterpart of the TUI's
@@ -57,8 +96,13 @@ pub struct Worker {
 /// answers from a button. The UI only ever drains with try_recv and
 /// sends answers from handlers, so the round-trip is deadlock-free
 /// (the invariants rhema-code's own bridge doc spells out).
+///
+/// The ACP backend answers permissions on the wire and uses none of
+/// this, so the whole gate rides the `embedded` feature.
+#[cfg(feature = "embedded")]
 pub struct ApprovalGate {
     /// `true` while the session asks per gated call.
+    #[cfg(feature = "embedded")]
     pub ask: std::sync::atomic::AtomicBool,
     /// Commands approved for the rest of the session.
     pub allowed: Mutex<std::collections::HashSet<String>>,
@@ -69,9 +113,11 @@ pub struct ApprovalGate {
     waker: Mutex<Option<Arc<Mutex<Option<rune::runtime::Waker>>>>>,
 }
 
+#[cfg(feature = "embedded")]
 impl ApprovalGate {
     fn new() -> Self {
         Self {
+            #[cfg(feature = "embedded")]
             ask: std::sync::atomic::AtomicBool::new(false),
             allowed: Mutex::new(std::collections::HashSet::new()),
             events: Mutex::new(None),
@@ -102,6 +148,7 @@ impl ApprovalGate {
     }
 }
 
+#[cfg(feature = "embedded")]
 impl rhema_host_agent::Approval for ApprovalGate {
     fn approve(&self, call: &rhema_core::ToolCall) -> bool {
         if !self.ask.load(std::sync::atomic::Ordering::Relaxed) {
@@ -162,26 +209,29 @@ impl rhema_host_agent::Approval for ApprovalGate {
     }
 }
 
-/// Starts the worker thread; returns the UI-side ends and the gate.
+/// Starts the worker thread; returns the UI-side ends.
 pub fn start(
     cfg: Cfg,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
 ) -> (
     std::sync::mpsc::Sender<Cmd>,
     std::sync::mpsc::Receiver<UiEvent>,
-    Arc<ApprovalGate>,
 ) {
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
+    #[cfg(feature = "embedded")]
     let gate = Arc::new(ApprovalGate::new());
-    let home = cfg.home.clone();
-    let sessions_base = config::sessions_base(&cfg.home);
+    #[cfg(feature = "embedded")]
     let worker = Worker {
         cmds: cmd_rx,
         events: event_tx.clone(),
         waker: waker.clone(),
+        approval: gate.clone(),
+        acp: None,
+        home: cfg.home.clone(),
+        sessions_base: config::sessions_base(&cfg.home),
+        cfg,
         checkpoint: None,
-        sessions_base,
         agent: None,
         provider: None,
         listing: None,
@@ -192,21 +242,26 @@ pub fn start(
         catalog_cards: Vec::new(),
         model: String::new(),
         thinking: ThinkingEffort::Medium,
-        approval: gate.clone(),
         cancel_flag: None,
         queued: Vec::new(),
         busy: false,
         wiring: None,
+    };
+    #[cfg(not(feature = "embedded"))]
+    let worker = Worker {
+        cmds: cmd_rx,
+        events: event_tx.clone(),
+        waker: waker.clone(),
         acp: None,
         cfg,
-        home,
     };
+    #[cfg(feature = "embedded")]
     gate.install(event_tx, waker);
     std::thread::Builder::new()
         .name("rhema-agent".into())
         .spawn(move || worker.run())
         .expect("spawn the agent worker");
-    (cmd_tx, event_rx, gate)
+    (cmd_tx, event_rx)
 }
 
 impl Worker {
@@ -245,10 +300,10 @@ impl Worker {
                 ));
             }
         }
-        // The ACP backend runs when enabled and its handshake is
-        // through (it emits its own backend and session events); the
-        // embedded agent is the default and the fallback, its failure
-        // the onboarding state.
+        // The ACP subprocess is the default backend; its handshake
+        // emits its own backend and session events. The embedded
+        // agent serves when asked (RHEMA_DESKTOP_ACP=0) or as the
+        // fallback, when the build carries it.
         if crate::acp::enabled() {
             match crate::acp::Acp::start(
                 rt.handle(),
@@ -266,81 +321,112 @@ impl Worker {
                         }
                         wake(&self.waker);
                     }
+                    // The embedded boot below takes over when this
+                    // build carries it; without the feature there is
+                    // nothing to skip.
+                    #[cfg(feature = "embedded")]
                     return;
                 }
                 Err(err) => {
                     let _ = self.events.send(UiEvent::Notice(
-                        format!("ACP agent unavailable ({err:#}); using the embedded agent"),
+                        format!("ACP agent unavailable ({err:#})"),
                         crate::state::NoticeKind::Error,
                     ));
+                    #[cfg(not(feature = "embedded"))]
+                    {
+                        let _ = self.events.send(UiEvent::BackendFailed(format!(
+                            "the ACP agent cannot start ({err:#}); this build has no \
+                             embedded agent"
+                        )));
+                        // Keep draining so Shutdown and the settings
+                        // commands still land.
+                        loop {
+                            match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
+                                Ok(cmd) => self.dispatch(&rt, cmd),
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                            wake(&self.waker);
+                        }
+                    }
                 }
             }
         }
-        match self.resolve_backend() {
-            Ok(info) => {
-                let _ = self.events.send(UiEvent::BackendReady(info));
+        #[cfg(feature = "embedded")]
+        {
+            match self.resolve_backend() {
+                Ok(info) => {
+                    let _ = self.events.send(UiEvent::BackendReady(info));
+                }
+                Err(err) => {
+                    let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                }
             }
-            Err(err) => {
-                let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
-            }
-        }
-        self.refresh_sessions();
-        wake(&self.waker);
-
-        loop {
-            match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
-                Ok(cmd) => self.dispatch(&rt, cmd),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            self.drain_jobs();
+            self.refresh_sessions();
             wake(&self.waker);
+
+            loop {
+                match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
+                    Ok(cmd) => self.dispatch(&rt, cmd),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                self.drain_jobs();
+                wake(&self.waker);
+            }
         }
     }
 
     /// One command's handling, the loop body.
     fn dispatch(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
-        if self.acp.is_some() {
-            self.dispatch_acp(cmd);
+        // Without the embedded feature the ACP backend is the only
+        // one; a failed spawn still routes here (it no-ops).
+        #[cfg(not(feature = "embedded"))]
+        let _ = rt;
+        // A live ACP backend takes every command; the embedded engine
+        // serves only when the subprocess is absent.
+        #[cfg(feature = "embedded")]
+        if self.acp.is_none() {
+            match cmd {
+                Cmd::Submit { prompt, images } => {
+                    self.queued.push((prompt, images));
+                    // Every queued prompt is its own turn, in order.
+                    while let Some((prompt, images)) = self.next_prompt() {
+                        self.run_turn(&rt, prompt, images);
+                    }
+                }
+                Cmd::Cancel => {
+                    if let Some(cancel) = self.cancel_flag.clone() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Cmd::Resume(path) => self.resume(path),
+                Cmd::NewSession => self.new_session(),
+                Cmd::SetModel(model) => self.set_model(model),
+                Cmd::FetchCatalog => self.fetch_catalog(&rt),
+                Cmd::RebuildBackend => {
+                    self.queued.clear();
+                    match self.resolve_backend() {
+                        Ok(info) => {
+                            let _ = self.events.send(UiEvent::BackendReady(info));
+                        }
+                        Err(err) => {
+                            let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                        }
+                    }
+                    self.refresh_sessions();
+                }
+                Cmd::AllowAlways(command) => {
+                    self.approval
+                        .allowed
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(command);
+                }
+            }
             return;
         }
-        match cmd {
-            Cmd::Submit { prompt, images } => {
-                self.queued.push((prompt, images));
-                // Every queued prompt is its own turn, in order.
-                while let Some((prompt, images)) = self.next_prompt() {
-                    self.run_turn(&rt, prompt, images);
-                }
-            }
-            Cmd::Cancel => {
-                if let Some(cancel) = self.cancel_flag.clone() {
-                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            Cmd::Resume(path) => self.resume(path),
-            Cmd::NewSession => self.new_session(),
-            Cmd::SetModel(model) => self.set_model(model),
-            Cmd::FetchCatalog => self.fetch_catalog(&rt),
-            Cmd::RebuildBackend => {
-                self.queued.clear();
-                match self.resolve_backend() {
-                    Ok(info) => {
-                        let _ = self.events.send(UiEvent::BackendReady(info));
-                    }
-                    Err(err) => {
-                        let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
-                    }
-                }
-                self.refresh_sessions();
-            }
-            Cmd::AllowAlways(command) => {
-                self.approval
-                    .allowed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(command);
-            }
-        }
+        self.dispatch_acp(cmd);
     }
 
     /// A command on the ACP backend: forward it. Busy gating is the
@@ -360,13 +446,9 @@ impl Worker {
             Cmd::SetModel(qualified) => acp.set_model(qualified),
             Cmd::FetchCatalog => acp.catalog(),
             Cmd::RebuildBackend => self.restart_acp(),
-            Cmd::AllowAlways(command) => {
-                self.approval
-                    .allowed
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(command);
-            }
+            // "Always allow" already rode the wire's answer; the
+            // desktop's session set is the embedded gate's.
+            Cmd::AllowAlways(_) => {}
         }
     }
 
@@ -375,7 +457,10 @@ impl Worker {
     fn busy_running(&self) -> bool {
         match self.acp.as_ref() {
             Some(acp) => acp.busy.load(std::sync::atomic::Ordering::Relaxed),
+            #[cfg(feature = "embedded")]
             None => self.busy,
+            #[cfg(not(feature = "embedded"))]
+            None => false,
         }
     }
 
@@ -398,26 +483,39 @@ impl Worker {
             Ok(handle) => self.acp = Some(handle),
             Err(err) => {
                 let _ = self.events.send(UiEvent::Notice(
-                    format!("ACP agent unavailable ({err:#}); using the embedded agent"),
+                    format!("ACP agent unavailable ({err:#})"),
                     crate::state::NoticeKind::Error,
                 ));
-                // The embedded agent takes over, the same fallback the
-                // boot has.
-                match self.resolve_backend() {
-                    Ok(info) => {
-                        let _ = self.events.send(UiEvent::BackendReady(info));
+                #[cfg(feature = "embedded")]
+                {
+                    // The embedded agent takes over, the same fallback
+                    // the boot has.
+                    match self.resolve_backend() {
+                        Ok(info) => {
+                            let _ = self.events.send(UiEvent::BackendReady(info));
+                        }
+                        Err(fallback) => {
+                            let _ = self
+                                .events
+                                .send(UiEvent::BackendFailed(format!("{fallback:#}")));
+                        }
                     }
-                    Err(fallback) => {
-                        let _ = self
-                            .events
-                            .send(UiEvent::BackendFailed(format!("{fallback:#}")));
-                    }
+                    self.refresh_sessions();
                 }
-                self.refresh_sessions();
+                #[cfg(not(feature = "embedded"))]
+                {
+                    let _ = self.events.send(UiEvent::BackendFailed(format!(
+                        "the ACP agent cannot restart ({err:#}); this build has no \
+                         embedded agent"
+                    )));
+                }
             }
         }
     }
+}
 
+#[cfg(feature = "embedded")]
+impl Worker {
     /// Pushes finished-job notices to the UI, whatever turn is
     /// running; the lines stay pending for the steering drain until a
     /// take retires them. While a turn runs, notification lines
@@ -900,11 +998,13 @@ impl Worker {
 
 /// The turn's event sink: forwards every engine event to the UI and
 /// wakes its frame loop.
+#[cfg(feature = "embedded")]
 struct Sink {
     events: Sender<UiEvent>,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
 }
 
+#[cfg(feature = "embedded")]
 impl EventSink for Sink {
     fn emit(&mut self, event: Event<'_>) {
         let ui = match event {
@@ -958,6 +1058,7 @@ impl EventSink for Sink {
     }
 }
 
+#[cfg(feature = "embedded")]
 fn last_usage_of(session: &Session) -> Option<Usage> {
     let stats = session.usage_stats.as_object()?;
     let last = stats.get("last_turn")?;
@@ -968,6 +1069,7 @@ fn last_usage_of(session: &Session) -> Option<Usage> {
 /// its kind, and the bare model id. The instance name matches as a
 /// prefix (model ids carry their own slashes); the longest name wins.
 /// A bare id falls back to the profile's active instance.
+#[cfg(feature = "embedded")]
 fn split_qualified(
     profile: &rhema_config::Profile,
     qualified: &str,

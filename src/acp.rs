@@ -13,12 +13,14 @@
 //! agent replays the history as updates), and `session/new` with the
 //! config selects carrying the model choices.
 //!
-//! The spawn is opt-in: `RHEMA_DESKTOP_ACP=1` picks the subprocess,
-//! `RHEMA_DESKTOP_ACP_COMMAND` overrides the binary, and
+//! The spawn is the default backend. `RHEMA_DESKTOP_ACP_COMMAND`
+//! overrides the binary (default `rhema` on the PATH) and
 //! `RHEMA_DESKTOP_ACP_ARGS` the argument string. The embedded agent
-//! (src/agent.rs) stays the default and takes over with a notice when
-//! the subprocess cannot be started or does not speak v2 (a rhema
-//! built without the `acp-v2` feature rejects `--protocol v2`).
+//! (src/agent.rs, the `embedded` feature) serves when
+//! `RHEMA_DESKTOP_ACP=0` asks for it and takes over with a notice
+//! when the subprocess cannot be started or does not speak v2 (a
+//! rhema built without the `acp-v2` feature rejects `--protocol v2`);
+//! a build without the feature reports the failure instead.
 //!
 //! Approvals ride the wire: the agent's `session/request_permission`
 //! is forwarded to the UI as the same approval card the embedded gate
@@ -61,9 +63,15 @@ use crate::state::{ModelRow, NoticeKind, PermissionChoice, Row, SessionRow, Tool
 /// Seconds the handshake gets before the spawn gives up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Whether the desktop should run its agent as an ACP subprocess.
+/// Whether the desktop should run its agent as an ACP subprocess:
+/// the default. `RHEMA_DESKTOP_ACP=0` serves the embedded agent
+/// instead, when this build carries the `embedded` feature.
 pub fn enabled() -> bool {
-    std::env::var("RHEMA_DESKTOP_ACP").is_ok_and(|value| value != "0")
+    #[cfg(feature = "embedded")]
+    if std::env::var("RHEMA_DESKTOP_ACP").is_ok_and(|value| value == "0") {
+        return false;
+    }
+    true
 }
 
 /// The subprocess to spawn: the command path and its arguments. The

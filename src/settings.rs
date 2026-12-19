@@ -3,14 +3,12 @@
 //! Providers, Models, Appearance, About.
 
 use rune::tok::{radius, space, type_};
-use rune::{col, el, icon, row, text, Color, El, TextStyle, Tx};
+use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
-use crate::state::{
-    App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, SettingsSection,
-};
+use crate::state::{App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, SettingsSection};
 
 /// Builds the settings dialog into `layer`.
 pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -135,36 +133,26 @@ fn page_header(title: &str, hint: &str, t: &Theme) -> El {
 // --- Providers -----------------------------------------------------------
 
 fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let mut pane = col()
-        .key("providers-pane")
-        .w_full()
-        .gap(space::S3)
-        .child(
-            row()
-                .key("providers-header")
-                .w_full()
-                .center_y()
-                .child(
-                    page_header(
-                        "Providers",
-                        "The instances this profile talks to.",
-                        t,
-                    )
-                    .grow(1.0),
-                )
-                .child(
-                    el()
-                        .key("add-provider")
-                        .role("button")
-                        .label("Add provider")
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(radius::SM)
-                        .hover(t.elevated)
-                        .on_press(|s: &mut App| s.settings.add = Some(crate::state::AddProvider::open()))
-                        .child(icon(&icons::PLUS, 15.0).color(t.text2)),
-                ),
-        );
+    let mut pane = col().key("providers-pane").w_full().gap(space::S3).child(
+        row()
+            .key("providers-header")
+            .w_full()
+            .center_y()
+            .child(page_header("Providers", "The instances this profile talks to.", t).grow(1.0))
+            .child(
+                el().key("add-provider")
+                    .role("button")
+                    .label("Add provider")
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(radius::SM)
+                    .hover(t.elevated)
+                    .on_press(|s: &mut App| {
+                        s.settings.add = Some(crate::state::AddProvider::open())
+                    })
+                    .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+            ),
+    );
 
     for (index, instance) in s.cfg.instance_rows().iter().enumerate() {
         pane = pane.child(instance_row(s, t, k, instance, index));
@@ -258,8 +246,7 @@ fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvide
     let mut list = col().key("provider-list").w_full().gap(2.0);
     let mut shown = 0;
     for (index, entry) in crate::state::PROVIDER_CATALOG.iter().enumerate() {
-        let matches_access =
-            add.access == 0 || (entry.access as usize) == add.access - 1;
+        let matches_access = add.access == 0 || (entry.access as usize) == add.access - 1;
         let haystack = format!("{} {}", entry.label, entry.kind).to_lowercase();
         if !matches_access || (!needle.is_empty() && !haystack.contains(&needle)) {
             continue;
@@ -317,41 +304,38 @@ fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvide
                 .on_edit(|s: &mut App| &mut s.settings.add_filter),
         );
     pane = pane.child(
-        row()
-            .key("access-chips")
-            .w_full()
-            .gap(4.0)
-            .children(
-                crate::state::ACCESS_CHIPS
-                    .iter()
-                    .enumerate()
-                    .map(|(chip_index, (label, value))| {
-                        let selected = add.access == *value;
-                        el()
-                            .key(format!("access-{chip_index}"))
-                            .role("button")
-                            .label(*label)
-                            .h(24.0)
-                            .px(space::S2)
-                            .center_y()
-                            .radius(radius::SM)
-                            .fill(if selected {
-                                t.accent.alpha(0.18)
-                            } else {
-                                t.surface
-                            })
-                            .border(1.0, if selected { t.accent } else { t.border })
-                            .on_press(move |s: &mut App| {
-                                if let Some(add) = s.settings.add.as_mut() {
-                                    add.access = *value;
-                                }
-                            })
-                            .child(text((*label).to_owned()).font(type_::LABEL).color(
-                                if selected { t.accent_text } else { t.text2 },
-                            ))
-                    })
-                    .collect::<Vec<El>>(),
-            ),
+        row().key("access-chips").w_full().gap(4.0).children(
+            crate::state::ACCESS_CHIPS
+                .iter()
+                .enumerate()
+                .map(|(chip_index, (label, value))| {
+                    let selected = add.access == *value;
+                    el().key(format!("access-{chip_index}"))
+                        .role("button")
+                        .label(*label)
+                        .h(24.0)
+                        .px(space::S2)
+                        .center_y()
+                        .radius(radius::SM)
+                        .fill(if selected {
+                            t.accent.alpha(0.18)
+                        } else {
+                            t.surface
+                        })
+                        .border(1.0, if selected { t.accent } else { t.border })
+                        .on_press(move |s: &mut App| {
+                            if let Some(add) = s.settings.add.as_mut() {
+                                add.access = *value;
+                            }
+                        })
+                        .child(
+                            text((*label).to_owned())
+                                .font(type_::LABEL)
+                                .color(if selected { t.accent_text } else { t.text2 }),
+                        )
+                })
+                .collect::<Vec<El>>(),
+        ),
     );
     pane = pane.child(
         col()
@@ -529,9 +513,7 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
         for (index, model) in rows.iter().enumerate() {
             let haystack = format!(
                 "{} {} {}",
-                model.instance,
-                model.card.id,
-                model.card.display_name
+                model.instance, model.card.id, model.card.display_name
             )
             .to_lowercase();
             if !needle.is_empty() && !haystack.contains(&needle) {
@@ -592,7 +574,9 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
             let qualified = format!("{instance}/{id}");
-            s.cmds.send(crate::state::Cmd::SetModel(qualified.clone())).ok();
+            s.cmds
+                .send(crate::state::Cmd::SetModel(qualified.clone()))
+                .ok();
             let kind = s
                 .cfg
                 .profile()
@@ -628,11 +612,7 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
                 ),
         )
         .child(rune::el().grow(1.0).min_w(0.0))
-        .child(
-            text(context)
-                .font(crate::view::mono_ui())
-                .color(t.text3),
-        )
+        .child(text(context).font(crate::view::mono_ui()).color(t.text3))
         .child(text(price).font(crate::view::mono_ui()).color(t.text3))
         .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
 }
@@ -720,7 +700,11 @@ fn content_style_named(family: Option<&str>, px: f32) -> TextStyle {
 fn save_content_font(s: &mut App, name: Option<String>) {
     let mut prefs = s.prefs.clone();
     prefs.content_font = name;
-    prefs.content_size = Some(s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT));
+    prefs.content_size = Some(
+        s.prefs
+            .content_size
+            .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
+    );
     s.prefs = prefs.clone();
     crate::config::save_prefs(&s.cfg.home, &prefs);
 }
@@ -728,7 +712,10 @@ fn save_content_font(s: &mut App, name: Option<String>) {
 /// The typography card: the face row, a size spinner, and a preview
 /// well, the whole appearance of message text in one panel.
 fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
-    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
+    let px = s
+        .prefs
+        .content_size
+        .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
     let family = s
         .prefs
         .content_font
@@ -863,7 +850,9 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 text("Default (Plus Jakarta Sans)")
                     .font(content_style_named(
                         None,
-                        s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
+                        s.prefs
+                            .content_size
+                            .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                     ))
                     .color(t.text)
                     .min_w(0.0),
@@ -893,7 +882,9 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                     text(name.to_owned())
                         .font(content_style_named(
                             Some(name),
-                            s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
+                            s.prefs
+                                .content_size
+                                .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                         ))
                         .color(t.text)
                         .min_w(0.0)
@@ -1057,18 +1048,24 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .map(|(index, model)| crate::settings::model_row(s, t, model, index))
                 .collect()
         }
-        CatalogState::Fetching => vec![text("fetching…")
-            .font(type_::LABEL)
-            .color(t.text3)
-            .padding(space::S3)],
-        CatalogState::Idle => vec![text("open to load the catalog")
-            .font(type_::LABEL)
-            .color(t.text3)
-            .padding(space::S3)],
-        CatalogState::Failed(err) => vec![text(err.clone())
-            .font(type_::LABEL)
-            .color(t.error)
-            .padding(space::S3)],
+        CatalogState::Fetching => vec![
+            text("fetching…")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .padding(space::S3),
+        ],
+        CatalogState::Idle => vec![
+            text("open to load the catalog")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .padding(space::S3),
+        ],
+        CatalogState::Failed(err) => vec![
+            text(err.clone())
+                .font(type_::LABEL)
+                .color(t.error)
+                .padding(space::S3),
+        ],
     };
     let filter = rune::text_input(&s.picker.filter, type_::LABEL)
         .key("model-filter")

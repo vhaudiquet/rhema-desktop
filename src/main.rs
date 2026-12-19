@@ -11,8 +11,10 @@ mod intents;
 mod palette;
 mod settings;
 mod state;
+#[cfg(feature = "embedded")]
 mod transcript;
 mod view;
+#[cfg(feature = "embedded")]
 mod wire;
 
 use std::sync::Arc;
@@ -65,7 +67,7 @@ fn main() {
     ];
 
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
-    let (cmds, events, _gate) = agent::start(cfg.clone(), waker.clone());
+    let (cmds, events) = agent::start(cfg.clone(), waker.clone());
 
     // The headless test hook: a prompt submitted through the composer's
     // own path once the frame loop runs, so a real turn can be watched
@@ -163,15 +165,21 @@ fn main() {
         ("resume-sync", |s: &mut App| {
             // Load the newest saved session's rows synchronously, so
             // headless snaps exercise the exact resumed content without
-            // the worker round-trip.
-            if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
-                .into_iter()
-                .next()
+            // the worker round-trip. Needs the embedded agent's loader.
+            #[cfg(feature = "embedded")]
             {
-                if let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path) {
-                    s.rows = crate::transcript::rows_from_history(&session);
+                if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
+                    .into_iter()
+                    .next()
+                {
+                    if let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
+                    {
+                        s.rows = crate::transcript::rows_from_history(&session);
+                    }
                 }
             }
+            #[cfg(not(feature = "embedded"))]
+            let _ = s;
         }),
         ("running", |s: &mut App| {
             demo_rows(s);

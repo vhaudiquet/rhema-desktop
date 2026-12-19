@@ -363,27 +363,83 @@ pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "zai", "mistral", "mistral-
 /// in the order the dialog lists them: subscriptions, api keys,
 /// local servers.
 pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
-    ProviderEntry { kind: "chatgpt", label: "ChatGPT", access: ProviderAccess::Subscription, icon: &crate::icons::MESSAGE_SQUARE },
-    ProviderEntry { kind: "zai", label: "Z.ai (GLM)", access: ProviderAccess::Subscription, icon: &crate::icons::ZAP },
-    ProviderEntry { kind: "mistral-vibe", label: "Mistral Vibe", access: ProviderAccess::Subscription, icon: &crate::icons::ACTIVITY },
-    ProviderEntry { kind: "opencode", label: "OpenCode Go", access: ProviderAccess::Subscription, icon: &crate::icons::CODE },
-    ProviderEntry { kind: "copilot", label: "GitHub Copilot", access: ProviderAccess::Subscription, icon: &crate::icons::PLANE },
-    ProviderEntry { kind: "anthropic", label: "Anthropic", access: ProviderAccess::Api, icon: &crate::icons::GEM },
-    ProviderEntry { kind: "openai", label: "OpenAI", access: ProviderAccess::Api, icon: &crate::icons::BOT },
-    ProviderEntry { kind: "openrouter", label: "OpenRouter", access: ProviderAccess::Api, icon: &crate::icons::ROUTE },
-    ProviderEntry { kind: "google", label: "Google", access: ProviderAccess::Api, icon: &crate::icons::GLOBE },
-    ProviderEntry { kind: "deepseek", label: "DeepSeek", access: ProviderAccess::Api, icon: &crate::icons::WAVES },
-    ProviderEntry { kind: "mistral", label: "Mistral", access: ProviderAccess::Api, icon: &crate::icons::WIND },
-    ProviderEntry { kind: "llama-cpp", label: "llama.cpp", access: ProviderAccess::Local, icon: &crate::icons::CPU },
+    ProviderEntry {
+        kind: "chatgpt",
+        label: "ChatGPT",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::MESSAGE_SQUARE,
+    },
+    ProviderEntry {
+        kind: "zai",
+        label: "Z.ai (GLM)",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::ZAP,
+    },
+    ProviderEntry {
+        kind: "mistral-vibe",
+        label: "Mistral Vibe",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::ACTIVITY,
+    },
+    ProviderEntry {
+        kind: "opencode",
+        label: "OpenCode Go",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::CODE,
+    },
+    ProviderEntry {
+        kind: "copilot",
+        label: "GitHub Copilot",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::PLANE,
+    },
+    ProviderEntry {
+        kind: "anthropic",
+        label: "Anthropic",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::GEM,
+    },
+    ProviderEntry {
+        kind: "openai",
+        label: "OpenAI",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::BOT,
+    },
+    ProviderEntry {
+        kind: "openrouter",
+        label: "OpenRouter",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::ROUTE,
+    },
+    ProviderEntry {
+        kind: "google",
+        label: "Google",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::GLOBE,
+    },
+    ProviderEntry {
+        kind: "deepseek",
+        label: "DeepSeek",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::WAVES,
+    },
+    ProviderEntry {
+        kind: "mistral",
+        label: "Mistral",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::WIND,
+    },
+    ProviderEntry {
+        kind: "llama-cpp",
+        label: "llama.cpp",
+        access: ProviderAccess::Local,
+        icon: &crate::icons::CPU,
+    },
 ];
 
 /// The access chips: all, then one per access kind.
-pub const ACCESS_CHIPS: &[(&str, usize)] = &[
-    ("All", 0),
-    ("Subscription", 1),
-    ("API", 2),
-    ("Local", 3),
-];
+pub const ACCESS_CHIPS: &[(&str, usize)] =
+    &[("All", 0), ("Subscription", 1), ("API", 2), ("Local", 3)];
 
 /// The model picker popover's state.
 #[derive(Debug, Clone, Default)]
@@ -467,7 +523,6 @@ pub struct BackendInfo {
 }
 
 impl App {
-
     /// The model as the picker spells it: `instance/model-id`, the
     /// instance the backend serves over the model id.
     pub fn model_qualified(&self) -> Option<String> {
@@ -482,10 +537,7 @@ impl App {
     /// Whether the model takes image blocks. Unknown counts as yes;
     /// the provider errors on the turn if it really cannot.
     pub fn vision_enabled(&self) -> bool {
-        self.backend
-            .as_ref()
-            .and_then(|b| b.vision)
-            .unwrap_or(true)
+        self.backend.as_ref().and_then(|b| b.vision).unwrap_or(true)
     }
 }
 
@@ -511,6 +563,7 @@ pub enum Cmd {
     /// An instance was added/removed/activated: rebuild the backend.
     RebuildBackend,
     /// A command approved for the rest of the session.
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
     AllowAlways(String),
 }
 

@@ -36,10 +36,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use rhema_bash::runtime::{Feature, Kit, Needs, Shell};
 use rhema_config::secrets::SecretStore;
 use rhema_config::{DecisionInstance, Profile};
 use rhema_decision::{DecisionError, DecisionProvider, DecisionRequest, Question};
-use rhema_bash::runtime::{Feature, Kit, Needs, Shell};
 use rhema_host_agent::{HostAgentConfig, Steering, SubagentProviders};
 use rhema_provider_registry as registry;
 
@@ -117,7 +117,11 @@ pub fn session_wire(spec: SessionSpec) -> (HostAgentConfig, SessionWiring) {
 
     // Jobs first, so the session tag is wired before anything reads it.
     if let Some(problem) = rhema_bash::jobs::backend_problem() {
-        notice(&spec.events, &spec.waker, format!("background jobs off: {problem}"));
+        notice(
+            &spec.events,
+            &spec.waker,
+            format!("background jobs off: {problem}"),
+        );
     }
     let jobs_wired = rhema_bash::jobs::wire(&spec.tag).map(|w| (w.shell_env.clone(), w.section));
     let jobs = if jobs_wired.is_some() {
@@ -162,7 +166,10 @@ pub fn session_wire(spec: SessionSpec) -> (HostAgentConfig, SessionWiring) {
         kits.push(kit_for_shell(
             Feature::Search,
             wired.shell_env.clone(),
-            macro_shell(rhema_bash::websearch::NAME, rhema_bash::websearch::SHELL_BODY),
+            macro_shell(
+                rhema_bash::websearch::NAME,
+                rhema_bash::websearch::SHELL_BODY,
+            ),
         ));
     }
     if let Some(wired) = &decision_wired {
@@ -265,11 +272,7 @@ fn placement() -> &'static rhema_bash::placement::Registry {
 /// One kit from a wiring's env: `BASH_ENV` is the placement's own, and
 /// the inherited file is baked into the init text, not carried as a
 /// var (rhema-code's `kit_for_shell`).
-fn kit_for_shell(
-    feature: Feature,
-    env: BTreeMap<String, String>,
-    shell: Shell,
-) -> Kit {
+fn kit_for_shell(feature: Feature, env: BTreeMap<String, String>, shell: Shell) -> Kit {
     let vars = env
         .into_iter()
         .filter(|(name, _)| name != "BASH_ENV" && name != "RHEMA_INHERITED_BASH_ENV")
@@ -358,7 +361,10 @@ fn backend_for(
             Some((_, instance)) => (
                 profile.instance_url(instance),
                 instance.api.as_ref().map(|api| api.as_str()),
-                instance.upstream.as_ref().and_then(|up| up.provider_object()),
+                instance
+                    .upstream
+                    .as_ref()
+                    .and_then(|up| up.provider_object()),
             ),
             None => (None, None, None),
         };
@@ -389,7 +395,10 @@ fn build_instance(
             .and_then(|id| secrets.and_then(|s| s.get(id).ok().flatten()))
     });
     let llama_url = profile.llama_cpp_url();
-    let upstream = instance.upstream.as_ref().and_then(|up| up.provider_object());
+    let upstream = instance
+        .upstream
+        .as_ref()
+        .and_then(|up| up.provider_object());
     let built = registry::build(
         &instance.provider,
         key.as_deref(),
@@ -472,7 +481,10 @@ impl Endpoint {
                 rhema_bash::runtime::VAR_CAP_SOCKET.to_owned(),
                 self.socket.clone(),
             ),
-            (rhema_bash::runtime::VAR_CAP_TOKEN.to_owned(), self.token.clone()),
+            (
+                rhema_bash::runtime::VAR_CAP_TOKEN.to_owned(),
+                self.token.clone(),
+            ),
         ])
     }
 
@@ -962,13 +974,8 @@ struct DecisionInvocation {
 #[derive(Debug, Clone, PartialEq)]
 enum DecisionShape {
     Shorthand(DecisionInvocation),
-    Stdin {
-        json: bool,
-    },
-    File {
-        path: OsString,
-        json: bool,
-    },
+    Stdin { json: bool },
+    File { path: OsString, json: bool },
 }
 
 /// Parses the request's argv. Flags come before the verb: `--json` and
@@ -1005,10 +1012,8 @@ fn decision_parse(args: &[OsString]) -> Result<DecisionShape, ()> {
     if words.is_empty() {
         return Ok(DecisionShape::Stdin { json });
     }
-    decision_shorthand(&words).map(|request| DecisionShape::Shorthand(DecisionInvocation {
-        request,
-        json,
-    }))
+    decision_shorthand(&words)
+        .map(|request| DecisionShape::Shorthand(DecisionInvocation { request, json }))
 }
 
 /// The three verbs: `noul STATE INSTRUCTIONS`, `choice STATE
@@ -1290,7 +1295,12 @@ impl Watch {
 /// minting: the end was the model's own order. A running row this
 /// subscription never tracked is adopted. A stopped row it never
 /// tracked is history and mints nothing.
-fn reconcile(watch: &mut Watch, feed: &mut Feed, rows: &[rhema_bash::jobs::JobRow], stopped: &HashSet<String>) {
+fn reconcile(
+    watch: &mut Watch,
+    feed: &mut Feed,
+    rows: &[rhema_bash::jobs::JobRow],
+    stopped: &HashSet<String>,
+) {
     let mut alive: Vec<(String, rhema_bash::jobs::JobRow)> = Vec::new();
     for (id, last) in watch.running.drain(..) {
         match rows.iter().find(|row| row.id == id) {
@@ -1314,7 +1324,12 @@ fn reconcile(watch: &mut Watch, feed: &mut Feed, rows: &[rhema_bash::jobs::JobRo
 /// tracked is history, it began before the subscription opened, and
 /// mints nothing, which is what keeps the seed listing's
 /// already-ended rows from announcing twice.
-fn on_event(watch: &mut Watch, feed: &mut Feed, stopped: &HashSet<String>, event: &rhema_bash::jobs::JobEvent) {
+fn on_event(
+    watch: &mut Watch,
+    feed: &mut Feed,
+    stopped: &HashSet<String>,
+    event: &rhema_bash::jobs::JobEvent,
+) {
     use rhema_bash::jobs::EventKind;
     let id = event.row.id.as_str();
     match event.kind {
@@ -1398,14 +1413,7 @@ impl JobsHandle {
         let thread_session = session.clone();
         std::thread::Builder::new()
             .name("rhema-jobs".to_owned())
-            .spawn(move || {
-                subscribe(
-                    thread_session,
-                    thread_feed,
-                    thread_child,
-                    thread_stop,
-                )
-            })
+            .spawn(move || subscribe(thread_session, thread_feed, thread_child, thread_stop))
             .ok()?;
         Some(Self {
             feed,
@@ -1870,8 +1878,15 @@ mod tests {
     #[test]
     fn the_session_wiring_assembles() {
         let workspace = tempfile::tempdir().unwrap();
-        let built = registry::build("llama-cpp", None, Some("http://127.0.0.1:9"), None, None, None)
-            .expect("a local endpoint needs no credentials");
+        let built = registry::build(
+            "llama-cpp",
+            None,
+            Some("http://127.0.0.1:9"),
+            None,
+            None,
+            None,
+        )
+        .expect("a local endpoint needs no credentials");
         let (events, _rx) = std::sync::mpsc::channel();
         let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
         let profile = Profile::default();
@@ -1968,10 +1983,7 @@ mod tests {
             .expect("the bearer token");
         assert_eq!(token.len(), 64, "32 random bytes, hex");
         assert!(
-            wired
-                .shell_env
-                .values()
-                .all(|value| !value.contains(key)),
+            wired.shell_env.values().all(|value| !value.contains(key)),
             "no provider key rides the env"
         );
 
@@ -2002,7 +2014,10 @@ mod tests {
         let DecisionShape::Shorthand(invocation) = shape else {
             panic!("expected a shorthand");
         };
-        assert_eq!(invocation.request.state, serde_json::json!("the order never came"));
+        assert_eq!(
+            invocation.request.state,
+            serde_json::json!("the order never came")
+        );
         let bad = decision_parse(&[OsString::from("count"), OsString::from("x")]);
         assert!(bad.is_err(), "an unknown verb is usage");
     }
@@ -2031,12 +2046,22 @@ mod tests {
         let mut feed = Feed::default();
 
         // A start tracks, no announcement.
-        on_event(&mut watch, &mut feed, &HashSet::new(), &event(EventKind::Added, None));
+        on_event(
+            &mut watch,
+            &mut feed,
+            &HashSet::new(),
+            &event(EventKind::Added, None),
+        );
         assert!(watch.is_tracked("j1"));
         assert!(feed.pending.is_empty(), "a start is not a finish");
 
         // The end mints one finish with the exit code.
-        on_event(&mut watch, &mut feed, &HashSet::new(), &event(EventKind::Stopped, Some(1)));
+        on_event(
+            &mut watch,
+            &mut feed,
+            &HashSet::new(),
+            &event(EventKind::Stopped, Some(1)),
+        );
         assert!(!watch.is_tracked("j1"));
         assert_eq!(feed.pending.len(), 1);
         assert_eq!(
@@ -2074,12 +2099,24 @@ mod tests {
         };
         let mut watch = Watch::default();
         let mut feed = Feed::default();
-        let tracked = JobEvent { kind: EventKind::Added, row: row.clone() };
+        let tracked = JobEvent {
+            kind: EventKind::Added,
+            row: row.clone(),
+        };
         on_event(&mut watch, &mut feed, &HashSet::new(), &tracked);
         let stopped: HashSet<String> = ["j2".to_owned()].into();
-        let ended = JobEvent { kind: EventKind::Stopped, row: JobRow { status: "stopped".into(), ..row } };
+        let ended = JobEvent {
+            kind: EventKind::Stopped,
+            row: JobRow {
+                status: "stopped".into(),
+                ..row
+            },
+        };
         on_event(&mut watch, &mut feed, &stopped, &ended);
-        assert!(feed.pending.is_empty(), "the model's own order announces nothing");
+        assert!(
+            feed.pending.is_empty(),
+            "the model's own order announces nothing"
+        );
         assert!(!watch.is_tracked("j2"));
     }
 
@@ -2100,13 +2137,23 @@ mod tests {
         let mut watch = Watch::default();
         let mut feed = Feed::default();
         // Seed: a running job adopts, a long-gone one stays history.
-        reconcile(&mut watch, &mut feed, &[row("a", "running"), row("dead", "stopped(0)")], &HashSet::new());
+        reconcile(
+            &mut watch,
+            &mut feed,
+            &[row("a", "running"), row("dead", "stopped(0)")],
+            &HashSet::new(),
+        );
         assert!(watch.is_tracked("a"));
         assert!(feed.pending.is_empty(), "the seed announces nothing");
         // Reconnect: the listing reports the tracked job ended inside
         // the gap, with its exit code; a vanished row finishes with
         // none ("was stopped").
-        reconcile(&mut watch, &mut feed, &[row("a", "stopped")], &HashSet::new());
+        reconcile(
+            &mut watch,
+            &mut feed,
+            &[row("a", "stopped")],
+            &HashSet::new(),
+        );
         assert_eq!(feed.pending.len(), 1);
         assert_eq!(feed.pending[0].finished.id, "a");
         assert_eq!(

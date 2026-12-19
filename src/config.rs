@@ -147,7 +147,6 @@ impl Cfg {
             });
         self.save()
     }
-
 }
 
 /// The profile `workspace` last served a turn under: the
@@ -427,7 +426,9 @@ fn prefs_file(home: &Home) -> PathBuf {
 }
 
 /// Allocates the next session checkpoint path for a workspace, the
-/// store's own id scheme.
+/// store's own id scheme. The embedded agent checkpoints locally; the
+/// ACP agent names its own sessions.
+#[cfg(feature = "embedded")]
 pub fn next_session_path(base: &Path, workspace: &Path) -> Result<PathBuf> {
     let store = rhema_session_store_file::FileStore::scoped(base, workspace);
     let id = store

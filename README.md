@@ -65,7 +65,15 @@ rendered) instead of a terminal grid.
 
 ## Running
 
-    cargo run --release
+The agent runs as an ACP subprocess by default: the desktop spawns
+`rhema acp --protocol v2` (the `rhema` binary on the PATH, override
+with `RHEMA_DESKTOP_ACP_COMMAND`) and renders what the wire carries.
+The agent owns the sessions and the providers, so the conversation
+survives the window: quit, reopen, and the sidebar still lists it.
+`RHEMA_DESKTOP_ACP=0` serves the agent in-process instead, when the
+binary is built with the feature:
+
+    cargo run --release --features embedded
 
 The workspace is the current directory; pass a path to open another
 one:
@@ -84,12 +92,15 @@ one:
 
 ## Layout
 
-The agent runs on a worker thread that owns the `HostAgent` and a
-tokio runtime. It drains a command channel (`Cmd`) and streams `UiEvent`s
+The agent runs on a worker thread behind one interface: it drains a
+command channel (`Cmd`) and streams `UiEvent`s
 back over an unbounded mpsc channel, waking the UI thread per event;
 the UI polls the channel at the start of every frame and never blocks
-on the worker. The approval gate follows the same rule: the hook parks
-on a std channel while the UI answers from a button, the pairing
+on the worker. The ACP connection lives on the same runtime (the
+dispatch loop is the SDK's; a permission request hands its responder
+to a blocking task instead of parking the loop). The embedded
+backend's approval gate follows the same rule: the hook parks on a
+std channel while the UI answers from a button, the pairing
 rhema-code's own bridge doc spells out.
 
 ## Status

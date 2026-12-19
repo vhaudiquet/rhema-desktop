@@ -11,8 +11,10 @@ use crate::state::{Row, ToolRow};
 /// Beyond this many rows the tail renders and a note marks the cut.
 /// Building a thousand markdown blocks every frame is the app's
 /// slowest path; the session file still holds everything.
+#[cfg(feature = "embedded")]
 const MAX_RENDERED_ROWS: usize = 400;
 
+#[cfg(feature = "embedded")]
 pub fn rows_from_history(session: &Session) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     // Results the calls are waiting for, by call id.
@@ -254,7 +256,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "embedded"))]
 mod real_cache_tests {
     use super::*;
 
