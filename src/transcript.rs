@@ -2,7 +2,7 @@
 //! from the session's own blocks, tool results joined to their calls
 //! by id.
 
-use rhema_core::message::{Content, Message, Role};
+use rhema_core::message::{Content, Role};
 use rhema_core::session::Session;
 
 use crate::state::{Row, ToolRow};
@@ -20,8 +20,26 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
     for message in &session.history {
         match message.role {
             Role::User => {
-                if let Some(text) = first_text(message) {
-                    rows.push(Row::User(text));
+                let mut text = String::new();
+                let mut images: Vec<crate::state::SentImage> = Vec::new();
+                for block in &message.content {
+                    match block {
+                        Content::Text(part) => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(part);
+                        }
+                        Content::Image(image) => {
+                            images.push(crate::state::SentImage::pending(
+                                image.inline_data().unwrap_or_default().to_owned(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.trim().is_empty() || !images.is_empty() {
+                    rows.push(Row::User { text, images });
                 }
             }
             Role::Assistant => {
@@ -107,7 +125,7 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
     if !rows.is_empty() {
         let turns = rows
             .iter()
-            .filter(|row| matches!(row, Row::User(_)))
+            .filter(|row| matches!(row, Row::User { .. }))
             .count();
         rows.insert(
             0,
@@ -131,23 +149,10 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
     rows
 }
 
-fn first_text(message: &Message) -> Option<String> {
-    let mut out = String::new();
-    for block in &message.content {
-        if let Content::Text(text) = block {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(text);
-        }
-    }
-    (!out.trim().is_empty()).then_some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rhema_core::message::Content;
+    use rhema_core::message::{Content, Message};
     use rhema_core::tool::{ToolCall, ToolResult};
 
     fn session(history: Vec<Message>) -> Session {
@@ -190,7 +195,7 @@ mod tests {
         ]);
         let rows = rows_from_history(&s);
         assert!(matches!(rows[0], Row::Meta(_)), "the resume note leads");
-        assert!(matches!(rows[1], Row::User(_)));
+        assert!(matches!(rows[1], Row::User { .. }));
         assert!(matches!(rows[2], Row::Assistant { .. }));
         match &rows[3] {
             Row::Tool(tool) => {
@@ -206,6 +211,29 @@ mod tests {
     #[test]
     fn an_empty_session_reads_back_as_no_rows() {
         assert!(rows_from_history(&session(Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn an_image_turn_reads_back_with_its_image() {
+        let s = session(vec![Message {
+            role: Role::User,
+            content: vec![
+                Content::Text("what is wrong here".into()),
+                Content::Image(rhema_core::message::Image::new(
+                    rhema_core::message::ImageMediaType::Png,
+                    "aWNv",
+                )),
+            ],
+            annotations: Default::default(),
+        }]);
+        let rows = rows_from_history(&s);
+        match &rows[1] {
+            Row::User { text, images } => {
+                assert_eq!(text, "what is wrong here");
+                assert_eq!(images.len(), 1);
+            }
+            other => panic!("expected a user row, got {other:?}"),
+        }
     }
 
     #[test]
@@ -246,7 +274,7 @@ mod real_cache_tests {
             checked += 1;
             let users = rows
                 .iter()
-                .filter(|row| matches!(row, Row::User(_)))
+                .filter(|row| matches!(row, Row::User { .. }))
                 .count();
             let mut expected = session
                 .history

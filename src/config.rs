@@ -159,15 +159,19 @@ impl Cfg {
         self.save()
     }
 
-    /// Sets the profile's model.
-    pub fn set_model(&mut self, model: &str) -> Result<()> {
+    /// Points the profile at an instance's model: the instance and its
+    /// kind become active, the model id is stored bare.
+    pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |profile| {
+                profile.instance = Some(instance.to_owned());
+                profile.provider = Some(kind.to_owned());
                 profile.model = Some(model.to_owned());
             });
         self.save()
     }
+
 
     /// Sets the profile's thinking effort name.
     pub fn set_thinking(&mut self, name: &str) -> Result<()> {

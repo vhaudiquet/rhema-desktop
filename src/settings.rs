@@ -222,7 +222,7 @@ fn instance_row(
                                 .fill(t.accent.alpha(0.16))
                                 .child(
                                     text("active")
-                                        .font(type_::MONO_CAPTION.mono())
+                                        .font(crate::view::mono_ui())
                                         .color(t.accent_text),
                                 )
                         })),
@@ -233,7 +233,7 @@ fn instance_row(
                     } else {
                         format!("{} · no key", instance.kind)
                     })
-                    .font(type_::MONO_CAPTION.mono())
+                    .font(crate::view::mono_ui())
                     .color(if instance.has_key { t.text3 } else { t.error }),
                 ),
         )
@@ -429,8 +429,39 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 }),
         );
     if let CatalogState::Ready(rows) = &s.catalog {
+        // The filter narrows on instance, id, and display name; the
+        // field is read fresh each frame so typing keeps up.
+        let needle = s.picker.filter.text.to_lowercase();
+        pane = pane.child(
+            rune::text_input(&s.picker.filter, type_::LABEL)
+                .key("model-filter")
+                .label("Filter")
+                .w_full()
+                .placeholder("Filter models…", t.text3)
+                .color(t.text)
+                .on_edit(|s: &mut App| &mut s.picker.filter),
+        );
+        let mut shown = 0;
         for (index, model) in rows.iter().enumerate() {
+            let haystack = format!(
+                "{} {} {}",
+                model.instance,
+                model.card.id,
+                model.card.display_name
+            )
+            .to_lowercase();
+            if !needle.is_empty() && !haystack.contains(&needle) {
+                continue;
+            }
+            shown += 1;
             pane = pane.child(model_row(s, t, model, index));
+        }
+        if shown == 0 {
+            pane = pane.child(
+                text("no model matches the filter")
+                    .font(type_::LABEL)
+                    .color(t.text3),
+            );
         }
     } else if s.backend.is_none() {
         pane = pane.child(
@@ -444,6 +475,7 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
 
 fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -> El {
     let id = model.card.id.clone();
+    let instance = model.instance.clone();
     let context = model
         .card
         .input_token_limit
@@ -475,8 +507,16 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .border(1.0, if selected { t.accent } else { t.border })
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
-            s.cmds.send(crate::state::Cmd::SetModel(id.clone())).ok();
-            let _ = s.cfg.set_model(&id);
+            let qualified = format!("{instance}/{id}");
+            s.cmds.send(crate::state::Cmd::SetModel(qualified.clone())).ok();
+            let kind = s
+                .cfg
+                .profile()
+                .instances
+                .get(&instance)
+                .map(|instance| instance.provider.clone())
+                .unwrap_or_default();
+            let _ = s.cfg.set_active_model(&instance, &kind, &id);
         })
         .child(
             col()
@@ -487,19 +527,29 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
                         .color(if selected { t.accent_text } else { t.text }),
                 )
                 .child(
-                    text(model.card.id.clone())
-                        .truncate()
-                        .font(type_::MONO_CAPTION.mono())
-                        .color(t.text3),
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(model.instance.clone())
+                                .font(type_::SECTION)
+                                .color(t.text3),
+                        )
+                        .child(
+                            text(model.card.id.clone())
+                                .truncate()
+                                .font(crate::view::mono_ui())
+                                .color(t.text3),
+                        ),
                 ),
         )
         .child(rune::el().grow(1.0).min_w(0.0))
         .child(
             text(context)
-                .font(type_::MONO_CAPTION.mono())
+                .font(crate::view::mono_ui())
                 .color(t.text3),
         )
-        .child(text(price).font(type_::MONO_CAPTION.mono()).color(t.text3))
+        .child(text(price).font(crate::view::mono_ui()).color(t.text3))
         .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
 }
 
@@ -675,7 +725,7 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
             text("The quick brown fox jumps over the lazy dog. 0123456789")
                 .font(content_style_named(
                     s.prefs.content_font.as_deref(),
-                    s.prefs.content_size.unwrap_or(14.0),
+                    s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                 ))
                 .color(t.text2)
                 .wrap_anywhere(),
@@ -700,7 +750,7 @@ fn content_style_named(family: Option<&str>, px: f32) -> TextStyle {
 fn save_content_font(s: &mut App, name: Option<String>) {
     let mut prefs = s.prefs.clone();
     prefs.content_font = name;
-    prefs.content_size = Some(s.prefs.content_size.unwrap_or(14.0));
+    prefs.content_size = Some(s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT));
     s.prefs = prefs.clone();
     crate::config::save_prefs(&s.cfg.home, &prefs);
 }
@@ -735,7 +785,7 @@ fn message_font_row(s: &App, t: &Theme, k: &Kit) -> El {
             text(current)
                 .font(content_style_named(
                     s.prefs.content_font.as_deref(),
-                    s.prefs.content_size.unwrap_or(14.0),
+                    s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                 ))
                 .color(t.text2),
         )
@@ -751,7 +801,7 @@ fn message_font_row(s: &App, t: &Theme, k: &Kit) -> El {
 
 /// The message size row: a stepper over any size from 10 to 28 px.
 fn message_size_row(s: &App, t: &Theme, k: &Kit) -> El {
-    let px = s.prefs.content_size.unwrap_or(14.0);
+    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
     row()
         .w_full()
         .padding(space::S3)
@@ -774,7 +824,7 @@ fn message_size_row(s: &App, t: &Theme, k: &Kit) -> El {
         .child(
             Button::new("-")
                 .on_press(|s: &mut App| {
-                    let px = s.prefs.content_size.unwrap_or(14.0);
+                    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
                     s.prefs.content_size = Some((px - 1.0).max(10.0));
                     let prefs = s.prefs.clone();
                     crate::config::save_prefs(&s.cfg.home, &prefs);
@@ -785,7 +835,7 @@ fn message_size_row(s: &App, t: &Theme, k: &Kit) -> El {
         .child(
             Button::new("+")
                 .on_press(|s: &mut App| {
-                    let px = s.prefs.content_size.unwrap_or(14.0);
+                    let px = s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
                     s.prefs.content_size = Some((px + 1.0).min(28.0));
                     let prefs = s.prefs.clone();
                     crate::config::save_prefs(&s.cfg.home, &prefs);
@@ -836,7 +886,7 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 text("Default (Plus Jakarta Sans)")
                     .font(content_style_named(
                         None,
-                        s.prefs.content_size.unwrap_or(14.0),
+                        s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                     ))
                     .color(t.text)
                     .min_w(0.0),
@@ -866,7 +916,7 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                     text(name.to_owned())
                         .font(content_style_named(
                             Some(name),
-                            s.prefs.content_size.unwrap_or(14.0),
+                            s.prefs.content_size.unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
                         ))
                         .color(t.text)
                         .min_w(0.0)
@@ -982,7 +1032,7 @@ fn about_pane(s: &App, t: &Theme) -> El {
                         .child(text("Rhema Desktop").font(type_::TITLE).color(t.text))
                         .child(
                             text("v0.1.0 \u{b7} rhema 0.6.3 \u{b7} the Rune UI framework")
-                                .font(type_::MONO_CAPTION.mono())
+                                .font(crate::view::mono_ui())
                                 .color(t.text3),
                         ),
                 )
@@ -1012,12 +1062,24 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let rows: Vec<El> = match &s.catalog {
-        CatalogState::Ready(rows) => rows
-            .iter()
-            .take(60)
-            .enumerate()
-            .map(|(index, model)| crate::settings::model_row(s, t, model, index))
-            .collect(),
+        CatalogState::Ready(rows) => {
+            // The filter narrows on instance, id, and display name.
+            let needle = s.picker.filter.text.to_lowercase();
+            rows.iter()
+                .filter(|model| {
+                    needle.is_empty()
+                        || format!(
+                            "{} {} {}",
+                            model.instance, model.card.id, model.card.display_name
+                        )
+                        .to_lowercase()
+                        .contains(&needle)
+                })
+                .take(60)
+                .enumerate()
+                .map(|(index, model)| crate::settings::model_row(s, t, model, index))
+                .collect()
+        }
         CatalogState::Fetching => vec![text("fetching…")
             .font(type_::LABEL)
             .color(t.text3)
@@ -1031,6 +1093,13 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             .color(t.error)
             .padding(space::S3)],
     };
+    let filter = rune::text_input(&s.picker.filter, type_::LABEL)
+        .key("model-filter")
+        .label("Filter")
+        .w_full()
+        .placeholder("Filter models…", t.text3)
+        .color(t.text)
+        .on_edit(|s: &mut App| &mut s.picker.filter);
     rune_kit::Popover::new("model-picker")
         .anchor_key("model-chip")
         .open(true)
@@ -1038,6 +1107,7 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .child(
             col()
                 .w_full()
+                .child(filter.padding(space::S3))
                 .max_h(420.0)
                 .scroll(rune::ScrollSpec::default())
                 .gap(2.0)

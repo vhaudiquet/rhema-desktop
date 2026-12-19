@@ -18,10 +18,7 @@ use std::sync::Mutex;
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
-use state::{
-    App, CatalogState, Cmd, LivePhase, LiveTurn, ModelRow, Notice, NoticeKind, Row, ToolRow,
-    UiEvent,
-};
+use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, Notice, NoticeKind, Row, ToolRow, UiEvent};
 
 fn main() {
     // A workspace arrives as a bare path argument; anything else in the
@@ -99,6 +96,8 @@ fn main() {
         settings_open: false,
         settings: state::SettingsUi::default(),
         picker: state::ModelPicker::default(),
+        pending: Vec::new(),
+        images: None,
         pending_approval: None,
         prefs,
         gate,
@@ -181,22 +180,64 @@ fn main() {
             demo_rows(s);
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::Models;
-            s.catalog = CatalogState::Fetching;
-            let cmds = s.cmds.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(4_000));
-                cmds.send(Cmd::FetchCatalog).ok();
-            });
+            s.catalog = CatalogState::Ready(fake_catalog());
         }),
         ("picker", |s: &mut App| {
             demo_rows(s);
             s.picker.open = true;
-            s.catalog = CatalogState::Fetching;
-            let cmds = s.cmds.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(4_000));
-                cmds.send(Cmd::FetchCatalog).ok();
+            s.catalog = CatalogState::Ready(fake_catalog());
+        }),
+        ("attachments", |s: &mut App| {
+            demo_rows(s);
+            // A picked image waiting in the composer's strip.
+            const DEMO_PNG: &[u8] = include_bytes!("../assets/demo-screenshot.png");
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(DEMO_PNG);
+            s.pending.push(crate::state::PendingImage {
+                name: "screenshot-2.png".into(),
+                media: rhema_core::message::ImageMediaType::Png,
+                b64: b64.clone(),
+                preview: rune::Pixels::new(),
             });
+            // The sent turn's own image renders in the bubble once
+            // setup hydrates previews.
+            s.rows.insert(
+                4,
+                Row::User {
+                    text: "Here is the screenshot. The dark strip under the title bar should not be there.".into(),
+                    images: vec![crate::state::SentImage::pending(b64)],
+                },
+            );
+            // A multi-line command shows as one ellipsized line.
+            s.rows.insert(
+                5,
+                Row::Tool(crate::state::ToolRow {
+                    id: "tm".into(),
+                    name: "bash".into(),
+                    args: "{\"command\":\"cat > /tmp/notes.txt <<'EOF'\\nfirst line of notes\\nsecond line of notes\\nEOF\\nwc -l /tmp/notes.txt\"}".into(),
+                    output: String::new(),
+                    output_lines: 0,
+                    exit: Some(0),
+                    error: false,
+                    running: false,
+                    expanded: false,
+                }),
+            );
+            // A failing call turns the icon red, no status badge.
+            s.rows.insert(
+                6,
+                Row::Tool(crate::state::ToolRow {
+                    id: "tf".into(),
+                    name: "bash".into(),
+                    args: "{\"command\":\"cargo build --release\"}".into(),
+                    output: "error: linker failed".into(),
+                    output_lines: 2,
+                    exit: Some(101),
+                    error: true,
+                    running: false,
+                    expanded: false,
+                }),
+            );
         }),
         ("approval", |s: &mut App| {
             demo_rows(s);
@@ -219,6 +260,59 @@ fn main() {
     app.run();
 }
 
+/// The demo conversation's attached screenshot, encoded once.
+fn demo_images() -> Vec<crate::state::SentImage> {
+    const DEMO_PNG: &[u8] = include_bytes!("../assets/demo-screenshot.png");
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(DEMO_PNG);
+    vec![crate::state::SentImage::pending(b64)]
+}
+
+/// A catalog over two instances, for the picker scene's snapshot.
+fn fake_catalog() -> Vec<crate::state::ModelRow> {
+    let card = |id: &str, name: &str, limit: u64| rhema_provider::ModelCard {
+        id: id.into(),
+        display_name: name.into(),
+        description: String::new(),
+        input_token_limit: Some(limit),
+        output_token_limit: Some(8192),
+        supports_vision: Some(true),
+        supports_chat: true,
+        pricing: None,
+        family: None,
+        release_date: None,
+        reasoning_levels: Vec::new(),
+    };
+    let mut rows = Vec::new();
+    for (instance, picks) in [
+        (
+            "glm-coding-plan",
+            [
+                ("glm-5.3-flash", "GLM 5.3 Flash", 204_000),
+                ("glm-5.3", "GLM 5.3", 204_000),
+                ("glm-4.9-air", "GLM 4.9 Air", 132_000),
+            ],
+        ),
+        (
+            "opencode-go",
+            [
+                ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 168_000),
+                ("deepseek-v4.1", "DeepSeek V4.1", 168_000),
+                ("kimi-k3", "Kimi K3", 262_000),
+            ],
+        ),
+    ] {
+        for (id, name, limit) in picks {
+            rows.push(crate::state::ModelRow {
+                card: card(id, name, limit),
+                instance: instance.into(),
+                selected: id == "glm-5.3-flash" && instance == "glm-coding-plan",
+            });
+        }
+    }
+    rows
+}
+
 /// The demo scene: a believable transcript for headless snapshots.
 fn demo_rows(s: &mut App) {
     use rhema_core::output::Usage;
@@ -226,10 +320,14 @@ fn demo_rows(s: &mut App) {
         kind: "mistral".into(),
         instance: Some("personal".into()),
         model: Some("glm-5.3-flash".into()),
+        vision: Some(true),
     });
     s.rows = vec![
         Row::Meta("resumed \u{b7} 12 messages \u{b7} 3 turns".into()),
-        Row::User("The parser test flakes on CI about one run in five, and it only shows up when the runner is slow enough that the retry countdown reaches zero before the assertion lands. Find it and fix it.".into()),
+        Row::User {
+            text: "The parser test flakes on CI about one run in five, and it only shows up when the runner is slow enough that the retry countdown reaches zero before the assertion lands. Find it and fix it.".into(),
+            images: demo_images(),
+        },
         Row::Assistant {
             text: "Looking at the retry ladder first, then the test itself.".into(),
             streaming: false,
@@ -293,7 +391,10 @@ fn demo_rows(s: &mut App) {
             running: false,
             expanded: false,
         }),
-        Row::User("Ship it.".into()),
+        Row::User {
+            text: "Ship it.".into(),
+            images: Vec::new(),
+        },
         Row::Assistant {
             text: "Committed as `parser: hold the retry attempt across re-entry` \u{2014} the flake was the stale attempt, the fix one line.".into(),
             streaming: false,
@@ -315,6 +416,8 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
     *s.waker
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+    s.images = Some(rune::ImageCache::new(waker.clone()));
+    crate::view::hydrate_previews(s);
     waker();
 }
 
@@ -480,30 +583,25 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 None => {}
             }
         }
-        UiEvent::Catalog(cards) => {
-            let current = s.model().map(str::to_owned);
-            s.catalog = CatalogState::Ready(
-                cards
-                    .into_iter()
-                    .map(|card| ModelRow {
-                        selected: current.as_deref() == Some(card.id.as_str()),
-                        card,
-                    })
-                    .collect(),
-            );
+        UiEvent::Catalog(rows) => {
+            s.catalog = CatalogState::Ready(rows);
         }
         UiEvent::CatalogFailed(err) => {
             s.catalog = CatalogState::Failed(err);
         }
-        UiEvent::ModelChanged(model) => {
+        UiEvent::ModelChanged(qualified) => {
+            // The backend stores the bare model id; the instance is
+            // already its own field.
+            let bare = qualified.rsplit('/').next().unwrap_or(&qualified);
             if let Some(backend) = s.backend.as_mut() {
-                backend.model = Some(model.clone());
+                backend.model = Some(bare.to_owned());
             }
             if let CatalogState::Ready(rows) = &mut s.catalog {
                 for row in rows {
-                    row.selected = row.card.id == model;
+                    row.selected = format!("{}/{}", row.instance, row.card.id) == qualified;
                 }
             }
+            s.picker.open = false;
         }
         UiEvent::Notice(text, kind) => {
             s.notices.push(Notice {
@@ -528,7 +626,12 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 None => true,
             };
             s.backend = Some(info);
-            if changed {
+            // A catalog the user is looking at keeps its rows; the
+            // next open or refresh re-fetches against the new instance.
+            let watching = s.picker.open
+                || (s.settings_open
+                    && s.settings.section == crate::state::SettingsSection::Models);
+            if changed && !watching {
                 s.catalog = CatalogState::Idle;
             }
         }
@@ -549,6 +652,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
             thinking,
         } => {
             s.rows = rows;
+            crate::view::hydrate_previews(s);
             s.live = None;
             s.running = false;
             s.loading_session = false;

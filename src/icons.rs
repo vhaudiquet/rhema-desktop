@@ -19,6 +19,7 @@ lucide!(PLUS, "plus");
 lucide!(SETTINGS, "settings");
 lucide!(PANEL_LEFT, "panel-left");
 lucide!(ARROW_UP, "arrow-up");
+lucide!(PAPERCLIP, "paperclip");
 lucide!(X, "x");
 lucide!(FOLDER, "folder");
 lucide!(SPARKLES, "sparkles");

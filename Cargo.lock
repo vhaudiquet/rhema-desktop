@@ -83,7 +83,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95f35d5e320f07d2c0119da5394661991ec1044b79501ba52df3605b3da22b28"
 dependencies = [
  "age-core",
- "base64",
+ "base64 0.23.1",
  "bech32",
  "chacha20poly1305",
  "cipher",
@@ -513,6 +513,12 @@ name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
+
+[[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -1101,6 +1107,7 @@ checksum = "1e0e367e4e7da84520dedcac1901e4da967309406d1e51017ae1abfb97adbd38"
 dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
+ "libc",
  "objc2 0.6.5",
 ]
 
@@ -1913,7 +1920,7 @@ version = "0.1.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "bytes",
  "futures-channel",
  "futures-util",
@@ -2349,7 +2356,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f347a975eb5fa8f5c4eadce6c1152c11c326cf32cf839fb64ff12d5cb8f4ce8b"
 dependencies = [
  "aws-lc-rs",
- "base64",
+ "base64 0.23.1",
  "getrandom 0.4.4",
  "js-sys",
  "serde",
@@ -3924,7 +3931,7 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64",
+ "base64 0.23.1",
  "bytes",
  "encoding_rs",
  "futures-core",
@@ -3978,6 +3985,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rfd"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20dafead71c16a34e1ff357ddefc8afc11e7d51d6d2b9fbd07eaa48e3e540220"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "js-sys",
+ "libc",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "percent-encoding",
+ "raw-window-handle",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3993,7 +4023,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c60e8690f3ebae9ab300be11a31eb05553da4cd3515ee2a9dfc53018c6592a0f"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.23.1",
  "rhema-core",
  "rhema-submissions",
  "serde",
@@ -4026,7 +4056,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ff95e0a0b0db90cd584e3fc396c474e634318968cf2b86e58f35ac3378d6154"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.23.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -4037,6 +4067,7 @@ name = "rhema-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bash-intent-filter",
  "rhema-config",
  "rhema-core",
@@ -4141,7 +4172,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c1605b9e20cf2bde3e651f8a6e20a1b412fdd48187d13f659630af6e0a39d5f"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.23.1",
  "futures-util",
  "jsonwebtoken",
  "rand",
@@ -4213,7 +4244,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bce522b3be773d3a6094c6df3e0fbbf2c9a2c42a664930feefbd231d09db937e"
 dependencies = [
  "async-trait",
- "base64",
+ "base64 0.23.1",
  "rand",
  "reqwest",
  "rhema-core",
@@ -4413,6 +4444,7 @@ dependencies = [
  "pollster",
  "procwatch",
  "raw-window-handle",
+ "rfd",
  "rune-accesskit-macos",
  "rune-accesskit-unix",
  "rune-accesskit-windows",
@@ -5193,7 +5225,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5587fbafefea75483aab6909a20bb990d235b20b98e9d021e41c761cc9b38d02"
 dependencies = [
  "annotate-snippets",
- "base64",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser",
  "nohash-hasher",

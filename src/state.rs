@@ -19,8 +19,11 @@ use crate::palette::Appearance;
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // ApprovalDone stays for a future decision log
 pub enum Row {
-    /// A prompt the user sent.
-    User(String),
+    /// A prompt the user sent, with any images the turn carries.
+    User {
+        text: String,
+        images: Vec<SentImage>,
+    },
     /// The model's markdown.
     Assistant { text: String, streaming: bool },
     /// A tool call: the command or arguments, its output, its state.
@@ -138,10 +141,49 @@ pub struct SessionRow {
     pub active: bool,
 }
 
+/// One image a sent prompt carries: the provider's base64 block plus
+/// the decoded preview the transcript shows. `preview` starts empty
+/// and is filled on the UI thread, where the image cache lives.
+#[derive(Debug, Clone)]
+pub struct SentImage {
+    pub b64: String,
+    pub preview: rune::Pixels,
+}
+
+impl SentImage {
+    /// An image from its provider block, preview pending.
+    pub fn pending(b64: String) -> Self {
+        Self {
+            b64,
+            preview: rune::Pixels::new(),
+        }
+    }
+
+    /// The bytes the provider gets.
+    pub fn bytes(&self) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(&self.b64)
+            .unwrap_or_default()
+    }
+}
+
+/// One image attached to the next submit, picked in the composer.
+#[derive(Debug, Clone)]
+pub struct PendingImage {
+    pub name: String,
+    pub media: rhema_core::message::ImageMediaType,
+    pub b64: String,
+    pub preview: rune::Pixels,
+}
+
 /// One model in the picker's catalog.
 #[derive(Debug, Clone)]
 pub struct ModelRow {
     pub card: ModelCard,
+    /// The provider instance that serves this model: the qualified
+    /// picker id is `instance/model-id`.
+    pub instance: String,
     pub selected: bool,
 }
 
@@ -269,6 +311,9 @@ pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "zai", "mistral", "mistral-
 #[derive(Debug, Clone, Default)]
 pub struct ModelPicker {
     pub open: bool,
+    /// The filter field, read fresh each frame so typing narrows the
+    /// list.
+    pub filter: rune::TextEdit,
 }
 
 /// The whole application state.
@@ -323,6 +368,12 @@ pub struct App {
     /// The headless test hook's pending prompt, submitted through the
     /// same path the composer takes.
     pub test_prompt: Option<String>,
+
+    // Attachments.
+    /// Images the next submit carries.
+    pub pending: Vec<PendingImage>,
+    /// The image cache, built in `setup` where the waker lives.
+    pub images: Option<rune::ImageCache>,
 }
 
 /// The backend's UI-facing facts, resolved at boot and on provider changes.
@@ -335,26 +386,42 @@ pub struct BackendInfo {
     pub instance: Option<String>,
     /// The profile's stored model, if any.
     pub model: Option<String>,
+    /// Whether the model accepts image blocks.
+    pub vision: Option<bool>,
 }
 
 impl App {
-    /// The effective model id: the session's pick over the profile's.
-    pub fn model(&self) -> Option<&str> {
-        self.backend.as_ref().and_then(|b| b.model.as_deref())
+
+    /// The model as the picker spells it: `instance/model-id`, the
+    /// instance the backend serves over the model id.
+    pub fn model_qualified(&self) -> Option<String> {
+        let backend = self.backend.as_ref()?;
+        let model = backend.model.as_deref().filter(|m| !m.is_empty())?;
+        match &backend.instance {
+            Some(instance) => Some(format!("{instance}/{model}")),
+            None => Some(model.to_owned()),
+        }
     }
 
-    /// The footer's model read: bare of its vendor prefix.
-    pub fn footer_model(&self) -> Option<String> {
-        self.model()
-            .map(|m| m.rsplit('/').next().unwrap_or(m).to_owned())
+    /// Whether the model takes image blocks. Unknown counts as yes;
+    /// the provider errors on the turn if it really cannot.
+    pub fn vision_enabled(&self) -> bool {
+        self.backend
+            .as_ref()
+            .and_then(|b| b.vision)
+            .unwrap_or(true)
     }
 }
 
 /// A command into the worker thread.
 #[derive(Clone)]
 pub enum Cmd {
-    /// Send a prompt (queued while a turn runs).
-    Submit(String),
+    /// Send a prompt with any images it carries (queued while a turn
+    /// runs).
+    Submit {
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    },
     /// Cancel the running turn.
     Cancel,
     /// Load a saved session and run on it.
@@ -426,7 +493,7 @@ pub enum UiEvent {
     /// after the window opened on the light one.
     Booted(Cfg),
     /// The catalog arrived.
-    Catalog(Vec<ModelCard>),
+    Catalog(Vec<ModelRow>),
     /// The session's model changed (settings or picker).
     ModelChanged(String),
     /// The catalog fetch failed.

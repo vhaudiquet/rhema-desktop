@@ -64,6 +64,16 @@ fn logo() -> rune::Pixels {
     .clone()
 }
 
+/// The chrome's mono style: JetBrains Mono at 13, for tool rows,
+/// captions, and the model chip. The kit's own mono is 12 and stays
+/// that way inside kit controls.
+pub fn mono_ui() -> TextStyle {
+    TextStyle::new(13.0, 500.0).mono()
+}
+
+/// The conversation size when the user has not picked one.
+pub const CONTENT_SIZE_DEFAULT: f32 = 15.0;
+
 /// The saved message font, interned for `Family::Named`'s `&'static str`.
 /// Leaks at most one copy of each name the session picks.
 pub fn named_family(name: &str) -> rune::tok::Family {
@@ -83,7 +93,7 @@ pub fn named_family(name: &str) -> rune::tok::Family {
 /// The text style for user and model message text: the saved family and
 /// size, or the kit's own when nothing is set.
 fn content_style(s: &App, k: &rune_kit::Kit) -> TextStyle {
-    let px = s.prefs.content_size.unwrap_or(14.0).clamp(9.0, 40.0);
+    let px = s.prefs.content_size.unwrap_or(CONTENT_SIZE_DEFAULT).clamp(9.0, 40.0);
     let family = match &s.prefs.content_font {
         Some(name) => named_family(name),
         None => named_family("Plus Jakarta Sans"),
@@ -127,7 +137,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .child(icon(&icons::FOLDER, 13.0).color(t.text3))
         .child(
             text(folder_label(&prefix, &parents, &folder))
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text2),
         );
 
@@ -315,7 +325,7 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
                 } else {
                     t.text
                 }))
-                .child(text(when).font(type_::MONO_CAPTION.mono()).color(t.text3)),
+                .child(text(when).font(mono_ui()).color(t.text3)),
         )
 }
 
@@ -451,7 +461,7 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
 fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize) -> El {
     let _ = s;
     match row_data {
-        Row::User(prompt) => user_row(s, t, k, prompt, index),
+        Row::User { text, images } => user_row(s, t, k, text, images, index),
         Row::Assistant { text, .. } => col()
             .key(format!("assistant-{index}"))
             .w_full()
@@ -467,7 +477,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
         Row::Tool(tool) => tool_row(t, tool, index),
         Row::Meta(note) => text(note.clone())
             .key(format!("meta-{index}"))
-            .font(type_::MONO_CAPTION.mono())
+            .font(mono_ui())
             .color(t.text3)
             .wrap_anywhere()
             .pt(4.0),
@@ -503,15 +513,38 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
                 } else {
                     format!("denied · {command}")
                 })
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text3)
                 .wrap_anywhere(),
             ),
     }
 }
 
-fn user_row(s: &App, t: &Theme, k: &rune_kit::Kit, prompt: &str, index: usize) -> El {
-    col().key(format!("user-{index}")).w_full().child(
+fn user_row(
+    s: &App,
+    t: &Theme,
+    k: &rune_kit::Kit,
+    prompt: &str,
+    images: &[crate::state::SentImage],
+    index: usize,
+) -> El {
+    let mut bubble = col().key(format!("user-{index}")).w_full().self_end();
+    if !images.is_empty() {
+        let mut strip = row().key(format!("user-images-{index}")).gap(space::S2);
+        for (n, image) in images.iter().enumerate() {
+            strip = strip.child(
+                el()
+                    .key(format!("user-image-{index}-{n}"))
+                    .size(132.0, 96.0)
+                    .radius(radius::SM)
+                    .fill(t.surface)
+                    .border(1.0, t.border)
+                    .pixels_fit(&image.preview, rune::SurfaceFit::Fit),
+            );
+        }
+        bubble = bubble.child(strip.px(space::S3).pt(space::S2));
+    }
+    bubble.child(
         text(prompt.to_owned())
             .font(content_style(s, k))
             .color(t.text)
@@ -527,21 +560,9 @@ fn user_row(s: &App, t: &Theme, k: &rune_kit::Kit, prompt: &str, index: usize) -
 }
 
 fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
-    let (badge, badge_color) = if tool.running {
-        ("…".to_owned(), t.running)
-    } else if tool.error {
-        ("[err]".to_owned(), t.error)
-    } else if let Some(code) = tool.exit {
-        if code == 0 {
-            ("[0]".to_owned(), t.text3)
-        } else {
-            (format!("[{code}]"), t.error)
-        }
-    } else {
-        ("[ok]".to_owned(), t.text3)
-    };
     let id = tool.id.clone();
     let is_bash = tool.name == "bash";
+    let failed = tool.error || tool.exit.is_some_and(|code| code != 0);
 
     // One line per call: the sentence the command reads as, or the
     // raw command when no intent models it. Quieter than assistant
@@ -575,20 +596,21 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         })
         .child(icon(head_icon, 12.0).color(t.text3))
         .child(
-            text(head_label)
+            text(head_label.replace('\n', " "))
                 .font(if label_mono {
-                    type_::MONO_CAPTION.mono()
+                    mono_ui()
                 } else {
                     type_::LABEL
                 })
-                .color(if tool.running { t.running } else { t.text2 })
+                .color(if tool.running {
+                    t.running
+                } else if failed {
+                    t.error
+                } else {
+                    t.text2
+                })
                 .min_w(0.0)
                 .truncate(),
-        )
-        .child(
-            text(badge)
-                .font(type_::MONO_CAPTION.mono())
-                .color(badge_color),
         );
 
     let mut card = col()
@@ -601,7 +623,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     if tool.expanded && !tool.output.is_empty() {
         card = card.child(
             text(tool.output.clone())
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(if tool.error { t.error } else { t.text3 })
                 .wrap_anywhere()
                 .pl(22.0)
@@ -644,7 +666,7 @@ fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                         .child(
                             text(command_display)
                                 .wrap_anywhere()
-                                .font(type_::MONO_CAPTION.mono())
+                                .font(mono_ui())
                                 .color(t.text2),
                         ),
                 )
@@ -739,18 +761,18 @@ fn running_strip(s: &App, t: &Theme) -> El {
         .child(text(phase.0).font(type_::LABEL).color(phase.1))
         .child(
             text(format!("{elapsed}s"))
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text3),
         )
         .child(
             text("· esc cancels")
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text3),
         );
     if !live.thinking_tail.is_empty() {
         strip = strip.child(spacer()).child(
             text(format!("· {}", live.thinking_tail))
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text3)
                 .max_w(520.0)
                 .truncate(),
@@ -760,7 +782,6 @@ fn running_strip(s: &App, t: &Theme) -> El {
 }
 
 fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
-    let _ = k;
     let running = s.running;
     let border = if running { t.border_strong } else { t.accent };
     let placeholder = if s.backend.is_some() {
@@ -768,16 +789,58 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     } else {
         "Connect a provider to start…"
     };
-    let input = rune::text_input(&s.composer, type_::BODY.mono())
+    let field = rune::text_input(&s.composer, content_style(s, k))
         .key("composer-input")
         .label("Prompt")
         .w_full()
-        .h(34.0)
-        .py(8.0)
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
         .on_submit(|s: &mut App, _tx: &mut Tx| submit(s));
+    // One line at rest, growing to three, scrolling inside past that
+    // with the caret kept in view.
+    let input = rune::auto_grow(field, 1, 3);
+
+    let can_attach = s.backend.is_some();
+    let attach = el()
+        .key("attach")
+        .role("button")
+        .label("Attach images")
+        .size(28.0, 28.0)
+        .center()
+        .radius(radius::SM)
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            if !s.vision_enabled() {
+                s.notices.push(crate::state::Notice {
+                    text: "this model does not accept images".to_owned(),
+                    kind: crate::state::NoticeKind::Info,
+                });
+                return;
+            }
+            let options = rune::FileDialogOptions {
+                title: "Attach images".into(),
+                filters: vec![(
+                    "Images".into(),
+                    ["png", "jpg", "jpeg", "gif", "webp"]
+                        .iter()
+                        .map(|ext| (*ext).to_owned())
+                        .collect(),
+                )],
+                ..Default::default()
+            };
+            tx.pick_files(options, |s: &mut App, answer: rune::FileHandlesResult, _tx: &mut Tx| {
+                let Ok(Some(handles)) = answer else {
+                    return;
+                };
+                let room = 6usize.saturating_sub(s.pending.len());
+                for handle in handles.into_iter().take(room) {
+                    attach_file(s, &handle);
+                }
+            });
+        })
+        .child(
+            icon(&icons::PAPERCLIP, 14.0).color(if can_attach { t.text2 } else { t.text3 }),
+        );
 
     let send_button = el()
         .key("send")
@@ -813,7 +876,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .gap(space::S2)
         .child(
             text("enter send · shift+enter newline")
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.text3),
         )
         .child(spacer())
@@ -826,25 +889,106 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .pb(space::S2)
         .gap(4.0)
         .child(
-            row()
+            col()
                 .key("composer-box")
                 .w_full()
-                .h(48.0)
-                .pl(space::S3)
+                .pl(space::S2)
                 .pr(6.0)
-                .gap(space::S2)
-                .center_y()
+                .py(6.0)
+                .gap(6.0)
                 .radius(radius::MD)
                 .fill(t.surface)
-                .border(if running { 1.0 } else { 1.0 }, border)
-                .child(input.grow(1.0).min_w(0.0))
-                .child(send_button),
+                .border(1.0, border)
+                .children((!s.pending.is_empty()).then(|| {
+                    row()
+                        .key("pending-strip")
+                        .w_full()
+                        .gap(space::S2)
+                        .children(
+                            s.pending
+                                .iter()
+                                .enumerate()
+                                .map(|(n, image)| pending_chip(t, image, n)),
+                        )
+                }))
+                .child(
+                    row()
+                        .key("composer-line")
+                        .w_full()
+                        .items_end()
+                        .gap(space::S1)
+                        .child(attach.py(2.0))
+                        .child(input.grow(1.0).min_w(0.0))
+                        .child(send_button.pb(1.0)),
+                ),
         )
         .child(hints)
 }
 
+/// One picked image waiting in the composer: its thumbnail with a
+/// remove badge.
+fn pending_chip(t: &Theme, image: &crate::state::PendingImage, n: usize) -> El {
+    rune::col()
+        .key(format!("pending-{n}"))
+        .role("button")
+        .label(format!("Remove {}", image.name))
+        .size(44.0, 44.0)
+        .items_end()
+        .pt(2.0)
+        .pr(2.0)
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .hover(t.border_strong)
+        .on_press(move |s: &mut App| {
+            s.pending.remove(n);
+        })
+        .pixels_fit(&image.preview, rune::SurfaceFit::Fit)
+        .child(icon(&icons::X, 9.0).color(t.text).radius(7.0).fill(t.ground.alpha(0.9)))
+}
+
+/// Reads a picked image into the pending strip: bytes sniffed, base64
+/// for the provider, a preview for the chip.
+fn attach_file(s: &mut App, handle: &rune::FileHandle) {
+    const MAX_BYTES: usize = 15 * 1024 * 1024;
+    let Ok(bytes) = handle.read_bytes() else {
+        s.notices.push(crate::state::Notice {
+            text: format!("cannot read {}", handle.name()),
+            kind: crate::state::NoticeKind::Error,
+        });
+        return;
+    };
+    if bytes.len() > MAX_BYTES {
+        s.notices.push(crate::state::Notice {
+            text: format!("{} is over 15 MB", handle.name()),
+            kind: crate::state::NoticeKind::Error,
+        });
+        return;
+    }
+    let Some(media) = rhema_core::message::ImageMediaType::sniff(&bytes) else {
+        s.notices.push(crate::state::Notice {
+            text: format!("{} is not a PNG, JPEG, GIF, or WebP", handle.name()),
+            kind: crate::state::NoticeKind::Error,
+        });
+        return;
+    };
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let preview = s
+        .images
+        .as_ref()
+        .map(|cache| cache.load(bytes).pixels().clone())
+        .unwrap_or_default();
+    s.pending.push(crate::state::PendingImage {
+        name: handle.name().to_owned(),
+        media,
+        b64,
+        preview,
+    });
+}
+
 fn model_chip(s: &App, t: &Theme) -> El {
-    let model = s.footer_model().unwrap_or_else(|| "no model".to_owned());
+    let model = s.model_qualified().unwrap_or_else(|| "no model".to_owned());
     let effort = effort_letter(s.thinking);
     row()
         .key("model-chip")
@@ -868,10 +1012,10 @@ fn model_chip(s: &App, t: &Theme) -> El {
                 s.settings_open = true;
             }
         })
-        .child(text(model).font(type_::MONO_CAPTION.mono()).color(t.text2))
+        .child(text(model).font(mono_ui()).color(t.text2))
         .child(
             text(effort)
-                .font(type_::MONO_CAPTION.mono())
+                .font(mono_ui())
                 .color(t.accent_text),
         )
 }
@@ -882,15 +1026,58 @@ fn submit(s: &mut App) {
 }
 
 /// Pushes the prompt as a sent row and hands it to the worker; the
-/// path both the composer press and the test hook take.
+/// path both the composer press and the test hook take. Pending
+/// attachments ride along and the strip clears.
 pub(crate) fn submit_text(s: &mut App, prompt: String) {
-    if prompt.is_empty() {
+    if prompt.is_empty() && s.pending.is_empty() {
         return;
     }
+    let pending = std::mem::take(&mut s.pending);
     s.composer = rune::TextEdit::default();
     // The prompt shows as sent immediately; the worker queues it.
-    s.rows.push(Row::User(prompt.clone()));
-    s.cmds.send(crate::state::Cmd::Submit(prompt)).ok();
+    let images: Vec<rhema_core::message::Image> = pending
+        .iter()
+        .map(|image| rhema_core::message::Image::new(image.media, image.b64.clone()))
+        .collect();
+    let sent: Vec<crate::state::SentImage> = pending
+        .into_iter()
+        .map(|image| crate::state::SentImage {
+            b64: image.b64,
+            preview: image.preview,
+        })
+        .collect();
+    let worker_images = images.clone();
+    s.rows.push(Row::User {
+        text: prompt.clone(),
+        images: sent,
+    });
+    s.cmds
+        .send(crate::state::Cmd::Submit {
+            prompt,
+            images: worker_images,
+        })
+        .ok();
+}
+
+/// Decodes previews for rows that came back with images and no
+/// pixels yet: the worker has no image cache, the UI thread does.
+pub(crate) fn hydrate_previews(s: &mut App) {
+    let Some(cache) = s.images.as_ref() else {
+        return;
+    };
+    for row in &mut s.rows {
+        let Row::User { images, .. } = row else {
+            continue;
+        };
+        for image in images {
+            if image.preview.size() == (0, 0) {
+                let bytes = image.bytes();
+                if !bytes.is_empty() {
+                    image.preview = cache.load(bytes).pixels().clone();
+                }
+            }
+        }
+    }
 }
 
 // --- Status bar ----------------------------------------------------------

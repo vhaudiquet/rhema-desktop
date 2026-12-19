@@ -40,7 +40,7 @@ pub struct Worker {
     thinking: ThinkingEffort,
     approval: Arc<ApprovalGate>,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
-    queued: Vec<String>,
+    queued: Vec<(String, Vec<rhema_core::message::Image>)>,
     busy: bool,
 }
 
@@ -245,11 +245,11 @@ impl Worker {
 
         while let Ok(cmd) = self.cmds.recv() {
             match cmd {
-                Cmd::Submit(prompt) => {
-                    self.queued.push(prompt);
+                Cmd::Submit { prompt, images } => {
+                    self.queued.push((prompt, images));
                     // Every queued prompt is its own turn, in order.
-                    while let Some(prompt) = self.next_prompt() {
-                        self.run_turn(&rt, prompt);
+                    while let Some((prompt, images)) = self.next_prompt() {
+                        self.run_turn(&rt, prompt, images);
                     }
                 }
                 Cmd::Cancel => {
@@ -289,7 +289,7 @@ impl Worker {
         }
     }
 
-    fn next_prompt(&mut self) -> Option<String> {
+    fn next_prompt(&mut self) -> Option<(String, Vec<rhema_core::message::Image>)> {
         if self.busy {
             return None;
         }
@@ -308,7 +308,7 @@ impl Worker {
         }
     }
 
-    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, prompt: String) {
+    fn run_turn(&mut self, rt: &tokio::runtime::Runtime, prompt: String, images: Vec<rhema_core::message::Image>) {
         self.busy = true;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
@@ -321,7 +321,20 @@ impl Worker {
                 events,
                 waker: waker.clone(),
             };
-            agent.turn_with_cancel(prompt, &mut sink, cancel).await
+            if images.is_empty() {
+                agent
+                    .turn_with_cancel(prompt, &mut sink, cancel)
+                    .await
+            } else {
+                let message = rhema_core::message::Message::text_with_images(
+                    rhema_core::message::Role::User,
+                    prompt,
+                    images,
+                );
+                agent
+                    .turn_message_with_cancel(message, &mut sink, cancel)
+                    .await
+            }
         });
         self.busy = false;
         self.cancel_flag = None;
@@ -341,9 +354,10 @@ impl Worker {
         wake(&self.waker);
     }
 
-    /// Resolves the profile's provider into a built backend and
-    /// rebuilds the agent over it.
-    fn resolve_backend(&mut self) -> Result<BackendInfo> {
+    /// Resolves the profile's active instance into a built backend.
+    /// The agent build stays with the caller, which decides whether
+    /// the running session carries over.
+    fn resolve_provider(&mut self) -> Result<BackendInfo> {
         let profile = self.cfg.profile();
         let kind = config::profile_can_serve(&profile, Some(self.secrets().as_ref()))
             .context("no provider with usable credentials; open Settings → Providers")?;
@@ -401,13 +415,21 @@ impl Worker {
                 }
             }
         }
-        self.build_agent(None)?;
-        self.allocate_checkpoint();
         Ok(BackendInfo {
             kind,
             instance: profile.instance.clone(),
             model: (!model.is_empty()).then_some(model),
+            vision: self.vision,
         })
+    }
+
+    /// Resolves the profile's provider into a built backend and
+    /// rebuilds the agent over it, a fresh conversation.
+    fn resolve_backend(&mut self) -> Result<BackendInfo> {
+        let info = self.resolve_provider()?;
+        self.build_agent(None)?;
+        self.allocate_checkpoint();
+        Ok(info)
     }
 
     fn secrets(&self) -> Arc<dyn rhema_config::secrets::SecretStore> {
@@ -478,7 +500,7 @@ impl Worker {
         }
     }
 
-    fn set_model(&mut self, model: String) {
+    fn set_model(&mut self, qualified: String) {
         if self.busy {
             let _ = self.events.send(UiEvent::Notice(
                 "a turn is running; the model switches after it".into(),
@@ -486,41 +508,115 @@ impl Worker {
             ));
             return;
         }
-        self.model = model.clone();
-        if let Some(card) = self.catalog_cards.iter().find(|c| c.id == model).cloned() {
-            self.context_window = card.input_token_limit;
-            self.vision = card.supports_vision;
-            self.pricing = card.pricing;
-            if !card.reasoning_levels.is_empty() {
-                self.reasoning_levels = card.reasoning_levels.clone();
-            }
+        let profile = self.cfg.profile().clone();
+        let Some((instance, kind, bare)) = split_qualified(&profile, &qualified) else {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("{qualified} names no logged-in instance"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        };
+        if self.cfg.set_active_model(&instance, &kind, &bare).is_err() {
+            let _ = self.events.send(UiEvent::Notice(
+                "cannot save the model choice".into(),
+                crate::state::NoticeKind::Error,
+            ));
         }
-        self.rebuild_in_place();
-        let _ = self.events.send(UiEvent::ModelChanged(model));
+        // The provider rebuild keeps the running session: the
+        // conversation is the user's, the model is a dial.
+        let session = self.agent.as_ref().map(|agent| agent.session().clone());
+        self.provider = None;
+        self.listing = None;
+        let built = self
+            .resolve_provider()
+            .and_then(|info| {
+                self.build_agent(session).map(|()| info)
+            });
+        let switched = built.is_ok();
+        let _ = self.events.send(match built {
+            Ok(info) => UiEvent::BackendReady(info),
+            Err(err) => UiEvent::Notice(
+                format!("cannot switch to {qualified}: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ),
+        });
+        if switched {
+            let _ = self.events.send(UiEvent::ModelChanged(qualified));
+        }
         wake(&self.waker);
     }
 
     fn fetch_catalog(&mut self, rt: &tokio::runtime::Runtime) {
-        let Some(listing) = self.listing.clone() else {
+        let profile = self.cfg.profile().clone();
+        if profile.instances.is_empty() {
             let _ = self
                 .events
                 .send(UiEvent::CatalogFailed("no provider is logged in".into()));
             wake(&self.waker);
             return;
-        };
-        match rt.block_on(listing.list_models()) {
-            Ok(cards) => {
-                self.catalog_cards = cards.clone();
-                if let Some(card) = cards.iter().find(|c| c.id == self.model).cloned() {
-                    self.context_window = card.input_token_limit;
-                    self.vision = card.supports_vision;
-                    self.pricing = card.pricing;
+        }
+        let current = format!(
+            "{}/{}",
+            profile.instance.as_deref().unwrap_or(""),
+            profile.model.as_deref().unwrap_or("")
+        );
+        let llama_url = profile.llama_cpp_url();
+        let secrets = self.secrets();
+        let mut rows: Vec<crate::state::ModelRow> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for (name, instance) in &profile.instances {
+            let key = instance.api_key.clone().or_else(|| {
+                instance
+                    .secret_ref
+                    .as_deref()
+                    .and_then(|id| secrets.get(id).ok().flatten())
+            });
+            let upstream = instance
+                .upstream
+                .as_ref()
+                .and_then(|up| up.provider_object());
+            let built = registry::build(
+                &instance.provider,
+                key.as_deref(),
+                Some(&llama_url),
+                instance.base_url.as_deref(),
+                instance.api.as_ref().map(|api| api.as_str()),
+                upstream.as_ref(),
+            );
+            let listing = match built {
+                Ok(built) => built.listing,
+                Err(err) => {
+                    failures.push(format!("{name}: {err:#}"));
+                    continue;
                 }
-                let _ = self.events.send(UiEvent::Catalog(cards));
+            };
+            match rt.block_on(listing.list_models()) {
+                Ok(cards) => {
+                    for card in cards {
+                        let selected = current == format!("{name}/{}", card.id);
+                        rows.push(crate::state::ModelRow {
+                            card,
+                            instance: name.clone(),
+                            selected,
+                        });
+                    }
+                }
+                Err(err) => failures.push(format!("{name}: {err:#}")),
             }
-            Err(err) => {
-                let _ = self.events.send(UiEvent::CatalogFailed(format!("{err}")));
-            }
+        }
+        rows.sort_by(|a, b| {
+            (&a.instance, &a.card.display_name).cmp(&(&b.instance, &b.card.display_name))
+        });
+        if rows.is_empty() {
+            let text = if failures.is_empty() {
+                "no models came back".to_owned()
+            } else {
+                failures.join("; ")
+            };
+            let _ = self.events.send(UiEvent::CatalogFailed(text));
+        } else {
+            let _ = self.events.send(UiEvent::Catalog(rows));
         }
         wake(&self.waker);
     }
@@ -699,4 +795,31 @@ fn last_usage_of(session: &Session) -> Option<Usage> {
     let stats = session.usage_stats.as_object()?;
     let last = stats.get("last_turn")?;
     serde_json::from_value(last.clone()).ok()
+}
+
+/// Splits a qualified `instance/model-id` pick into the instance name,
+/// its kind, and the bare model id. The instance name matches as a
+/// prefix (model ids carry their own slashes); the longest name wins.
+/// A bare id falls back to the profile's active instance.
+fn split_qualified(
+    profile: &rhema_config::Profile,
+    qualified: &str,
+) -> Option<(String, String, String)> {
+    let mut names: Vec<&String> = profile.instances.keys().collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in names {
+        let rest = qualified.strip_prefix(name.as_str())?;
+        if let Some(bare) = rest.strip_prefix('/') {
+            let kind = profile.instances.get(name)?.provider.clone();
+            return Some((name.clone(), kind, bare.to_owned()));
+        }
+    }
+    // Bare model id: the profile's active instance serves it.
+    let instance = profile.instance.as_deref()?;
+    let instance_profile = profile.instances.get(instance)?;
+    Some((
+        instance.to_owned(),
+        instance_profile.provider.clone(),
+        qualified.to_owned(),
+    ))
 }
