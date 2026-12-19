@@ -86,7 +86,7 @@ fn content_style(s: &App, k: &rune_kit::Kit) -> TextStyle {
     let px = s.prefs.content_size.unwrap_or(14.0).clamp(9.0, 40.0);
     let family = match &s.prefs.content_font {
         Some(name) => named_family(name),
-        None => rune::tok::Family::Sans,
+        None => named_family("Plus Jakarta Sans"),
     };
     TextStyle {
         size: k.text_size(px),

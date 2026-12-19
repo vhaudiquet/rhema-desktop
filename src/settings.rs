@@ -690,7 +690,7 @@ fn content_style_named(family: Option<&str>, px: f32) -> TextStyle {
         line_height: px * 1.6,
         family: match family {
             Some(name) => crate::view::named_family(name),
-            None => rune::tok::Family::Sans,
+            None => crate::view::named_family("Plus Jakarta Sans"),
         },
         ..type_::BODY
     }
@@ -711,7 +711,7 @@ fn message_font_row(s: &App, t: &Theme, k: &Kit) -> El {
         .prefs
         .content_font
         .clone()
-        .unwrap_or_else(|| "Default".into());
+        .unwrap_or_else(|| "Plus Jakarta Sans".into());
     row()
         .w_full()
         .padding(space::S3)
@@ -813,13 +813,14 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 .color(t.text3),
         );
     }
-    // "Default" first: back to the UI face (Inter).
+    // "Default" first: back to the conversation face (Plus Jakarta Sans).
     list = list.child(
         row()
             .key("font-default")
             .w_full()
             .px(space::S2)
             .py(4.0)
+            .gap(space::S2)
             .center_y()
             .radius(radius::SM)
             .fill(if s.prefs.content_font.is_none() {
@@ -832,8 +833,11 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 s.settings.font_picker = false;
             })
             .child(
-                text("Default (Inter)")
-                    .font(type_::LABEL)
+                text("Default (Plus Jakarta Sans)")
+                    .font(content_style_named(
+                        None,
+                        s.prefs.content_size.unwrap_or(14.0),
+                    ))
                     .color(t.text)
                     .min_w(0.0),
             ),

@@ -42,12 +42,15 @@ rendered) instead of a terminal grid.
   sandbox is the boundary). The Agent settings page turns on a gate
   that asks before every bash call, with an "Always" answer that
   approves the command for the rest of the session.
-- **Appearance** switches between the Jadeite dark and light themes,
-  the terminal's palette, ported color for color. The message font is
-  any font installed on the machine (a filterable picker, each name
-  shown in its own face) and the message size is any whole pixel size
-  from 10 to 28; both apply to user and model text only, live, while
-  the UI keeps its own face and code keeps its monospace.
+- **Three faces, one job each**: Inter for the chrome (sidebar,
+  buttons, settings), Plus Jakarta Sans for the conversation (user
+  prompts, model replies), JetBrains Mono for tool calls and code
+  blocks. All three are embedded and licensed in `assets/fonts/`.
+  **Appearance** also switches between the Jadeite dark and light
+  themes, the terminal's palette, ported color for color, and the
+  message face can be swapped for any font installed on the machine
+  (a filterable picker, each name shown in its own face) with any
+  whole-pixel size from 10 to 28, both live.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
   of the titlebar (Rune's chrome insets); the full-screen menu bar
   push-down is honored too.

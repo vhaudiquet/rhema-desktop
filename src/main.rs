@@ -47,6 +47,22 @@ fn main() {
     };
     let prefs = config::load_prefs(&cfg.home);
 
+    // The three faces of the app, embedded and registered at boot. A
+    // non-empty `fonts` list replaces the built-ins entirely, so the
+    // three Inter cuts ride along to keep the chrome exactly as it
+    // was; the sans slot is Inter, the mono slot is JetBrains Mono
+    // (tool rows, code blocks, captions), and message text names Plus
+    // Jakarta Sans through `content_style`.
+    static EMBEDDED: &[&[u8]] = &[
+        include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+        include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+        include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+        include_bytes!("../assets/fonts/PlusJakartaSans-VF.ttf"),
+        include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+        include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+        include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+    ];
+
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
     let (cmds, events, gate) = agent::start(cfg.clone(), waker.clone());
 
@@ -92,6 +108,8 @@ fn main() {
 
     let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view::view);
     spec.min_size = Some((760.0, 520.0));
+    spec.fonts = EMBEDDED;
+    spec.families = ("Inter", "JetBrains Mono");
     spec.setup = Some(setup);
     spec.poll = Some(poll);
     spec.on_key = Some(on_key);
@@ -239,7 +257,7 @@ fn demo_rows(s: &mut App) {
             expanded: false,
         }),
         Row::Assistant {
-            text: "The greedy matcher re-enters the retry ladder while the ladder is still counting down, so a slow CI runner lands on the stale attempt. The fix is to hold the ladder's attempt counter across the re-entry:\n\n```rust\nfn enter(&mut self, attempt: u32) {\n    self.attempt = attempt.max(self.attempt);\n}\n```\n\nOne line, and the counter never goes backwards.".into(),
+            text: "The greedy matcher re-enters the retry ladder while the ladder is still counting down, so a slow CI runner lands on the stale attempt. The fix is to **hold the ladder's attempt counter** across the re-entry:\n\n```rust\nfn enter(&mut self, attempt: u32) {\n    self.attempt = attempt.max(self.attempt);\n}\n```\n\nOne line, and the counter never goes backwards.".into(),
             streaming: false,
         },
         Row::Tool(ToolRow {
