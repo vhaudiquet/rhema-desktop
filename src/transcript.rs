@@ -69,11 +69,9 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                                 name: call.name.clone(),
                                 args: call.args.to_string(),
                                 output: String::new(),
-                                output_lines: 0,
                                 exit: None,
                                 error: false,
                                 running: false,
-                                expanded: false,
                             }));
                         }
                         Content::ToolResult(result) => {
@@ -117,7 +115,6 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
             _ => None,
         }) {
             row.output = content;
-            row.output_lines = row.output.lines().count();
             row.error = is_error;
             row.exit = code;
             row.running = false;
@@ -245,11 +242,9 @@ mod tests {
             name: "bash".into(),
             args: r#"{"command":"ls -la"}"#.into(),
             output: String::new(),
-            output_lines: 0,
             exit: None,
             error: false,
             running: false,
-            expanded: false,
         };
         assert_eq!(tool.pretty_args(), "ls -la");
         assert_eq!(tool.label(), "ls -la");

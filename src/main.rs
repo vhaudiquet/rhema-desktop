@@ -68,7 +68,20 @@ fn main() {
     ];
 
     let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
-    let (cmds, events) = agent::start(cfg.clone(), waker.clone());
+    // Scene captures are deterministic, self-contained UI fixtures.
+    // Real headless ACP smoke runs do not pass --scene and keep the worker.
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let scene = args
+        .iter()
+        .position(|arg| arg == "--scene")
+        .and_then(|index| args.get(index + 1))
+        .map(String::as_str);
+    let scene_capture = rune::is_headless() && scene.is_some();
+    let (cmds, events) = if scene_capture {
+        agent::offline()
+    } else {
+        agent::start(cfg.clone(), waker.clone())
+    };
 
     // The headless test hook: a prompt submitted through the composer's
     // own path once the frame loop runs, so a real turn can be watched
@@ -90,6 +103,7 @@ fn main() {
         notices: Vec::new(),
         rows: Vec::new(),
         live: None,
+        activity: state::LiveActivity::default(),
         running: false,
         awaiting_turn: false,
         queued: Vec::new(),
@@ -114,7 +128,6 @@ fn main() {
         picker: state::ModelPicker::default(),
         pending: Vec::new(),
         images: None,
-        pending_approval: None,
         prefs,
         window_title: None,
         focused_once: false,
@@ -140,16 +153,7 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Appearance;
             s.settings.font_picker = true;
         }),
-        ("resume", |s: &mut App| {
-            // The newest saved session, whenever one exists. Scenes run
-            // before the worker reports its list, so scan directly.
-            if let Some(session) = config::list_sessions(&config::sessions_base(&s.cfg.home))
-                .into_iter()
-                .next()
-            {
-                s.cmds.send(Cmd::Resume(session.path)).ok();
-            }
-        }),
+        ("resume", resume_scene),
         ("light", |s: &mut App| {
             s.appearance = palette::Appearance::Light;
         }),
@@ -163,27 +167,11 @@ fn main() {
             let raw_command = "git -C /tmp/rune rev-parse HEAD; echo ===; curl -s https://crates.io/api/v1/crates/rhema-core | jq -r '.versions[0].version'".to_owned();
             s.rows = vec![
                 Row::Meta("resumed · 6 messages · 1 turn".into()),
-                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: raw_command.to_string(), output: String::new(), output_lines: 0, exit: Some(0), error: false, running: false, expanded: false }),
+                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: raw_command.to_string(), output: String::new(), exit: Some(0), error: false, running: false }),
                 Row::Assistant { text: "Empty workspace, so I'm building from scratch. Let me explore the sibling projects to understand what \"Rhema\" looks like and what frameworks are available.".into(), streaming: false },
             ];
         }),
-        ("resume-sync", |s: &mut App| {
-            // Load the newest saved session's rows synchronously, so
-            // headless snaps exercise the exact resumed content without
-            // the worker round-trip. Needs the embedded agent's loader.
-            #[cfg(feature = "embedded")]
-            {
-                if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
-                    .into_iter()
-                    .next()
-                    && let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
-                {
-                    s.rows = crate::transcript::rows_from_history(&session);
-                }
-            }
-            #[cfg(not(feature = "embedded"))]
-            let _ = s;
-        }),
+        ("resume-sync", resume_scene),
         ("running", |s: &mut App| {
             demo_rows(s);
             s.running = true;
@@ -194,6 +182,65 @@ fn main() {
                 started_ms: now_ms().saturating_sub(7_000),
                 phase: LivePhase::Thinking,
             });
+        }),
+        ("queued", |s: &mut App| {
+            demo_rows(s);
+            s.running = true;
+            s.live = Some(LiveTurn {
+                text: "The retry ladder now keeps its attempt counter across re-entry.".into(),
+                started_ms: now_ms().saturating_sub(7_000),
+                phase: LivePhase::Running,
+                ..LiveTurn::default()
+            });
+            s.queued.push(state::QueuedPrompt {
+                prompt: "Now run the parser tests and show me the result.".into(),
+                sent: Vec::new(),
+            });
+        }),
+        ("live-activity", |s: &mut App| {
+            demo_rows(s);
+            s.running = true;
+            s.live = Some(LiveTurn {
+                thinking_tail: "checking the parser retry boundary".into(),
+                started_ms: now_ms().saturating_sub(7_000),
+                phase: LivePhase::Thinking,
+                ..LiveTurn::default()
+            });
+            demo_live_activity(s);
+        }),
+        ("live-activity-idle", |s: &mut App| {
+            demo_rows(s);
+            demo_live_activity(s);
+        }),
+        ("live-activity-many", |s: &mut App| {
+            demo_rows(s);
+            s.running = true;
+            s.live = Some(LiveTurn {
+                thinking_tail: "checking the parser retry boundary".into(),
+                started_ms: now_ms().saturating_sub(7_000),
+                phase: LivePhase::Thinking,
+                ..LiveTurn::default()
+            });
+            s.activity.subagents = (0..12)
+                .map(|index| state::LiveSubagent {
+                    id: format!("job-{index}"),
+                    name: format!("reviewer-{index}"),
+                    phase: "thinking".into(),
+                    started_ms: now_ms().saturating_sub(65_000),
+                    context_tokens: Some(84_200),
+                    context_window: Some(200_000),
+                    cost_usd: Some(0.0042),
+                })
+                .collect();
+            s.activity.jobs = (0..4)
+                .map(|index| state::LiveJob {
+                    id: format!("shell-{index}"),
+                    run_key: None,
+                    command: format!("cargo test --workspace --all-features --job {index}"),
+                    status: "running".into(),
+                    started_ms: now_ms().saturating_sub(12_000),
+                })
+                .collect();
         }),
         ("settings-models", |s: &mut App| {
             demo_rows(s);
@@ -235,11 +282,9 @@ fn main() {
                     name: "bash".into(),
                     args: "{\"command\":\"cat > /tmp/notes.txt <<'EOF'\\nfirst line of notes\\nsecond line of notes\\nEOF\\nwc -l /tmp/notes.txt\"}".into(),
                     output: String::new(),
-                    output_lines: 0,
                     exit: Some(0),
                     error: false,
                     running: false,
-                    expanded: false,
                 }),
             );
             // A failing call turns the icon red, no status badge.
@@ -250,21 +295,11 @@ fn main() {
                     name: "bash".into(),
                     args: "{\"command\":\"cargo build --release\"}".into(),
                     output: "error: linker failed".into(),
-                    output_lines: 2,
                     exit: Some(101),
                     error: true,
                     running: false,
-                    expanded: false,
                 }),
             );
-        }),
-        ("approval", |s: &mut App| {
-            demo_rows(s);
-            let (tx, _rx) = std::sync::mpsc::channel::<state::PermissionChoice>();
-            s.pending_approval = Some(state::PendingApproval {
-                command: "cargo test -p parser -- --ignored".into(),
-                answer: tx,
-            });
         }),
         ("settings-mcp", |s: &mut App| {
             demo_rows(s);
@@ -335,6 +370,24 @@ fn main() {
             drag_regions: true,
         });
     app.run();
+}
+
+/// Loads the newest saved session without a worker round-trip in embedded
+/// builds. Default ACP builds use the deterministic resumed transcript:
+/// their opaque session ids cannot be inferred from cache file paths.
+fn resume_scene(s: &mut App) {
+    #[cfg(feature = "embedded")]
+    {
+        if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
+            .into_iter()
+            .next()
+            && let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
+        {
+            s.rows = crate::transcript::rows_from_history(&session);
+        }
+    }
+    #[cfg(not(feature = "embedded"))]
+    demo_rows(s);
 }
 
 /// The demo conversation's attached screenshot, encoded once.
@@ -414,33 +467,27 @@ fn demo_rows(s: &mut App) {
             name: "bash".into(),
             args: r#"{"command":"cat src/parser/retry.rs"}"#.into(),
             output: "fn enter(&mut self, attempt: u32) {\n    self.attempt = attempt;\n}\n\nfn retry(&mut self, f: impl Fn() -> bool) -> bool {\n    f() || (self.attempt < MAX && retry(self))\n}".into(),
-            output_lines: 6,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::Tool(ToolRow {
             id: "t1".into(),
             name: "bash".into(),
             args: r#"{"command":"cargo test -p parser -- --nocapture"}"#.into(),
             output: "running 12 tests\ntest parser::tests::greedy_match ... FAILED\n\nfailures: greedy_match asserted Some(3) == None".into(),
-            output_lines: 4,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::Tool(ToolRow {
             id: "te".into(),
             name: "bash".into(),
             args: r#"{"command":"sudo cp target/release/rhema-desktop /usr/local/bin/"}"#.into(),
             output: String::new(),
-            output_lines: 0,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::Assistant {
             text: "The greedy matcher re-enters the retry ladder while the ladder is still counting down, so a slow CI runner lands on the stale attempt. The fix is to **hold the ladder's attempt counter** across the re-entry:\n\n```rust\nfn enter(&mut self, attempt: u32) {\n    self.attempt = attempt.max(self.attempt);\n}\n```\n\nOne line, and the counter never goes backwards.".into(),
@@ -451,33 +498,27 @@ fn demo_rows(s: &mut App) {
             name: "bash".into(),
             args: r#"{"command":"cargo test -p parser"}"#.into(),
             output: "running 12 tests\n...\ntest result: ok. 12 passed; 0 failed".into(),
-            output_lines: 3,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::Tool(ToolRow {
             id: "t3".into(),
             name: "bash".into(),
             args: r#"{"command":"printf 'ahoy\\n' > hello.txt && git add hello.txt"}"#.into(),
             output: "".into(),
-            output_lines: 0,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::Tool(ToolRow {
             id: "t4".into(),
             name: "bash".into(),
             args: r#"{"command":"rg \"attempt\" -n src/parser/"}"#.into(),
             output: "src/parser/retry.rs:12:    self.attempt = attempt.max(self.attempt);\nsrc/parser/retry.rs:31:    self.attempt < MAX".into(),
-            output_lines: 2,
             exit: Some(0),
             error: false,
             running: false,
-            expanded: false,
         }),
         Row::User {
             text: "Ship it.".into(),
@@ -496,6 +537,37 @@ fn demo_rows(s: &mut App) {
         cost_usd: Some(0.0134),
     });
     s.context_window = Some(1_000_000);
+}
+
+/// Background rows shared by the running and idle scene captures.
+fn demo_live_activity(s: &mut App) {
+    s.activity = state::LiveActivity {
+        subagents: vec![state::LiveSubagent {
+            id: "job-3".into(),
+            name: "reviewer".into(),
+            phase: "thinking".into(),
+            started_ms: now_ms().saturating_sub(65_000),
+            context_tokens: Some(84_200),
+            context_window: Some(200_000),
+            cost_usd: Some(0.0042),
+        }],
+        jobs: vec![
+            state::LiveJob {
+                id: "shell-1".into(),
+                run_key: None,
+                command: "cargo test --workspace --all-features".into(),
+                status: "running".into(),
+                started_ms: now_ms().saturating_sub(12_000),
+            },
+            state::LiveJob {
+                id: "shell-2".into(),
+                run_key: None,
+                command: "python3 -m http.server 8080".into(),
+                status: "running".into(),
+                started_ms: now_ms().saturating_sub(125_000),
+            },
+        ],
+    };
 }
 
 /// The startup hook: installs the frame waker and flushes whatever the
@@ -571,8 +643,8 @@ fn begin_turn(s: &mut App, automatic: bool) {
     s.running = true;
 }
 
-/// Reveals only the bubble whose own Running update arrived. Later
-/// prompts stay queued until their turns, after the preceding answer.
+/// Moves the bubble whose own Running generation arrived into the
+/// permanent rows. Later prompts stay visible in the pending queue.
 fn reveal_user_bubble(
     rows: &mut Vec<Row>,
     awaiting_turn: &mut bool,
@@ -588,6 +660,50 @@ fn reveal_user_bubble(
             images: next.sent,
         });
     }
+}
+
+/// Folds the interrupted generation before the accepted steering bubble.
+/// The agent's repeated Running carries this marker only when the old
+/// generation has stopped, so later chunks belong below the new bubble.
+fn steer_turn(s: &mut App) {
+    if steer_transcript(
+        &mut s.rows,
+        &mut s.live,
+        &mut s.awaiting_turn,
+        &mut s.queued,
+    ) {
+        s.running = true;
+    }
+}
+
+fn steer_transcript(
+    rows: &mut Vec<Row>,
+    live: &mut Option<LiveTurn>,
+    awaiting_turn: &mut bool,
+    queued: &mut Vec<state::QueuedPrompt>,
+) -> bool {
+    let first_pending = *awaiting_turn;
+    let next = (!queued.is_empty()).then(|| queued.remove(0));
+    // A cancel may have removed the bubble while the marker was in flight.
+    if !first_pending && next.is_none() {
+        return false;
+    }
+    if let Some(previous) = live.take() {
+        fold_live_text(rows, previous);
+    }
+    *awaiting_turn = false;
+    if let Some(next) = next {
+        rows.push(Row::User {
+            text: next.prompt,
+            images: next.sent,
+        });
+    }
+    *live = Some(LiveTurn {
+        started_ms: now_ms(),
+        phase: LivePhase::Thinking,
+        ..LiveTurn::default()
+    });
+    true
 }
 
 fn finish_turn(s: &mut App, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
@@ -608,6 +724,7 @@ fn finish_turn(s: &mut App, _ok: bool, error: Option<String>, cost: f64, automat
 fn apply_event(s: &mut App, event: UiEvent) {
     match event {
         UiEvent::TurnStart => begin_turn(s, false),
+        UiEvent::Steered => steer_turn(s),
         UiEvent::AutomaticTurnStart => begin_turn(s, true),
         UiEvent::PromptFailed { prompt, error } => {
             if let Some(index) = s.queued.iter().position(|queued| queued.prompt == prompt) {
@@ -643,8 +760,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
         }
         UiEvent::TextDelta(text) => push_text_delta(&mut s.rows, &mut s.live, text),
         UiEvent::ToolCallStart { id, name } => {
-            // A permission request repeats the call's pending update.
-            // Upsert by id so the approval card never adds a second row.
+            // A late announce can repeat a pending call. Upsert by id.
             let known = s
                 .rows
                 .iter()
@@ -659,11 +775,9 @@ fn apply_event(s: &mut App, event: UiEvent) {
                     name: name.clone(),
                     args: String::new(),
                     output: String::new(),
-                    output_lines: 0,
                     exit: None,
                     error: false,
                     running: true,
-                    expanded: false,
                 }));
             } else if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
                 // The permission subject carries no name. Keep the name
@@ -690,10 +804,8 @@ fn apply_event(s: &mut App, event: UiEvent) {
             }
         }
         UiEvent::ToolOutputDelta { id, chunk } => {
-            let lines = chunk.lines().count();
             if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
                 tool.output.push_str(&chunk);
-                tool.output_lines += lines.max(1);
                 // The running tail stays bounded.
                 if tool.output.lines().count() > 60 {
                     let keep: Vec<&str> = tool
@@ -714,7 +826,6 @@ fn apply_event(s: &mut App, event: UiEvent) {
         } => {
             if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
                 tool.output = content;
-                tool.output_lines = tool.output.lines().count();
                 tool.error = is_error;
                 tool.exit = code;
                 tool.running = false;
@@ -764,7 +875,16 @@ fn apply_event(s: &mut App, event: UiEvent) {
         UiEvent::CatalogFailed(err) => {
             s.catalog = CatalogState::Failed(err);
         }
+        UiEvent::McpSupport(supported) => {
+            s.mcp.supported = Some(supported);
+            if !supported {
+                s.mcp.loading = false;
+                s.mcp.error = None;
+                s.settings.mcp_add = None;
+            }
+        }
         UiEvent::Mcp { snapshot, action } => {
+            s.mcp.supported = Some(true);
             s.mcp.snapshot = Some(snapshot);
             s.mcp.loading = false;
             s.mcp.error = None;
@@ -805,6 +925,9 @@ fn apply_event(s: &mut App, event: UiEvent) {
         }
         UiEvent::ThinkingChanged(thinking) => {
             s.thinking = thinking;
+        }
+        UiEvent::LiveActivity(activity) => {
+            s.activity = activity;
         }
         UiEvent::Automatic(text) => {
             if let Some(live) = s.live.as_mut() {
@@ -864,6 +987,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 kind: NoticeKind::Error,
             });
             s.rows.push(Row::Meta(format!("error · {err}")));
+            s.activity = state::LiveActivity::default();
         }
         UiEvent::SessionLoaded {
             rows,
@@ -874,6 +998,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
             thinking,
         } => {
             s.rows = rows;
+            s.activity = state::LiveActivity::default();
             s.mcp.snapshot = None;
             if s.settings_open && s.settings.section == state::SettingsSection::Mcp {
                 crate::settings::send_mcp(s, crate::mcp::Command::List);
@@ -896,9 +1021,6 @@ fn apply_event(s: &mut App, event: UiEvent) {
         }
         UiEvent::Sessions(rows) => {
             s.sessions = rows;
-        }
-        UiEvent::Approval { command, answer } => {
-            s.pending_approval = Some(state::PendingApproval { command, answer });
         }
     }
 }
@@ -926,8 +1048,12 @@ fn push_text_delta(rows: &mut Vec<Row>, live: &mut Option<LiveTurn>, text: Strin
 
 /// Folds the live turn's streamed text into a settled assistant row.
 fn finish_live_text(s: &mut App, live: LiveTurn) {
+    fold_live_text(&mut s.rows, live);
+}
+
+fn fold_live_text(rows: &mut Vec<Row>, live: LiveTurn) {
     if !live.text.trim().is_empty() {
-        s.rows.push(Row::Assistant {
+        rows.push(Row::Assistant {
             text: live.text,
             streaming: false,
         });
@@ -945,12 +1071,6 @@ fn now_ms() -> u64 {
 /// Ctrl+, opens settings, Ctrl+B the sidebar.
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match ev.key {
-        Key::Escape if s.pending_approval.is_some() => {
-            if let Some(pending) = s.pending_approval.take() {
-                let _ = pending.answer.send(state::PermissionChoice::Deny);
-            }
-            true
-        }
         Key::Escape if s.turn_pending() => {
             if let Some(cancel) = s.cancel.clone() {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1011,6 +1131,70 @@ mod tests {
                 Row::User { text: second, .. }
             ] if first == "first" && answer == "first answer" && second == "second"
         ));
+    }
+
+    #[test]
+    fn steering_folds_the_old_answer_before_its_bubble() {
+        let mut rows = vec![Row::User {
+            text: "first".to_owned(),
+            images: Vec::new(),
+        }];
+        let mut live = Some(LiveTurn {
+            text: "first answer".to_owned(),
+            ..LiveTurn::default()
+        });
+        let mut awaiting = false;
+        let mut queued = vec![
+            state::QueuedPrompt {
+                prompt: "steer".to_owned(),
+                sent: Vec::new(),
+            },
+            state::QueuedPrompt {
+                prompt: "parked".to_owned(),
+                sent: Vec::new(),
+            },
+        ];
+
+        assert!(steer_transcript(
+            &mut rows,
+            &mut live,
+            &mut awaiting,
+            &mut queued
+        ));
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].prompt, "parked");
+        assert!(!awaiting);
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                Row::User { text: first, .. },
+                Row::Assistant { text: answer, .. },
+                Row::User { text: steering, .. }
+            ] if first == "first" && answer == "first answer" && steering == "steer"
+        ));
+        push_text_delta(&mut rows, &mut live, "steered answer".to_owned());
+        assert_eq!(rows.len(), 3);
+        assert!(live.is_some_and(|live| live.text == "steered answer"));
+    }
+
+    #[test]
+    fn a_stale_steering_marker_does_not_split_the_answer() {
+        let mut rows = Vec::new();
+        let mut live = Some(LiveTurn {
+            text: "still current".to_owned(),
+            ..LiveTurn::default()
+        });
+        let mut awaiting = false;
+        let mut queued = Vec::new();
+
+        assert!(!steer_transcript(
+            &mut rows,
+            &mut live,
+            &mut awaiting,
+            &mut queued
+        ));
+        assert!(rows.is_empty());
+        assert!(live.is_some_and(|live| live.text == "still current"));
     }
 
     #[test]

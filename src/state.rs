@@ -18,7 +18,6 @@ use crate::palette::Appearance;
 /// One displayed transcript row. The worker streams events; the poll
 /// folds them in here. History rows come from a resumed session.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // ApprovalDone stays for a future decision log
 pub enum Row {
     /// A prompt the user sent, with any images the turn carries.
     User {
@@ -35,13 +34,11 @@ pub enum Row {
     Automatic(String),
     /// A turn failed.
     TurnError(String),
-    /// A gated call the user answered (the decision's record).
-    ApprovalDone { command: String, approved: bool },
 }
 
-/// A prompt accepted behind the foreground turn. Its bubble stays out
-/// of the transcript until the agent actually starts this prompt, so a
-/// queued message cannot jump ahead of the answer before it.
+/// A prompt accepted behind the foreground turn. Its bubble renders
+/// below the live answer until the agent starts this prompt, then moves
+/// into the permanent transcript rows.
 #[derive(Debug, Clone)]
 pub struct QueuedPrompt {
     pub prompt: String,
@@ -59,16 +56,12 @@ pub struct ToolRow {
     pub args: String,
     /// The tool's human-facing output (tail kept, head dropped).
     pub output: String,
-    /// True output lines (kept for the expanded view's count).
-    pub output_lines: usize,
     /// The process exit code, when the tool carries one.
     pub exit: Option<i32>,
     /// Whether the call failed.
     pub error: bool,
     /// Still running.
     pub running: bool,
-    /// The expanded view shows the whole output.
-    pub expanded: bool,
 }
 
 impl ToolRow {
@@ -132,6 +125,51 @@ pub enum LivePhase {
         total: u32,
         deadline_ms: u64,
     },
+}
+
+/// The live background work pinned between the transcript and composer.
+/// Ages use the desktop's clock; each status snapshot re-bases them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveActivity {
+    /// Delegated turns, in registry order.
+    pub subagents: Vec<LiveSubagent>,
+    /// Background shell commands, in registry order.
+    pub jobs: Vec<LiveJob>,
+}
+
+impl LiveActivity {
+    /// Whether there is no live work to pin.
+    pub fn is_empty(&self) -> bool {
+        self.subagents.is_empty() && self.jobs.is_empty()
+    }
+}
+
+/// One running background shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveJob {
+    pub id: String,
+    /// Distinguishes a restarted shell that reused its display id.
+    pub run_key: Option<String>,
+    pub command: String,
+    pub status: String,
+    /// The local epoch millisecond the age reads from.
+    pub started_ms: u64,
+}
+
+/// One queued or running delegated turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveSubagent {
+    pub id: String,
+    pub name: String,
+    pub phase: String,
+    /// The local epoch millisecond the age reads from.
+    pub started_ms: u64,
+    /// The current model call's prompt plus reply tokens.
+    pub context_tokens: Option<u64>,
+    /// The current model's context window, when the catalog knows it.
+    pub context_window: Option<u64>,
+    /// The cumulative spend, when reported or priced by the catalog.
+    pub cost_usd: Option<f64>,
 }
 
 /// One provider instance row in the settings' Providers page.
@@ -204,24 +242,6 @@ pub enum CatalogState {
     Fetching,
     Ready(Vec<ModelRow>),
     Failed(String),
-}
-
-/// What the user chose on an approval card. The embedded gate reads
-/// allow and deny; "always" also lands in its session set. The ACP
-/// agent reads all three off the wire and remembers "always" itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionChoice {
-    Deny,
-    Allow,
-    AllowAlways,
-}
-
-/// A pending command approval: the worker (embedded) or the agent's
-/// permission request (ACP) is waiting on the answer.
-#[derive(Clone)]
-pub struct PendingApproval {
-    pub command: String,
-    pub answer: Sender<PermissionChoice>,
 }
 
 /// A toast notice: a worker-side failure worth showing.
@@ -358,6 +378,8 @@ pub struct AddMcpServer {
 #[derive(Debug, Clone, Default)]
 pub struct McpUi {
     pub snapshot: Option<crate::mcp::Snapshot>,
+    /// None until the ACP handshake reports the vendor method.
+    pub supported: Option<bool>,
     pub loading: bool,
     pub error: Option<String>,
     pub remove: Option<String>,
@@ -513,10 +535,13 @@ pub struct App {
     // Session display.
     pub rows: Vec<Row>,
     pub live: Option<LiveTurn>,
+    /// Background jobs and subagents that outlive the foreground turn.
+    pub activity: LiveActivity,
     pub running: bool,
     /// The first prompt was sent and its Running update is still due.
     pub awaiting_turn: bool,
-    /// Accepted prompts whose bubbles wait for their own Running update.
+    /// Accepted prompts rendered below the live answer until their own
+    /// Running generation marker arrives.
     pub queued: Vec<QueuedPrompt>,
     /// Whether a turn may be cancelled (the worker owns the flag).
     pub cancel: Option<Arc<AtomicBool>>,
@@ -536,7 +561,6 @@ pub struct App {
     pub settings_open: bool,
     pub settings: SettingsUi,
     pub picker: ModelPicker,
-    pub pending_approval: Option<PendingApproval>,
     /// The desktop's saved preferences.
     pub prefs: crate::config::Prefs,
     /// The window title as last set, so the poll only writes on change.
@@ -586,8 +610,8 @@ impl App {
         self.running || self.awaiting_turn || !self.queued.is_empty()
     }
 
-    /// Whether the model takes image blocks. Unknown counts as yes;
-    /// the provider errors on the turn if it really cannot.
+    /// Whether the agent and model take image blocks. Unknown model
+    /// support counts as yes when the agent advertises image prompts.
     pub fn vision_enabled(&self) -> bool {
         self.backend.as_ref().and_then(|b| b.vision).unwrap_or(true)
     }
@@ -616,9 +640,6 @@ pub enum Cmd {
     Mcp(crate::mcp::Command),
     /// An instance was added/removed/activated: rebuild the backend.
     RebuildBackend,
-    /// A command approved for the rest of the session.
-    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
-    AllowAlways(String),
 }
 
 /// An event from the worker thread.
@@ -627,6 +648,9 @@ pub enum Cmd {
 pub enum UiEvent {
     /// A user prompt's turn began. Repeated Running snapshots are idempotent.
     TurnStart,
+    /// An accepted prompt interrupted the current generation. Fold the old
+    /// answer before this prompt's bubble; the same Running/Idle pair stays open.
+    Steered,
     /// A job or subagent notification started a turn without a user bubble.
     AutomaticTurnStart,
     /// The session's thinking effort changed.
@@ -701,6 +725,8 @@ pub enum UiEvent {
     ModelChanged(String),
     /// The catalog fetch failed.
     CatalogFailed(String),
+    /// Whether the live agent exposes the Rhema MCP settings method.
+    McpSupport(bool),
     /// The live session's MCP settings and the action that produced them.
     Mcp {
         snapshot: crate::mcp::Snapshot,
@@ -715,6 +741,8 @@ pub enum UiEvent {
     Notice(String, NoticeKind),
     /// A live automatic job or subagent card.
     Automatic(String),
+    /// A point-in-time snapshot of work still running.
+    LiveActivity(LiveActivity),
     /// Select the connection generation whose events the UI accepts.
     BackendGeneration(u64),
     /// An event tagged with its ACP connection generation.
@@ -733,11 +761,6 @@ pub enum UiEvent {
     },
     /// The saved-session list.
     Sessions(Vec<SessionRow>),
-    /// An approval gate hit.
-    Approval {
-        command: String,
-        answer: Sender<PermissionChoice>,
-    },
 }
 
 /// The waker helper: wakes the UI thread when events land.

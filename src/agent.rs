@@ -32,7 +32,7 @@ use rhema_core::request::ThinkingEffort;
 #[cfg(feature = "embedded")]
 use rhema_core::{Event, ModelProvider, Session};
 #[cfg(feature = "embedded")]
-use rhema_host_agent::HostAgent;
+use rhema_host_agent::{AllowAll, HostAgent};
 #[cfg(feature = "embedded")]
 use rhema_provider::Pricing;
 #[cfg(feature = "embedded")]
@@ -44,8 +44,6 @@ pub struct Worker {
     cmds: std::sync::mpsc::Receiver<Cmd>,
     events: Sender<UiEvent>,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
-    #[cfg(feature = "embedded")]
-    approval: Arc<ApprovalGate>,
     /// The ACP backend, when the spawn is enabled and survived the
     /// handshake. The default backend; `None` falls back to the
     /// embedded agent, when the build carries it.
@@ -93,123 +91,15 @@ pub struct Worker {
     wiring: Option<wire::SessionWiring>,
 }
 
-/// The approval gate: the desktop's counterpart of the TUI's
-/// AllowAll, with an opt-in ask policy. The hook runs on the turn
-/// task; it sends the request and parks on a std channel, the UI
-/// answers from a button. The UI only ever drains with try_recv and
-/// sends answers from handlers, so the round-trip is deadlock-free
-/// (the invariants rhema-code's own bridge doc spells out).
-///
-/// The ACP backend answers permissions on the wire and uses none of
-/// this, so the whole gate rides the `embedded` feature.
-#[cfg(feature = "embedded")]
-pub struct ApprovalGate {
-    /// `true` while the session asks per gated call.
-    #[cfg(feature = "embedded")]
-    pub ask: std::sync::atomic::AtomicBool,
-    /// Commands approved for the rest of the session.
-    pub allowed: Mutex<std::collections::HashSet<String>>,
-    /// Where requests go; installed once at boot.
-    events: Mutex<Option<Sender<UiEvent>>>,
-    /// The UI frame waker, so a request arriving while the window idles
-    /// still produces a frame.
-    waker: Mutex<Option<Arc<Mutex<Option<rune::runtime::Waker>>>>>,
-}
-
-#[cfg(feature = "embedded")]
-impl ApprovalGate {
-    fn new() -> Self {
-        Self {
-            #[cfg(feature = "embedded")]
-            ask: std::sync::atomic::AtomicBool::new(false),
-            allowed: Mutex::new(std::collections::HashSet::new()),
-            events: Mutex::new(None),
-            waker: Mutex::new(None),
-        }
-    }
-
-    fn install(&self, events: Sender<UiEvent>, waker: Arc<Mutex<Option<rune::runtime::Waker>>>) {
-        *self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(events);
-        *self
-            .waker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
-    }
-
-    fn wake(&self) {
-        if let Some(waker) = self
-            .waker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            wake(waker);
-        }
-    }
-}
-
-#[cfg(feature = "embedded")]
-impl rhema_host_agent::Approval for ApprovalGate {
-    fn approve(&self, call: &rhema_core::ToolCall) -> bool {
-        if !self.ask.load(std::sync::atomic::Ordering::Relaxed) {
-            return true;
-        }
-        // The gate reads bash-shaped calls; other tools run ungated,
-        // the shell being the isolation boundary.
-        if call.name != "bash" {
-            return true;
-        }
-        let command = call
-            .args
-            .get("command")
-            .and_then(|c| c.as_str())
-            .unwrap_or("")
-            .to_owned();
-        if command.is_empty() {
-            return true;
-        }
-        {
-            let allowed = self
-                .allowed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if allowed.contains(&command) {
-                return true;
-            }
-        }
-        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<crate::state::PermissionChoice>();
-        {
-            let events = self
-                .events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(events) = events.as_ref() else {
-                return true;
-            };
-            // Unbounded send: cannot block, cannot fail while the UI lives.
-            if events
-                .send(UiEvent::Approval {
-                    command: command.clone(),
-                    answer: answer_tx,
-                })
-                .is_err()
-            {
-                // The UI is gone; fail open rather than hang the turn.
-                return true;
-            }
-        }
-        self.wake();
-        match answer_rx.recv() {
-            Ok(crate::state::PermissionChoice::Allow)
-            | Ok(crate::state::PermissionChoice::AllowAlways) => true,
-            Ok(crate::state::PermissionChoice::Deny) => false,
-            // The answerer dropped (window closed): decline, fail-safe.
-            Err(_) => false,
-        }
-    }
+/// Channels for a headless scene capture. No subprocess or network worker
+/// runs; the scene itself supplies the displayed state.
+pub fn offline() -> (
+    std::sync::mpsc::Sender<Cmd>,
+    std::sync::mpsc::Receiver<UiEvent>,
+) {
+    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+    let (_event_tx, event_rx) = std::sync::mpsc::channel();
+    (cmd_tx, event_rx)
 }
 
 /// Starts the worker thread; returns the UI-side ends.
@@ -223,13 +113,10 @@ pub fn start(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
     #[cfg(feature = "embedded")]
-    let gate = Arc::new(ApprovalGate::new());
-    #[cfg(feature = "embedded")]
     let worker = Worker {
         cmds: cmd_rx,
         events: event_tx.clone(),
         waker: waker.clone(),
-        approval: gate.clone(),
         acp: None,
         generation: 0,
         home: cfg.home.clone(),
@@ -260,8 +147,6 @@ pub fn start(
         generation: 0,
         cfg,
     };
-    #[cfg(feature = "embedded")]
-    gate.install(event_tx, waker);
     std::thread::Builder::new()
         .name("rhema-agent".into())
         .spawn(move || worker.run())
@@ -272,8 +157,7 @@ pub fn start(
 impl Worker {
     fn run(mut self) {
         // The ACP connection and the agent's own turn tasks share the
-        // runtime when the subprocess backend runs; four workers keep
-        // a parked approval from starving the dispatch.
+        // runtime when the subprocess backend runs.
         let workers = if crate::acp::enabled() { 4 } else { 2 };
         let rt = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
@@ -425,13 +309,6 @@ impl Worker {
                     }
                     self.refresh_sessions();
                 }
-                Cmd::AllowAlways(command) => {
-                    self.approval
-                        .allowed
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(command);
-                }
             }
             return;
         }
@@ -439,7 +316,7 @@ impl Worker {
     }
 
     /// A command on the ACP backend: forward it. The agent parks
-    /// prompts, and the UI holds queued bubbles until each turn starts.
+    /// prompts, and the UI renders their bubbles below the live answer.
     /// Actions the embedded path refuses mid-turn stay refused here.
     fn dispatch_acp(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
         let Some(acp) = self.acp.as_ref() else {
@@ -485,9 +362,6 @@ impl Worker {
             Cmd::FetchCatalog => acp.catalog(),
             Cmd::Mcp(command) => acp.mcp(command),
             Cmd::RebuildBackend => self.restart_acp(rt),
-            // "Always allow" already rode the wire's answer; the
-            // desktop's session set is the embedded gate's.
-            Cmd::AllowAlways(_) => {}
         }
     }
 
@@ -756,7 +630,7 @@ impl Worker {
             provider,
             model: self.model.clone(),
             workspace: self.cfg.workspace.clone(),
-            approval: self.approval.clone(),
+            approval: Arc::new(AllowAll),
             thinking: self.thinking,
             reasoning_levels: self.reasoning_levels.clone(),
             supports_vision: self.vision,

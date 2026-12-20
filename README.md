@@ -9,9 +9,10 @@ rendered) instead of a terminal grid.
 - **Turns** stream live: assistant text renders as markdown with
   highlighted code blocks (long lines wrap), prompts sit in chat
   bubbles, and a spinner strip shows the thinking phase with the
-  reasoning tail. Esc cancels the running turn. Sessions past 400
-  rows render the tail with a note marking the cut, so huge resumed
-  histories stay at full frame rate.
+  reasoning tail. Text sent during a turn steers the active generation;
+  commands and image prompts keep their arrival order. Esc cancels the
+  running turn. Sessions past 400 rows render the tail with a note
+  marking the cut, so huge resumed histories stay at full frame rate.
 - **Tool calls** read as sentences: `cat README.md` renders as "Read
   file README.md" under a Lucide document glyph, `rg` as "Grepped
   'pattern' in src/", `printf > file` as "Write file x". The labels
@@ -40,15 +41,19 @@ rendered) instead of a terminal grid.
 - **MCP** settings live in the same store as the terminal. The
   settings sheet lists stdio and HTTP servers, adds and removes them,
   and mutes them without exposing environment or header values.
-- **Background work** from the agent arrives as job and subagent cards
-  in the transcript, including cards recovered when a session resumes.
+- **Background work** pins running subagents and up to four shells below
+  the transcript, with phase, context, cost, and age where the agent knows
+  them. Rows refresh once per second through a status request with its own
+  timeout, so an unresponsive agent cannot block Cancel. The activity region
+  scrolls when many subagents are running, and rows stay after the foreground
+  turn. Finished work arrives as job and subagent cards, including cards
+  recovered when a session resumes.
 - **Skills** load from the same four tiers as the terminal (workspace,
   config dir, `.agents` dirs). A trigger match reads its own SKILL.md
   through bash, exactly as rhema-code does.
-- **Approvals** are off by default (the terminal's own default: the
-  sandbox is the boundary). A pending bash call shows as a card with
-  deny, allow, and an "Always" answer that approves the command for
-  the rest of the session.
+- **Approvals** are automatic. Active-session permission requests select
+  the agent's allow option, and the embedded backend uses its `AllowAll`
+  gate. There is no approval dialog.
 - **Three faces, one job each**: Inter for the chrome (sidebar,
   buttons, settings), Plus Jakarta Sans for the conversation (user
   prompts, model replies), JetBrains Mono for tool calls and code
@@ -80,6 +85,12 @@ binary is built with the feature:
 
     cargo run --release --features embedded
 
+Optional Rhema extensions are negotiated during initialize. A baseline
+ACP agent without them still runs turns: the desktop queues prompts
+locally until each turn ends, skips unadvertised auth and status calls,
+and marks MCP settings unavailable. Image attachments follow the
+agent's prompt capabilities, and unknown metadata is ignored.
+
 The workspace is the current directory; pass a path to open another
 one:
 
@@ -90,7 +101,7 @@ one:
 | Key | Action |
 | --- | --- |
 | enter | send the prompt (shift+enter makes a newline) |
-| esc | cancel the running turn, deny the pending approval |
+| esc | cancel the running turn and clear queued prompts |
 | ctrl+n | new conversation |
 | ctrl+b | toggle the session sidebar |
 | ctrl+, | open settings |
@@ -101,16 +112,13 @@ The agent runs on a worker thread behind one interface: it drains a
 command channel (`Cmd`) and streams `UiEvent`s
 back over an unbounded mpsc channel, waking the UI thread per event;
 the UI polls the channel at the start of every frame and never blocks
-on the worker. The ACP connection lives on the same runtime (the
-dispatch loop is the SDK's; a permission request hands its responder
-to a blocking task instead of parking the loop). The embedded
-backend's approval gate follows the same rule: the hook parks on a
-std channel while the UI answers from a button, the pairing
-rhema-code's own bridge doc spells out.
+on the worker. The ACP connection lives on the same runtime. Permission
+requests are answered on the SDK's dispatch loop without waiting for UI
+input, and the embedded backend uses `AllowAll`.
 
 ## Status
 
 The default ACP backend owns providers, sessions, MCP, jobs, subagents,
 vision, search, and decision wiring. The desktop renders their streamed
-updates and approval requests. Remote SSH attachment is not implemented
+updates. Remote SSH attachment is not implemented
 yet; quitting the window stops the local agent subprocess.

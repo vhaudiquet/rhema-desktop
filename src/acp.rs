@@ -7,8 +7,9 @@
 //!
 //! The contract is protocol v2's: `session/prompt` answers as soon as
 //! the agent accepts the message, the turn streams entirely through
-//! `session/update` (state flips, message chunks, tool calls, usage),
-//! and queuing needs no client machinery. The session surface is
+//! `session/update` (state flips, message chunks, tool calls, usage).
+//! Rhema's negotiated steering marker splits generations; without it,
+//! the desktop parks prompts locally until each Idle. The session surface is
 //! `session/list` for the sidebar, `session/resume` for restore (the
 //! agent replays the history as updates), and `session/new` with the
 //! config selects carrying the model choices.
@@ -22,12 +23,9 @@
 //! rhema older than 0.6.5 rejects `--protocol v2`); a build without
 //! the embedded agent reports the failure instead.
 //!
-//! Approvals ride the wire: the agent's `session/request_permission`
-//! is forwarded to the UI as the same approval card the embedded gate
-//! raises, and the choice maps back onto the request's option ids. The
-//! handler hands the responder to a blocking task instead of parking:
-//! request handlers run on the SDK's dispatch loop, and a parked one
-//! would hold the whole connection.
+//! Permission requests are answered on the wire without a desktop
+//! dialog. Active-session requests select the agent's allow option;
+//! stale-session requests are rejected.
 
 #![forbid(unsafe_code)]
 
@@ -40,28 +38,39 @@ use std::time::Duration;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::ConnectionTo;
 use agent_client_protocol::v2::schema::{
-    AbsolutePath, AuthStatusRequest, AuthStatusResponse, CancelSessionNotification, ContentBlock,
-    ImageContent, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice, NoticeSeverity,
-    PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
-    ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
-    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate, StopReason,
-    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    AbsolutePath, AuthStatusRequest, CancelSessionNotification, CancelledPermissionOutcome,
+    ContentBlock, ImageContent, Implementation, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice,
+    NoticeSeverity, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
+    ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId,
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
+    SessionStatusRequest, SessionUpdate, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse, StateUpdate, StopReason, TextContent, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, ConnectTo, Error as AcpError};
+use agent_client_protocol::{
+    AcpAgent, AcpAgentConfig, Client, ConnectTo, Error as AcpError, ErrorCode as AcpErrorCode,
+};
 use anyhow::Result;
 use rhema_core::output::Usage;
 use rhema_core::request::ThinkingEffort;
 use rhema_provider::ModelCard;
 
 use crate::state::wake;
-use crate::state::{ModelRow, NoticeKind, PermissionChoice, Row, SessionRow, ToolRow, UiEvent};
+use crate::state::{
+    LiveActivity, LiveJob, LiveSubagent, ModelRow, NoticeKind, Row, SessionRow, ToolRow, UiEvent,
+};
 
 /// Seconds the handshake gets before the spawn gives up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Live rows refresh once a second. Their ages advance on the desktop's
+/// own clock between snapshots, so a remote agent's clock is irrelevant.
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// A status read is local bookkeeping on the agent. Never let an
+/// unresponsive agent hold Cancel, prompts, or session commands hostage.
+const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Whether the desktop should run its agent as an ACP subprocess:
 /// the default. `RHEMA_DESKTOP_ACP=0` serves the embedded agent
@@ -100,6 +109,8 @@ enum Cmd {
     Catalog,
     List,
     Mcp(crate::mcp::Command),
+    /// An Idle closed a prompt on an agent without the steering extension.
+    PromptSettled,
     Shutdown,
 }
 
@@ -125,6 +136,17 @@ struct Core {
     turn_open: bool,
     /// Whether that open turn came from a job or subagent notification.
     turn_automatic: bool,
+    /// Accepted prompts that joined this Running/Idle pair by steering.
+    turn_steered: usize,
+    /// The agent advertised session/status during initialize.
+    status_supported: bool,
+    /// The agent advertised image content in session/prompt.
+    images_supported: bool,
+    /// Negotiated Rhema extensions. Missing metadata leaves both false.
+    steering_supported: bool,
+    mcp_supported: bool,
+    /// Whether the last published live snapshot had rows to clear.
+    live_visible: bool,
     /// MCP requests are concurrent; only the newest response may render.
     mcp_next_id: u64,
     mcp_applied_id: u64,
@@ -192,14 +214,20 @@ impl Shared {
     }
 
     fn activate(&self) {
-        let pending = {
-            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            gate.active = true;
-            std::mem::take(&mut gate.pending)
-        };
+        self.activate_inner(|| {});
+    }
+
+    /// Older pending events stay ahead of new emissions throughout the
+    /// flush. In particular, activity cannot overtake SessionLoaded.
+    fn activate_inner(&self, before_flush: impl FnOnce()) {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.active = true;
+        let pending = std::mem::take(&mut gate.pending);
+        before_flush();
         for event in pending {
             self.send(event);
         }
+        drop(gate);
     }
 
     fn retire(&self) {
@@ -276,8 +304,9 @@ impl Acp {
         )
     }
 
-    /// Sends a prompt. The agent parks it behind a running turn; the
-    /// UI holds its bubble until this prompt's own Running update.
+    /// Sends a prompt. A negotiated agent steers it into a running turn;
+    /// otherwise the connection parks it until Idle. The UI renders its
+    /// bubble below the live answer until its own Running update arrives.
     pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
         // Mark the turn before queuing it. The worker can otherwise
         // process a resume immediately after this call, before the
@@ -293,17 +322,22 @@ impl Acp {
     /// Cancels the running turn; prompts parked behind it are
     /// dropped, the agent's queue discipline.
     pub fn cancel(&self) {
-        // The UI drops every parked bubble on Cancel. Keep only the
-        // foreground acceptance in the worker's count; a prompt caught
-        // before Running raises the count again when its cancelled
-        // Running/Idle pair arrives.
-        let (open, automatic) = {
+        // The UI drops every parked bubble on Cancel. Keep the old
+        // chain's foreground and steered acceptances so its Idle cannot
+        // consume a new prompt submitted after Cancel.
+        let (open, automatic, steered) = {
             let core = self.shared.core();
-            (core.turn_open, core.turn_automatic)
+            (core.turn_open, core.turn_automatic, core.turn_steered)
         };
-        self.shared
-            .accepted
-            .store(usize::from(open && !automatic), Ordering::Relaxed);
+        let old_chain = open && !automatic;
+        self.shared.accepted.store(
+            if old_chain {
+                steered.saturating_add(1)
+            } else {
+                0
+            },
+            Ordering::Relaxed,
+        );
         self.busy.store(open, Ordering::Relaxed);
         let _ = self.cmds.send(Cmd::Cancel);
     }
@@ -456,15 +490,50 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     }
 }
 
-/// The startup sequence: the version handshake, the credential check
-/// (its failure is the fallback message), and the first session. The
-/// session's selects feed the picker; the saved list feeds the
-/// sidebar.
+/// The optional Rhema features negotiated in initialize's `_meta`.
+/// Version mismatch and malformed values mean "not available".
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RhemaCapabilities {
+    steering: bool,
+    mcp: bool,
+}
+
+fn rhema_capabilities(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> RhemaCapabilities {
+    let Some(capabilities) = meta
+        .and_then(|meta| meta.get("rs.rhema/capabilities"))
+        .and_then(serde_json::Value::as_object)
+    else {
+        return RhemaCapabilities::default();
+    };
+    if capabilities
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+    {
+        return RhemaCapabilities::default();
+    }
+    RhemaCapabilities {
+        steering: capabilities
+            .get("steering")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        mcp: capabilities
+            .get("mcp")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// The startup sequence: the version handshake, the optional credential
+/// check, and the first session. The session's selects feed the picker;
+/// the saved list feeds the sidebar.
 async fn handshake(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
 ) -> std::result::Result<(), String> {
-    let _: InitializeResponse = cx
+    let initialize: InitializeResponse = cx
         .send_request(InitializeRequest::new(
             ProtocolVersion::V2,
             Implementation::new("rhema-desktop", env!("CARGO_PKG_VERSION")),
@@ -472,11 +541,33 @@ async fn handshake(
         .block_task()
         .await
         .map_err(|err| format!("initialize: {err}"))?;
-    let _: AuthStatusResponse = cx
-        .send_request(AuthStatusRequest::new())
-        .block_task()
-        .await
-        .map_err(|err| format!("the agent has no credentials to serve on: {err}"))?;
+    let status_supported = initialize
+        .capabilities
+        .session
+        .as_ref()
+        .is_some_and(|session| session.status.is_some());
+    let images_supported = initialize
+        .capabilities
+        .session
+        .as_ref()
+        .and_then(|session| session.prompt.as_ref())
+        .is_some_and(|prompt| prompt.image.is_some());
+    let auth_status_supported = initialize
+        .capabilities
+        .auth
+        .as_ref()
+        .is_some_and(|auth| auth.status.is_some());
+    let extensions = rhema_capabilities(initialize.meta.as_ref());
+    if auth_status_supported {
+        let auth = cx.send_request(AuthStatusRequest::new()).block_task().await;
+        if let Err(err) = auth {
+            // A method-not-found answer is the same as no advertisement:
+            // baseline sessions do not need the optional credential check.
+            if err.code != AcpErrorCode::METHOD_NOT_FOUND {
+                return Err(format!("the agent has no credentials to serve on: {err}"));
+            }
+        }
+    }
     let session: NewSessionResponse = cx
         .send_request(NewSessionRequest::new(shared.workspace.clone()))
         .block_task()
@@ -490,6 +581,12 @@ async fn handshake(
         core.cost = 0.0;
         core.turn_open = false;
         core.turn_automatic = false;
+        core.turn_steered = 0;
+        core.status_supported = status_supported;
+        core.images_supported = images_supported;
+        core.steering_supported = extensions.steering;
+        core.mcp_supported = extensions.mcp;
+        core.live_visible = false;
         let checkpoint = core.session_id.clone().map(PathBuf::from);
         let model = core.model.as_deref().and_then(bare_model);
         let thinking = effort_from_options(&core.options);
@@ -508,48 +605,280 @@ async fn handshake(
     });
     emit_backend(shared);
     emit_catalog_rows(shared);
+    shared.emit(UiEvent::McpSupport(extensions.mcp));
     let _ = shared.cmds.send(Cmd::List);
     Ok(())
 }
 
 /// The session's whole life: one command at a time, answers awaited,
 /// updates streamed in by the notification handler on other threads.
+/// Status polls run alongside the commands with their own deadline.
 async fn run_loop(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Arc<Shared>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
 ) -> Result<(), AcpError> {
-    while let Some(cmd) = rx.recv().await {
-        match cmd {
-            Cmd::Submit { prompt, images } => prompt_request(cx, shared, prompt, images).await,
-            Cmd::Cancel => {
+    let steering_supported = shared.core().steering_supported;
+    // Without the steering marker, a second request cannot be sent until
+    // the first turn's Idle. The UI already shows these prompts as queued.
+    let mut parked = std::collections::VecDeque::new();
+    let mut prompt_active = false;
+    let mut status_ticks = tokio::time::interval(STATUS_POLL_INTERVAL);
+    status_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut status_rx = None;
+    loop {
+        tokio::select! {
+            _ = status_ticks.tick(), if shared.core().status_supported && status_rx.is_none() => {
                 if let Some(session_id) = session(shared) {
-                    let _ = cx.send_notification(CancelSessionNotification::new(session_id));
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    status_rx = Some(rx);
+                    let cx = cx.clone();
+                    let shared = shared.clone();
+                    tokio::spawn(async move {
+                        let result = status_request(&cx, &shared, session_id).await;
+                        let _ = tx.send(result);
+                    });
                 }
             }
-            Cmd::Resume(id) => resume_session(cx, shared, id).await,
-            Cmd::NewSession => fresh_session(cx, shared).await,
-            Cmd::SetModel(value) => switch_model(cx, shared, value).await,
-            Cmd::Catalog => emit_catalog_rows(shared),
-            Cmd::List => list_sessions(cx, shared).await,
-            Cmd::Mcp(command) => {
-                // Probe and save can wait on an external MCP process.
-                // Keep Cancel, prompts, and session commands moving.
-                let request_id = {
-                    let mut core = shared.core();
-                    core.mcp_next_id += 1;
-                    core.mcp_next_id
-                };
-                let cx = cx.clone();
-                let shared = shared.clone();
-                tokio::spawn(async move {
-                    mcp_request(&cx, &shared, command, request_id).await;
-                });
+            result = next_status_result(&mut status_rx) => {
+                status_rx = None;
+                if let Some(result) = result {
+                    publish_status_result(shared, result);
+                }
             }
-            Cmd::Shutdown => return Ok(()),
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break;
+                };
+                match cmd {
+                    Cmd::Submit { prompt, images } => {
+                        let park = !steering_supported
+                            && (prompt_active || !parked.is_empty() || shared.core().turn_open);
+                        if park {
+                            parked.push_back((prompt, images));
+                        } else {
+                            prompt_active = !steering_supported;
+                            let accepted = prompt_request(cx, shared, prompt, images).await;
+                            if !steering_supported && !accepted {
+                                prompt_active = false;
+                                drain_parked_prompts(cx, shared, &mut parked, &mut prompt_active).await;
+                            }
+                        }
+                    }
+                    Cmd::PromptSettled => {
+                        if !steering_supported {
+                            prompt_active = false;
+                            drain_parked_prompts(cx, shared, &mut parked, &mut prompt_active).await;
+                        }
+                    }
+                    Cmd::Cancel => {
+                        parked.clear();
+                        if let Some(session_id) = session(shared) {
+                            let _ = cx.send_notification(CancelSessionNotification::new(session_id));
+                        }
+                    }
+                    Cmd::Resume(id) => resume_session(cx, shared, id).await,
+                    Cmd::NewSession => fresh_session(cx, shared).await,
+                    Cmd::SetModel(value) => switch_model(cx, shared, value).await,
+                    Cmd::Catalog => emit_catalog_rows(shared),
+                    Cmd::List => list_sessions(cx, shared).await,
+                    Cmd::Mcp(command) => {
+                        // Probe and save can wait on an external MCP process.
+                        // Keep Cancel, prompts, and session commands moving.
+                        let request_id = {
+                            let mut core = shared.core();
+                            core.mcp_next_id += 1;
+                            core.mcp_next_id
+                        };
+                        let cx = cx.clone();
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            mcp_request(&cx, &shared, command, request_id).await;
+                        });
+                    }
+                    Cmd::Shutdown => return Ok(()),
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// Sends locally parked prompts in order. A refused prompt releases the
+/// next one; an accepted prompt stays active until its Idle arrives.
+async fn drain_parked_prompts(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    parked: &mut std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
+    prompt_active: &mut bool,
+) {
+    while !*prompt_active {
+        let Some((prompt, images)) = parked.pop_front() else {
+            break;
+        };
+        *prompt_active = true;
+        if prompt_request(cx, shared, prompt, images).await {
+            break;
+        }
+        *prompt_active = false;
+    }
+}
+
+/// Waits for the one active status poll, or forever when none is active.
+async fn next_status_result(
+    rx: &mut Option<tokio::sync::oneshot::Receiver<StatusResult>>,
+) -> Option<StatusResult> {
+    match rx {
+        Some(rx) => rx.await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// The live-work extension carried by `session/status`. Versioned so a
+/// newer agent can add fields without changing what this client reads.
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveStatusWire {
+    version: u64,
+    subagents: Vec<LiveSubagentWire>,
+    jobs: Vec<LiveJobWire>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveSubagentWire {
+    id: String,
+    name: String,
+    phase: String,
+    age_ms: u64,
+    context_tokens: Option<u64>,
+    context_window: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveJobWire {
+    id: String,
+    run_key: Option<String>,
+    command: String,
+    status: String,
+    age_ms: u64,
+}
+
+/// Reads the optional Rhema live-work object. Missing, malformed, and
+/// newer-version metadata all mean no rows this client can render.
+fn activity_from_meta(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+    now_ms: u64,
+) -> LiveActivity {
+    let Some(value) = meta.and_then(|meta| meta.get("rs.rhema/live_status")) else {
+        return LiveActivity::default();
+    };
+    let Ok(wire) = serde_json::from_value::<LiveStatusWire>(value.clone()) else {
+        return LiveActivity::default();
+    };
+    if wire.version != 1 {
+        return LiveActivity::default();
+    }
+    LiveActivity {
+        subagents: wire
+            .subagents
+            .into_iter()
+            .filter(|row| !row.id.is_empty())
+            .map(|row| LiveSubagent {
+                id: row.id,
+                name: row.name,
+                phase: row.phase,
+                started_ms: now_ms.saturating_sub(row.age_ms),
+                context_tokens: row.context_tokens,
+                context_window: row.context_window,
+                cost_usd: row.cost_usd,
+            })
+            .collect(),
+        jobs: wire
+            .jobs
+            .into_iter()
+            .filter(|row| !row.id.is_empty())
+            .map(|row| LiveJob {
+                id: row.id,
+                run_key: row.run_key,
+                command: row.command,
+                status: row.status,
+                started_ms: now_ms.saturating_sub(row.age_ms),
+            })
+            .collect(),
+    }
+}
+
+/// Publishes non-empty snapshots on every poll so their ages redraw.
+/// Empty snapshots emit only once, when they clear rows already shown.
+fn publish_activity(shared: &Shared, activity: LiveActivity) {
+    let visible = !activity.is_empty();
+    let emit = {
+        let mut core = shared.core();
+        let emit = visible || core.live_visible;
+        core.live_visible = visible;
+        emit
+    };
+    if emit {
+        shared.emit(UiEvent::LiveActivity(activity));
+    }
+}
+
+/// One completed poll. The command loop checks both identities before
+/// publishing so a late answer cannot populate a newer session.
+struct StatusResult {
+    generation: u64,
+    session_id: String,
+    activity: LiveActivity,
+    supported: bool,
+}
+
+/// A status failure is not a transcript error: a poll can fail while the
+/// turn connection stays healthy. Clear stale rows and try again next tick.
+async fn status_request(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    session_id: String,
+) -> StatusResult {
+    let response = tokio::time::timeout(
+        STATUS_POLL_TIMEOUT,
+        cx.send_request(SessionStatusRequest::new(session_id.clone()))
+            .block_task(),
+    )
+    .await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or(0);
+    let (activity, supported) = match response {
+        Ok(Ok(response)) => (activity_from_meta(response.meta.as_ref(), now_ms), true),
+        Ok(Err(err)) if err.code == AcpErrorCode::METHOD_NOT_FOUND => {
+            (LiveActivity::default(), false)
+        }
+        Ok(Err(_)) | Err(_) => (LiveActivity::default(), true),
+    };
+    StatusResult {
+        generation: shared.generation,
+        session_id,
+        activity,
+        supported,
+    }
+}
+
+fn publish_status_result(shared: &Shared, result: StatusResult) {
+    let current = {
+        let core = shared.core();
+        result.generation == shared.generation
+            && core.session_id.as_deref() == Some(result.session_id.as_str())
+    };
+    if current {
+        if !result.supported {
+            shared.core().status_supported = false;
+        }
+        publish_activity(shared, result.activity);
+    }
 }
 
 /// Reads or changes MCP settings on the live session. The agent
@@ -562,19 +891,22 @@ async fn mcp_request(
     request_id: u64,
 ) {
     let action = command.action();
-    let result = match session(shared) {
-        Some(session_id) => {
-            let request = crate::mcp::Request {
-                session_id,
-                command,
-            };
-            cx.send_request(request)
-                .block_task()
-                .await
-                .map_err(|err| format!("MCP settings: {err}"))
-        }
-        None => Err("no session is open".to_owned()),
+    if !shared.core().mcp_supported {
+        shared.emit(UiEvent::McpSupport(false));
+        return;
+    }
+    let Some(session_id) = session(shared) else {
+        shared.emit(UiEvent::McpFailed {
+            error: "no session is open".to_owned(),
+            action,
+        });
+        return;
     };
+    let request = crate::mcp::Request {
+        session_id,
+        command,
+    };
+    let result = cx.send_request(request).block_task().await;
     // A slow list must not overwrite a newer mutation, and a response
     // for the previous session must not populate this one's settings.
     {
@@ -586,7 +918,16 @@ async fn mcp_request(
     }
     match result {
         Ok(snapshot) => shared.emit(UiEvent::Mcp { snapshot, action }),
-        Err(error) => shared.emit(UiEvent::McpFailed { error, action }),
+        Err(err) if err.code == AcpErrorCode::METHOD_NOT_FOUND => {
+            // The agent advertised the extension but cannot serve it.
+            // Remember that for this connection and leave baseline ACP up.
+            shared.core().mcp_supported = false;
+            shared.emit(UiEvent::McpSupport(false));
+        }
+        Err(err) => shared.emit(UiEvent::McpFailed {
+            error: format!("MCP settings: {err}"),
+            action,
+        }),
     }
 }
 
@@ -598,10 +939,19 @@ async fn prompt_request(
     shared: &Shared,
     prompt: String,
     images: Vec<rhema_core::message::Image>,
-) {
+) -> bool {
     let Some(session_id) = session(shared) else {
-        return;
+        prompt_failed(shared, prompt, "no session is open".to_owned());
+        return false;
     };
+    if !images.is_empty() && !shared.core().images_supported {
+        prompt_failed(
+            shared,
+            prompt,
+            "the agent does not accept image prompts".to_owned(),
+        );
+        return false;
+    }
     let mut blocks = Vec::new();
     if !prompt.is_empty() {
         blocks.push(ContentBlock::Text(TextContent::new(prompt.clone())));
@@ -612,27 +962,36 @@ async fn prompt_request(
             image.media_type.as_str(),
         )));
     }
-    if let Err(err) = cx
+    match cx
         .send_request(PromptRequest::new(session_id, blocks))
         .block_task()
         .await
     {
-        let running = shared.core().turn_open;
-        let remaining = shared
-            .accepted
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                Some(count.saturating_sub(1))
-            })
-            .map(|count| count.saturating_sub(1))
-            .unwrap_or(0);
-        shared
-            .busy
-            .store(running || remaining > 0, Ordering::Relaxed);
-        shared.emit(UiEvent::PromptFailed {
-            prompt,
-            error: format!("the agent refused the prompt: {err}"),
-        });
+        Ok(_) => true,
+        Err(err) => {
+            prompt_failed(
+                shared,
+                prompt,
+                format!("the agent refused the prompt: {err}"),
+            );
+            false
+        }
     }
+}
+
+/// Releases one acceptance and removes its bubble after a refusal.
+fn prompt_failed(shared: &Shared, prompt: String, error: String) {
+    let running = shared.core().turn_open;
+    let remaining = shared
+        .accepted
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_sub(1))
+        })
+        .map_or(0, |count| count.saturating_sub(1));
+    shared
+        .busy
+        .store(running || remaining > 0, Ordering::Relaxed);
+    shared.emit(UiEvent::PromptFailed { prompt, error });
 }
 
 /// Starts a fresh conversation; the old session stays in the agent's
@@ -662,6 +1021,8 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         core.replay_session = None;
         core.turn_open = false;
         core.turn_automatic = false;
+        core.turn_steered = 0;
+        core.live_visible = false;
         core.mcp_applied_id = core.mcp_next_id;
     }
     shared.emit(UiEvent::SessionLoaded {
@@ -724,6 +1085,8 @@ async fn resume_session(
         core.model = model_value(&core.options);
         core.turn_open = false;
         core.turn_automatic = false;
+        core.turn_steered = 0;
+        core.live_visible = false;
         core.mcp_applied_id = core.mcp_next_id;
         (rows, core.cost)
     };
@@ -878,13 +1241,17 @@ fn emit_catalog_rows(shared: &Shared) {
 /// The backend chip's facts, off the session's selects.
 fn emit_backend(shared: &Shared) {
     let core = shared.core();
-    let vision = core.model.as_deref().and_then(|current| {
-        let select = select_of(&core.options, "model")?;
-        select_options(&select)
-            .into_iter()
-            .find(|option| option.value.0.as_ref() == current)
-            .and_then(|option| model_card(option).1.supports_vision)
-    });
+    let vision = if core.images_supported {
+        core.model.as_deref().and_then(|current| {
+            let select = select_of(&core.options, "model")?;
+            select_options(&select)
+                .into_iter()
+                .find(|option| option.value.0.as_ref() == current)
+                .and_then(|option| model_card(option).1.supports_vision)
+        })
+    } else {
+        Some(false)
+    };
     let info = crate::state::BackendInfo {
         kind: "acp".to_owned(),
         instance: Some(shared.label.clone()),
@@ -909,17 +1276,17 @@ fn select_options(select: &SessionConfigSelect) -> Vec<SessionConfigSelectOption
 
 /// Builds the picker's card from the agent's option and its Rhema
 /// metadata. Unknown capabilities stay unknown; in particular, a model
-/// without `rhema/vision` is not declared vision-capable.
+/// without `rs.rhema/vision` is not declared vision-capable.
 fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
     let value = option.value.0.as_ref().to_owned();
     let meta = option.meta.unwrap_or_default();
     let input_token_limit = meta
-        .get("rhema/context_window")
+        .get("rs.rhema/context_window")
         .and_then(serde_json::Value::as_u64);
     let pricing = match (
-        meta.get("rhema/input_usd_per_mtok")
+        meta.get("rs.rhema/input_usd_per_mtok")
             .and_then(serde_json::Value::as_f64),
-        meta.get("rhema/output_usd_per_mtok")
+        meta.get("rs.rhema/output_usd_per_mtok")
             .and_then(serde_json::Value::as_f64),
     ) {
         (Some(input_per_mtok), Some(output_per_mtok)) => Some(rhema_provider::Pricing {
@@ -930,7 +1297,7 @@ fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
         _ => None,
     };
     let supports_vision = meta
-        .get("rhema/vision")
+        .get("rs.rhema/vision")
         .and_then(serde_json::Value::as_bool);
     let card = ModelCard {
         id: value.clone(),
@@ -1061,13 +1428,29 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
         SessionUpdate::ToolCallUpdate(update) => tool_update(shared, update),
         SessionUpdate::UserMessage(_) => {}
         SessionUpdate::StateUpdate(StateUpdate::Running(running)) => {
-            let automatic = running
-                .meta
-                .as_ref()
-                .and_then(|meta| meta.get("rhema"))
-                .and_then(|meta| meta.get("automatic"))
+            let meta = running.meta.as_ref();
+            let automatic = meta
+                .and_then(|meta| meta.get("rs.rhema/automatic"))
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
+            let steering = meta
+                .and_then(|meta| meta.get("rs.rhema/steering"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if steering {
+                let automatic = {
+                    let mut core = shared.core();
+                    core.turn_open = true;
+                    core.turn_steered = core.turn_steered.saturating_add(1);
+                    core.turn_automatic
+                };
+                if !automatic {
+                    shared.accepted.fetch_max(1, Ordering::Relaxed);
+                }
+                shared.busy.store(true, Ordering::Relaxed);
+                shared.emit(UiEvent::Steered);
+                return;
+            }
             {
                 let mut core = shared.core();
                 core.turn_open = true;
@@ -1084,25 +1467,25 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             });
         }
         SessionUpdate::StateUpdate(StateUpdate::Idle(idle)) => {
-            let (was_open, automatic, cost) = {
+            let (was_open, automatic, steered, cost) = {
                 let mut core = shared.core();
                 (
                     std::mem::take(&mut core.turn_open),
                     std::mem::take(&mut core.turn_automatic),
+                    std::mem::take(&mut core.turn_steered),
                     core.cost,
                 )
             };
-            let remaining = if automatic {
-                shared.accepted.load(Ordering::Relaxed)
-            } else {
-                shared
-                    .accepted
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                        Some(count.saturating_sub(1))
-                    })
-                    .map(|count| count.saturating_sub(1))
-                    .unwrap_or(0)
-            };
+            // One Idle closes the original prompt and every generation
+            // steered into its chain. Prompts parked behind that chain
+            // remain accepted for their own later Running/Idle pair.
+            let consumed = steered.saturating_add(usize::from(!automatic));
+            let remaining = shared
+                .accepted
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                    Some(count.saturating_sub(consumed))
+                })
+                .map_or(0, |count| count.saturating_sub(consumed));
             shared.busy.store(remaining > 0, Ordering::Relaxed);
             // Idle snapshots without a preceding Running do not finish
             // somebody else's turn.
@@ -1117,13 +1500,16 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                 _ => None,
             };
             let done = |ok, error, cost| {
-                if automatic {
+                if automatic && steered == 0 {
                     UiEvent::AutomaticTurnDone { ok, error, cost }
                 } else {
                     UiEvent::TurnDone { ok, error, cost }
                 }
             };
             shared.emit(done(error.is_none(), error, cost));
+            if was_open && !shared.core().steering_supported {
+                let _ = shared.cmds.send(Cmd::PromptSettled);
+            }
         }
         SessionUpdate::UsageUpdate(usage) => {
             let mut core = shared.core();
@@ -1198,12 +1584,15 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
 /// Whether a notice carries the agent's automatic card contract. The
 /// metadata belongs to the notice, not the session/update envelope.
 fn is_automatic_notice(notice: &Notice) -> bool {
-    let Some(rhema) = notice.meta.as_ref().and_then(|meta| meta.get("rhema")) else {
+    let Some(meta) = notice.meta.as_ref() else {
         return false;
     };
-    rhema.get("automatic").and_then(serde_json::Value::as_bool) == Some(true)
+    meta.get("rs.rhema/automatic")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
         && matches!(
-            rhema.get("kind").and_then(serde_json::Value::as_str),
+            meta.get("rs.rhema/kind")
+                .and_then(serde_json::Value::as_str),
             Some("job" | "subagent")
         )
 }
@@ -1384,11 +1773,9 @@ fn replay_tool(
                 name: name.clone().unwrap_or_else(|| "tool".to_owned()),
                 args: String::new(),
                 output: String::new(),
-                output_lines: 0,
                 exit: None,
                 error: false,
                 running: false,
-                expanded: false,
             }));
             let Some(Row::Tool(row)) = rows.last_mut() else {
                 return;
@@ -1410,13 +1797,11 @@ fn replay_tool(
     match status {
         ToolCallStatus::Completed | ToolCallStatus::Failed => {
             row.output = content.join("\n");
-            row.output_lines = row.output.lines().count();
             row.error = matches!(status, ToolCallStatus::Failed);
             row.exit = exit_code(raw_output.as_ref());
         }
         ToolCallStatus::InProgress => {
             row.output.push_str(&content.join("\n"));
-            row.output_lines = row.output.lines().count();
         }
         ToolCallStatus::Pending => {}
         _ => {}
@@ -1451,74 +1836,58 @@ fn into_value<T>(value: MaybeUndefined<T>) -> Option<T> {
     }
 }
 
-/// The permission card: forward the request to the UI and answer from
-/// a blocking task, so the dispatch loop keeps flowing while the card
-/// waits for a human.
+/// Answers a permission request without opening a desktop dialog.
+/// Active sessions select the agent's allow option, preferring the
+/// session-wide choice. Stale sessions are rejected. If the agent offers
+/// no suitable option, the cancelled outcome refuses the operation.
 fn permission(
     shared: &Shared,
     request: RequestPermissionRequest,
     responder: agent_client_protocol::v2::Responder<RequestPermissionResponse>,
 ) {
-    if !session_accepted(shared, &request.session_id) {
-        let _ = responder.respond(RequestPermissionResponse::new(
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                PermissionOptionId::new("reject-once"),
-            )),
-        ));
-        return;
-    }
-    let command = permission_command(&request);
-    // The pending call shows in the transcript while the card waits,
-    // exactly as a client-side tool_call upsert should.
-    if let Some(RequestPermissionSubject::ToolCall(subject)) = request.subject.as_ref() {
+    let accepted = session_accepted(shared, &request.session_id);
+    if accepted
+        && let Some(RequestPermissionSubject::ToolCall(subject)) = request.subject.as_ref()
+        && let MaybeUndefined::Value(ToolCallStatus::Pending) = &subject.tool_call.status
+    {
         tool_update(shared, subject.tool_call.clone());
     }
-    let (answer_tx, answer_rx) = std::sync::mpsc::channel::<PermissionChoice>();
-    // RHEMA_DESKTOP_ACP_ALLOW=1 answers every request with the
-    // agent's "always allow": headless runs and fully trusted agents.
-    let auto_allow = std::env::var("RHEMA_DESKTOP_ACP_ALLOW").is_ok_and(|v| v != "0");
-    if !auto_allow {
-        shared.emit(UiEvent::Approval {
-            command: command.clone(),
-            answer: answer_tx,
-        });
-    }
-    // The answer parks a blocking task: this handler runs on the
-    // SDK's dispatch loop, and a parked one holds the whole
-    // connection — the stream would freeze for as long as the card
-    // sits unanswered.
-    tokio::task::spawn_blocking(move || {
-        let choice = if auto_allow {
-            PermissionChoice::AllowAlways
-        } else {
-            answer_rx.recv().unwrap_or(PermissionChoice::Deny)
-        };
-        let option_id = match choice {
-            // The agent's own option ids: "always" is remembered
-            // agent-side, the session keeps the decision.
-            PermissionChoice::Deny => "reject-once",
-            PermissionChoice::Allow => "allow-once",
-            PermissionChoice::AllowAlways => "allow-always",
-        };
-        let _ = responder.respond(RequestPermissionResponse::new(
-            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                PermissionOptionId::new(option_id),
-            )),
-        ));
-    });
+    let _ = responder.respond(RequestPermissionResponse::new(permission_outcome(
+        &request, accepted,
+    )));
 }
 
-/// The command the card shows: the subject's raw input when it names
-/// one, the request's title otherwise (the agent's title is the
-/// command for bash-shaped calls, the tool name for the rest).
-fn permission_command(request: &RequestPermissionRequest) -> String {
-    if let Some(RequestPermissionSubject::ToolCall(subject)) = request.subject.as_ref()
-        && let MaybeUndefined::Value(args) = &subject.tool_call.raw_input
-        && let Some(command) = args.get("command").and_then(serde_json::Value::as_str)
-    {
-        return command.to_owned();
+/// Selects an advertised option, or cancels when the agent offered no
+/// suitable one. Keeping this separate makes the policy testable without
+/// a connection or a responder.
+fn permission_outcome(
+    request: &RequestPermissionRequest,
+    accepted: bool,
+) -> RequestPermissionOutcome {
+    let kinds: &[PermissionOptionKind] = if accepted {
+        &[
+            PermissionOptionKind::AllowAlways,
+            PermissionOptionKind::AllowOnce,
+        ]
+    } else {
+        &[
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::RejectAlways,
+        ]
+    };
+    let option = kinds.iter().find_map(|kind| {
+        request
+            .options
+            .iter()
+            .find(|option| option.kind == *kind)
+            .map(|option| option.option_id.clone())
+    });
+    match option {
+        Some(option_id) => {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id))
+        }
+        None => RequestPermissionOutcome::Cancelled(CancelledPermissionOutcome::new()),
     }
-    request.title.clone()
 }
 
 /// Parses the agent's `updated_at` stamps (`2026-12-19T18:49:16.452Z`)
@@ -1585,9 +1954,12 @@ mod tests {
 
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v2::schema::{
-        AuthState, AuthStatusResponse, ContentChunk, IdleStateUpdate, ListSessionsResponse,
-        MessageId, NewSessionResponse, PromptResponse, ReplayComplete, ResumeSessionResponse,
-        RunningStateUpdate, SessionConfigSelectOption, SessionInfo,
+        AgentAuthCapabilities, AgentCapabilities, AuthState, AuthStatusCapabilities,
+        AuthStatusResponse, ContentChunk, IdleStateUpdate, ListSessionsResponse, MessageId,
+        NewSessionResponse, PromptCapabilities, PromptImageCapabilities, PromptResponse,
+        ReplayComplete, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
+        SessionConfigSelectOption, SessionInfo, SessionStatus, SessionStatusCapabilities,
+        SessionStatusResponse,
     };
     use agent_client_protocol::{Agent, Channel};
 
@@ -1613,9 +1985,234 @@ mod tests {
         )
     }
 
-    fn notice_with_rhema(rhema: serde_json::Value) -> Notice {
-        Notice::new(NoticeSeverity::Info, CARD_LINE)
-            .meta(serde_json::Map::from_iter([("rhema".to_owned(), rhema)]))
+    fn notice_with_rhema(fields: serde_json::Value) -> Notice {
+        let meta = match fields {
+            serde_json::Value::Object(fields) => fields
+                .into_iter()
+                .map(|(key, value)| (format!("rs.rhema/{key}"), value))
+                .collect(),
+            value => serde_json::Map::from_iter([("rs.rhema/automatic".to_owned(), value)]),
+        };
+        Notice::new(NoticeSeverity::Info, CARD_LINE).meta(meta)
+    }
+
+    fn negotiated_meta() -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([(
+            "rs.rhema/capabilities".to_owned(),
+            serde_json::json!({"version": 1, "steering": true, "mcp": true}),
+        )])
+    }
+
+    fn live_status_meta(
+        live_status: serde_json::Value,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::from_iter([("rs.rhema/live_status".to_owned(), live_status)])
+    }
+
+    #[test]
+    fn live_status_metadata_rebases_ages_onto_the_desktop_clock() {
+        let meta = live_status_meta(serde_json::json!({
+            "version": 1,
+            "subagents": [{
+                "id": "job-3",
+                "name": "reviewer",
+                "phase": "thinking",
+                "ageMs": 8_000,
+                "contextTokens": 12_000,
+                "contextWindow": 200_000,
+                "costUsd": 0.004
+            }],
+            "jobs": [{
+                "id": "shell-1",
+                "runKey": "shell-1-run-7",
+                "command": "cargo test",
+                "status": "running",
+                "ageMs": 3_000
+            }]
+        }));
+
+        let activity = activity_from_meta(Some(&meta), 100_000);
+        assert_eq!(activity.subagents.len(), 1);
+        assert_eq!(activity.jobs.len(), 1);
+        let subagent = &activity.subagents[0];
+        assert_eq!(subagent.started_ms, 92_000);
+        assert_eq!(subagent.context_tokens, Some(12_000));
+        assert_eq!(subagent.context_window, Some(200_000));
+        assert_eq!(subagent.cost_usd, Some(0.004));
+        assert_eq!(activity.jobs[0].started_ms, 97_000);
+        assert_eq!(activity.jobs[0].run_key.as_deref(), Some("shell-1-run-7"));
+        assert_eq!(activity.jobs[0].command, "cargo test");
+    }
+
+    #[test]
+    fn missing_malformed_and_future_live_status_mean_no_rows() {
+        assert!(activity_from_meta(None, 100_000).is_empty());
+        let future =
+            live_status_meta(serde_json::json!({"version": 2, "jobs": [], "subagents": []}));
+        assert!(activity_from_meta(Some(&future), 100_000).is_empty());
+        let malformed = live_status_meta(serde_json::json!({"version": 1, "jobs": "wrong"}));
+        assert!(activity_from_meta(Some(&malformed), 100_000).is_empty());
+        let partial = live_status_meta(serde_json::json!({"version": 1, "jobs": []}));
+        assert!(activity_from_meta(Some(&partial), 100_000).is_empty());
+
+        for row in [
+            serde_json::json!({"command": "cargo test", "status": "running", "ageMs": 1}),
+            serde_json::json!({"id": "shell-1", "status": "running", "ageMs": 1}),
+            serde_json::json!({"id": "shell-1", "command": "cargo test", "ageMs": 1}),
+            serde_json::json!({"id": "shell-1", "command": "cargo test", "status": "running"}),
+        ] {
+            let malformed = live_status_meta(serde_json::json!({
+                "version": 1, "subagents": [], "jobs": [row]
+            }));
+            assert!(activity_from_meta(Some(&malformed), 100_000).is_empty());
+        }
+        for row in [
+            serde_json::json!({"name": "reviewer", "phase": "thinking", "ageMs": 1}),
+            serde_json::json!({"id": "job-3", "phase": "thinking", "ageMs": 1}),
+            serde_json::json!({"id": "job-3", "name": "reviewer", "ageMs": 1}),
+            serde_json::json!({"id": "job-3", "name": "reviewer", "phase": "thinking"}),
+        ] {
+            let malformed = live_status_meta(serde_json::json!({
+                "version": 1, "subagents": [row], "jobs": []
+            }));
+            assert!(activity_from_meta(Some(&malformed), 100_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn live_status_optional_fields_may_be_absent() {
+        let meta = live_status_meta(serde_json::json!({
+            "version": 1,
+            "subagents": [{
+                "id": "job-3", "name": "reviewer", "phase": "thinking", "ageMs": 8_000
+            }],
+            "jobs": [{
+                "id": "shell-1", "command": "cargo test", "status": "running", "ageMs": 3_000
+            }]
+        }));
+        let activity = activity_from_meta(Some(&meta), 100_000);
+        assert_eq!(activity.subagents.len(), 1);
+        assert_eq!(activity.jobs.len(), 1);
+        assert_eq!(activity.subagents[0].context_tokens, None);
+        assert_eq!(activity.subagents[0].cost_usd, None);
+        assert_eq!(activity.jobs[0].run_key, None);
+    }
+
+    #[test]
+    fn late_status_results_cannot_populate_a_new_session_or_generation() {
+        let (shared, rx) = test_shared();
+        shared.core().session_id = Some("new".to_owned());
+        let result = |session_id: &str, generation: u64| StatusResult {
+            generation,
+            session_id: session_id.to_owned(),
+            supported: true,
+            activity: LiveActivity {
+                jobs: vec![LiveJob {
+                    id: "shell-1".to_owned(),
+                    run_key: None,
+                    command: "cargo test".to_owned(),
+                    status: "running".to_owned(),
+                    started_ms: 1_000,
+                }],
+                ..LiveActivity::default()
+            },
+        };
+
+        publish_status_result(&shared, result("old", 0));
+        publish_status_result(&shared, result("new", 1));
+        assert!(rx.try_recv().is_err());
+        publish_status_result(&shared, result("new", 0));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::LiveActivity(activity)) if activity.jobs.len() == 1
+        ));
+    }
+
+    #[test]
+    fn activation_flushes_session_before_later_activity() {
+        let (shared, rx) = test_shared();
+        let shared = Arc::new(shared);
+        shared
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active = false;
+        shared.emit(UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: None,
+            cost: 0.0,
+            usage: None,
+            model: None,
+            thinking: ThinkingEffort::Medium,
+        });
+        assert!(rx.try_recv().is_err(), "the session event must buffer");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let contender_barrier = barrier.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let contender = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                contender_barrier.wait();
+                shared.emit(UiEvent::LiveActivity(LiveActivity {
+                    jobs: vec![LiveJob {
+                        id: "shell-1".to_owned(),
+                        run_key: None,
+                        command: "cargo test".to_owned(),
+                        status: "running".to_owned(),
+                        started_ms: 1_000,
+                    }],
+                    ..LiveActivity::default()
+                }));
+                done_tx.send(()).unwrap();
+            })
+        };
+
+        shared.activate_inner(|| {
+            // Release the contender while activation still owns the gate.
+            // It cannot finish its emit until the pending session is sent.
+            barrier.wait();
+            assert!(matches!(
+                shared.gate.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(rx.try_recv().is_err(), "the flush has not started");
+            assert!(matches!(
+                done_rx.recv_timeout(std::time::Duration::from_millis(25)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        });
+        contender.join().unwrap();
+
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::SessionLoaded { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::LiveActivity(activity)) if activity.jobs.len() == 1
+        ));
+    }
+
+    #[test]
+    fn an_empty_live_snapshot_clears_visible_rows_only_once() {
+        let (shared, rx) = test_shared();
+        let activity = LiveActivity {
+            jobs: vec![LiveJob {
+                id: "shell-1".to_owned(),
+                run_key: None,
+                command: "cargo test".to_owned(),
+                status: "running".to_owned(),
+                started_ms: 1_000,
+            }],
+            ..LiveActivity::default()
+        };
+        publish_activity(&shared, activity);
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::LiveActivity(_))));
+        publish_activity(&shared, LiveActivity::default());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::LiveActivity(activity)) if activity.is_empty()
+        ));
+        publish_activity(&shared, LiveActivity::default());
+        assert!(rx.try_recv().is_err());
     }
 
     fn emitted_notice_event(notice: Notice) -> UiEvent {
@@ -1816,6 +2413,59 @@ mod tests {
     }
 
     #[test]
+    fn cancel_preserves_steered_acceptances_for_the_old_idle() {
+        let (cmds, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events, _events_rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Shared {
+            busy: Arc::new(AtomicBool::new(true)),
+            accepted: AtomicUsize::new(3),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds: cmds.clone(),
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(Core {
+                turn_open: true,
+                turn_steered: 2,
+                ..Core::default()
+            }),
+        });
+        let acp = Acp {
+            cmds,
+            busy: shared.busy.clone(),
+            shared: shared.clone(),
+        };
+
+        acp.cancel();
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Cancel)));
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 3);
+
+        // A new prompt can arrive before the cancelled chain's Idle.
+        acp.submit("new prompt".to_owned(), Vec::new());
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Submit { .. })));
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 4);
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 1);
+        assert!(shared.busy.load(Ordering::Relaxed));
+
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert!(!shared.busy.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn updates_from_another_session_never_reach_the_transcript() {
         let (events, rx) = std::sync::mpsc::channel();
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2004,16 +2654,16 @@ mod tests {
         let option = SessionConfigSelectOption::new("mock/vision", "Mock Vision").meta(
             serde_json::Map::from_iter([
                 (
-                    "rhema/context_window".to_owned(),
+                    "rs.rhema/context_window".to_owned(),
                     serde_json::json!(128_000),
                 ),
-                ("rhema/vision".to_owned(), serde_json::json!(true)),
+                ("rs.rhema/vision".to_owned(), serde_json::json!(true)),
                 (
-                    "rhema/input_usd_per_mtok".to_owned(),
+                    "rs.rhema/input_usd_per_mtok".to_owned(),
                     serde_json::json!(1.25),
                 ),
                 (
-                    "rhema/output_usd_per_mtok".to_owned(),
+                    "rs.rhema/output_usd_per_mtok".to_owned(),
                     serde_json::json!(5.0),
                 ),
             ]),
@@ -2054,11 +2704,20 @@ mod tests {
         rt: tokio::runtime::Handle,
         workspace: &Path,
     ) -> (Acp, std::sync::mpsc::Receiver<UiEvent>) {
+        started_with_status(rt, workspace, false)
+    }
+
+    fn started_with_status(
+        rt: tokio::runtime::Handle,
+        workspace: &Path,
+        status: bool,
+    ) -> (Acp, std::sync::mpsc::Receiver<UiEvent>) {
         let (events, rx) = std::sync::mpsc::channel::<UiEvent>();
         let waker = Arc::new(Mutex::new(None));
         let _client_end = spawn_mock_agent(
             vec!["hello agent".to_owned(), "again".to_owned()],
             vec![(true, "hi".to_owned()), (false, "hello agent".to_owned())],
+            status,
         );
         let acp = Acp::start_with_transport(
             &rt,
@@ -2084,8 +2743,27 @@ mod tests {
 
     /// The mock agent's answers: the texts successive prompts stream,
     /// and the rows a resume replays.
-    fn spawn_mock_agent(replies: Vec<String>, replay: Vec<(bool, String)>) -> Channel {
+    fn spawn_mock_agent(
+        replies: Vec<String>,
+        replay: Vec<(bool, String)>,
+        status: bool,
+    ) -> Channel {
+        spawn_mock_agent_with_status(replies, replay, status, false).0
+    }
+
+    /// The signals let the hanging-status test prove the request arrived
+    /// and that a later Cancel still reached the agent.
+    fn spawn_mock_agent_with_status(
+        replies: Vec<String>,
+        replay: Vec<(bool, String)>,
+        status: bool,
+        hang_status: bool,
+    ) -> (Channel, Arc<AtomicBool>, Arc<AtomicBool>) {
         let (agent_end, client_end) = Channel::duplex();
+        let status_seen = Arc::new(AtomicBool::new(false));
+        let cancel_seen = Arc::new(AtomicBool::new(false));
+        let agent_status_seen = status_seen.clone();
+        let agent_cancel_seen = cancel_seen.clone();
         tokio::spawn(async move {
             let replies = Arc::new(Mutex::new(VecDeque::from(replies)));
             let select_for_new = SessionConfigOption::select(
@@ -2100,10 +2778,28 @@ mod tests {
                 .name("mock")
                 .on_receive_request(
                     async move |_request: InitializeRequest, responder, _cx| {
-                        let _ = responder.respond(InitializeResponse::new(
+                        let session = SessionCapabilities::new().prompt(
+                            PromptCapabilities::new().image(PromptImageCapabilities::new()),
+                        );
+                        let session = if status {
+                            session.status(SessionStatusCapabilities::new())
+                        } else {
+                            session
+                        };
+                        let response = InitializeResponse::new(
                             ProtocolVersion::V2,
                             Implementation::new("mock", "0.0.0"),
-                        ));
+                        )
+                        .capabilities(
+                            AgentCapabilities::new()
+                                .auth(
+                                    AgentAuthCapabilities::new()
+                                        .status(AuthStatusCapabilities::new()),
+                                )
+                                .session(session),
+                        )
+                        .meta(negotiated_meta());
+                        let _ = responder.respond(response);
                         Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -2113,6 +2809,45 @@ mod tests {
                         let _ =
                             responder.respond(AuthStatusResponse::new(AuthState::Authenticated));
                         Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    {
+                        let status_seen = agent_status_seen.clone();
+                        async move |_request: SessionStatusRequest, responder, _cx| {
+                            status_seen.store(true, Ordering::Relaxed);
+                            if hang_status {
+                                tokio::spawn(async move {
+                                    let _responder = responder;
+                                    std::future::pending::<()>().await;
+                                });
+                                return Ok(());
+                            }
+                            let meta = live_status_meta(serde_json::json!({
+                                "version": 1,
+                                "jobs": [{
+                                    "id": "shell-1",
+                                    "runKey": "shell-1-run-7",
+                                    "command": "cargo test",
+                                    "status": "running",
+                                    "ageMs": 4_000
+                                }],
+                                "subagents": [{
+                                    "id": "job-3",
+                                    "name": "reviewer",
+                                    "phase": "thinking",
+                                    "ageMs": 65_000,
+                                    "contextTokens": 84_200,
+                                    "contextWindow": 200_000,
+                                    "costUsd": 0.0042
+                                }]
+                            }));
+                            let _ = responder.respond(
+                                SessionStatusResponse::new(SessionStatus::Open).meta(meta),
+                            );
+                            Ok(())
+                        }
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -2225,13 +2960,47 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_notification(
-                    async move |_notification: CancelSessionNotification, _cx| Ok(()),
+                    {
+                        let cancel_seen = agent_cancel_seen.clone();
+                        async move |_notification: CancelSessionNotification, _cx| {
+                            cancel_seen.store(true, Ordering::Relaxed);
+                            Ok(())
+                        }
+                    },
                     agent_client_protocol::on_receive_notification!(),
                 )
                 .connect_to(agent_end)
                 .await;
         });
-        client_end
+        (client_end, status_seen, cancel_seen)
+    }
+
+    #[test]
+    fn missing_and_unknown_extension_metadata_disables_only_rhema_features() {
+        assert_eq!(rhema_capabilities(None), RhemaCapabilities::default());
+        let meta =
+            |value| serde_json::Map::from_iter([("rs.rhema/capabilities".to_owned(), value)]);
+        assert_eq!(
+            rhema_capabilities(Some(&meta(serde_json::json!({
+                "version": 1,
+                "steering": true,
+                "mcp": false
+            })))),
+            RhemaCapabilities {
+                steering: true,
+                mcp: false
+            }
+        );
+        for value in [
+            serde_json::json!({"version": 2, "steering": true, "mcp": true}),
+            serde_json::json!({"version": 1, "steering": "yes", "mcp": 1}),
+            serde_json::json!(true),
+        ] {
+            assert_eq!(
+                rhema_capabilities(Some(&meta(value))),
+                RhemaCapabilities::default()
+            );
+        }
     }
 
     #[test]
@@ -2251,6 +3020,122 @@ mod tests {
             Some(1_797_638_400_000 - 3_600_000)
         );
         assert_eq!(rfc3339_to_ms("not a stamp"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_status_polling_follows_the_advertised_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let (without_status, _rx) =
+            started_with_status(tokio::runtime::Handle::current(), &workspace, false);
+        assert!(!without_status.shared.core().status_supported);
+
+        let (acp, rx) = started_with_status(tokio::runtime::Handle::current(), &workspace, true);
+        assert!(acp.shared.core().status_supported);
+        let mut seen = Vec::new();
+        assert!(
+            wait_for(&rx, &mut seen, |seen| {
+                seen.iter().any(|event| {
+                    matches!(
+                        event,
+                        UiEvent::ScopedBackendEvent(_, inner)
+                            if matches!(
+                                inner.as_ref(),
+                                UiEvent::LiveActivity(activity)
+                                    if activity.jobs.first().and_then(|job| job.run_key.as_deref())
+                                        == Some("shell-1-run-7")
+                                        && activity.subagents.first().map(|job| job.context_tokens)
+                                        == Some(Some(84_200))
+                            )
+                    ) || matches!(
+                        event,
+                        UiEvent::LiveActivity(activity)
+                            if activity.jobs.first().and_then(|job| job.run_key.as_deref())
+                                == Some("shell-1-run-7")
+                                && activity.subagents.first().map(|job| job.context_tokens)
+                                == Some(Some(84_200))
+                    )
+                })
+            }),
+            "the advertised status snapshot never landed: {:?}",
+            seen.iter()
+                .map(|event| event_kind(event))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_mcp_method_disables_settings_without_closing_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (acp, rx) = started(tokio::runtime::Handle::current(), &workspace);
+        assert!(acp.shared.core().mcp_supported);
+
+        acp.mcp(crate::mcp::Command::List);
+        let mut seen = Vec::new();
+        assert!(
+            wait_for(&rx, &mut seen, |seen| {
+                seen.iter()
+                    .any(|event| matches!(event, UiEvent::McpSupport(false)))
+            }),
+            "the missing vendor method was not reported as unsupported"
+        );
+        assert!(!acp.shared.core().mcp_supported);
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, UiEvent::McpFailed { .. }))
+        );
+
+        acp.submit("hi".to_owned(), Vec::new());
+        assert!(
+            wait_for(&rx, &mut seen, |seen| {
+                seen.iter()
+                    .any(|event| matches!(event, UiEvent::TurnDone { ok: true, .. }))
+            }),
+            "the baseline connection did not survive the missing extension"
+        );
+        acp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unresponsive_status_poll_does_not_block_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (client_end, status_seen, cancel_seen) =
+            spawn_mock_agent_with_status(Vec::new(), Vec::new(), true, true);
+        let (events, _rx) = std::sync::mpsc::channel();
+        let acp = Acp::start_with_transport(
+            &tokio::runtime::Handle::current(),
+            workspace,
+            events,
+            Arc::new(Mutex::new(None)),
+            client_end,
+            "mock".to_owned(),
+            0,
+        )
+        .expect("the mock agent handshakes");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !status_seen.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the status request arrived");
+        acp.cancel();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !cancel_seen.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Cancel passed the unresponsive status request");
+        acp.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2371,11 +3256,386 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_without_extensions_gets_local_prompt_queuing() {
+        type PendingPrompt = (
+            String,
+            agent_client_protocol::v2::Responder<PromptResponse>,
+            agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Client>,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (agent_end, client_end) = Channel::duplex();
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PendingPrompt>();
+        tokio::spawn(async move {
+            let result: Result<(), agent_client_protocol::Error> = Agent
+                .v2()
+                .name("plain")
+                .on_receive_request(
+                    async move |_request: InitializeRequest, responder, _cx| {
+                        let _ = responder.respond(InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("plain", "0.0.0"),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: NewSessionRequest, responder, _cx| {
+                        let _ =
+                            responder.respond(NewSessionResponse::new(SessionId::new("plain-1")));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: ListSessionsRequest, responder, _cx| {
+                        let _ = responder.respond(ListSessionsResponse::new(Vec::new()));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest, responder, cx| {
+                        let text = request
+                            .prompt
+                            .iter()
+                            .find_map(|block| match block {
+                                ContentBlock::Text(text) => Some(text.text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        if prompt_tx.send((text, responder, cx)).is_err() {
+                            return Err(agent_client_protocol::Error::internal_error());
+                        }
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_end)
+                .await;
+            let _ = result;
+        });
+
+        let (events, ui_rx) = std::sync::mpsc::channel();
+        let acp = Acp::start_with_transport(
+            &tokio::runtime::Handle::current(),
+            workspace,
+            events,
+            Arc::new(Mutex::new(None)),
+            client_end,
+            "plain".to_owned(),
+            0,
+        )
+        .expect("a baseline agent needs no Rhema extension to handshake");
+        assert!(!acp.shared.core().steering_supported);
+        assert!(!acp.shared.core().mcp_supported);
+        assert!(!acp.shared.core().images_supported);
+        let session = SessionId::new("plain-1");
+
+        acp.submit("first".to_owned(), Vec::new());
+        let (text, responder, cx) = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+            .await
+            .expect("the first prompt arrived")
+            .expect("the prompt channel stayed open");
+        assert_eq!(text, "first");
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new("first answer")),
+                MessageId::new("first-answer"),
+            )),
+        );
+
+        acp.submit("second".to_owned(), Vec::new());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
+                .await
+                .is_err(),
+            "the second prompt reached an agent before the first turn ended"
+        );
+
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        let _ = responder.respond(PromptResponse::new(MessageId::new("first")));
+        let (text, responder, cx) = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+            .await
+            .expect("Idle released the locally parked prompt")
+            .expect("the prompt channel stayed open");
+        assert_eq!(text, "second");
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new("second answer")),
+                MessageId::new("second-answer"),
+            )),
+        );
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        let _ = responder.respond(PromptResponse::new(MessageId::new("second")));
+
+        let mut seen = Vec::new();
+        assert!(
+            wait_for(&ui_rx, &mut seen, |seen| {
+                seen.iter()
+                    .filter(|event| matches!(event, UiEvent::TurnDone { .. }))
+                    .count()
+                    == 2
+            }),
+            "both baseline turns did not finish: {:?}",
+            seen.iter()
+                .map(|event| event_kind(event))
+                .collect::<Vec<_>>()
+        );
+        let answers: Vec<&str> = seen
+            .iter()
+            .filter_map(|event| match event {
+                UiEvent::TextDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, ["first answer", "second answer"]);
+        assert!(!seen.iter().any(|event| matches!(event, UiEvent::Steered)));
+        assert!(
+            seen.iter()
+                .any(|event| matches!(event, UiEvent::McpSupport(false)))
+        );
+        assert!(
+            !seen
+                .iter()
+                .any(|event| matches!(event, UiEvent::McpFailed { .. }))
+        );
+
+        // Cancel drops the local parked queue as well as the active turn.
+        acp.submit("third".to_owned(), Vec::new());
+        let (text, responder, cx) = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+            .await
+            .expect("the third prompt arrived")
+            .expect("the prompt channel stayed open");
+        assert_eq!(text, "third");
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
+        acp.submit("cancelled".to_owned(), Vec::new());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
+                .await
+                .is_err()
+        );
+        acp.cancel();
+        send_update(
+            &cx,
+            &session,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        let _ = responder.respond(PromptResponse::new(MessageId::new("third")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
+                .await
+                .is_err(),
+            "Cancel released a locally parked prompt"
+        );
+        let mut cancelled_seen = Vec::new();
+        assert!(wait_for(&ui_rx, &mut cancelled_seen, |seen| {
+            seen.iter()
+                .any(|event| matches!(event, UiEvent::TurnDone { .. }))
+        }));
+        assert_eq!(acp.shared.accepted.load(Ordering::Relaxed), 0);
+
+        acp.submit(
+            "image".to_owned(),
+            vec![rhema_core::message::Image::new(
+                rhema_core::message::ImageMediaType::Png,
+                "aGVsbG8=".to_owned(),
+            )],
+        );
+        let mut image_seen = Vec::new();
+        assert!(wait_for(&ui_rx, &mut image_seen, |seen| {
+            seen.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::PromptFailed { error, .. }
+                        if error.contains("does not accept image prompts")
+                )
+            })
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
+                .await
+                .is_err(),
+            "an unsupported image reached the agent"
+        );
+        assert_eq!(acp.shared.accepted.load(Ordering::Relaxed), 0);
+        acp.shutdown();
+    }
+
+    fn permission_request(kinds: &[PermissionOptionKind]) -> RequestPermissionRequest {
+        let options = kinds
+            .iter()
+            .enumerate()
+            .map(|(index, kind)| {
+                agent_client_protocol::v2::schema::PermissionOption::new(
+                    format!("option-{index}"),
+                    "choice",
+                    kind.clone(),
+                )
+            })
+            .collect();
+        RequestPermissionRequest::new(SessionId::new("session"), "Run command", options)
+    }
+
+    fn selected_option(outcome: RequestPermissionOutcome) -> String {
+        match outcome {
+            RequestPermissionOutcome::Selected(selected) => selected.option_id.0.to_string(),
+            other => panic!("expected a selected option, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn permissions_use_the_agents_advertised_options() {
+        let request = permission_request(&[
+            PermissionOptionKind::AllowOnce,
+            PermissionOptionKind::AllowAlways,
+        ]);
+        assert_eq!(
+            selected_option(permission_outcome(&request, true)),
+            "option-1",
+            "the session-wide allow wins regardless of option order"
+        );
+
+        let request = permission_request(&[
+            PermissionOptionKind::RejectOnce,
+            PermissionOptionKind::AllowOnce,
+        ]);
+        assert_eq!(
+            selected_option(permission_outcome(&request, true)),
+            "option-1"
+        );
+        assert_eq!(
+            selected_option(permission_outcome(&request, false)),
+            "option-0"
+        );
+    }
+
+    #[test]
+    fn permissions_cancel_when_no_suitable_option_is_advertised() {
+        let request = permission_request(&[PermissionOptionKind::RejectOnce]);
+        assert!(matches!(
+            permission_outcome(&request, true),
+            RequestPermissionOutcome::Cancelled(_)
+        ));
+    }
+
+    #[test]
+    fn a_steered_chain_releases_only_its_own_acceptances() {
+        let (shared, rx) = test_shared();
+        // The original prompt, one steered prompt, and one prompt parked
+        // behind the chain are all accepted.
+        shared.accepted.store(3, Ordering::Relaxed);
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+
+        let steering = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
+            "rs.rhema/steering".to_owned(),
+            serde_json::json!(true),
+        )]));
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(steering)),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Steered)));
+        assert!(shared.busy.load(Ordering::Relaxed));
+
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 1);
+        assert!(shared.busy.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+
+        // The parked prompt still gets its own balanced pair.
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert!(!shared.busy.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn steering_an_automatic_turn_releases_the_user_prompt() {
+        let (shared, rx) = test_shared();
+        shared.accepted.store(1, Ordering::Relaxed);
+        let automatic = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
+            "rs.rhema/automatic".to_owned(),
+            serde_json::json!(true),
+        )]));
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(automatic)),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::AutomaticTurnStart)));
+
+        let steering = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
+            "rs.rhema/steering".to_owned(),
+            serde_json::json!(true),
+        )]));
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(steering)),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Steered)));
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert!(!shared.busy.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
     /// The test failure print: a UiEvent has no Debug (the answer
     /// channel resists it), so events reduce to a short tag.
     fn event_kind(event: &UiEvent) -> &'static str {
         match event {
             UiEvent::TurnStart => "TurnStart",
+            UiEvent::Steered => "Steered",
             UiEvent::AutomaticTurnStart => "AutomaticTurnStart",
             UiEvent::ThinkingChanged(_) => "ThinkingChanged",
             UiEvent::PromptFailed { .. } => "PromptFailed",
@@ -2398,15 +3658,16 @@ mod tests {
             UiEvent::Catalog(_) => "Catalog",
             UiEvent::ModelChanged(_) => "ModelChanged",
             UiEvent::CatalogFailed(_) => "CatalogFailed",
+            UiEvent::McpSupport(_) => "McpSupport",
             UiEvent::Mcp { .. } => "Mcp",
             UiEvent::McpFailed { .. } => "McpFailed",
             UiEvent::Notice(_, _) => "Notice",
             UiEvent::Automatic(_) => "Automatic",
+            UiEvent::LiveActivity(_) => "LiveActivity",
             UiEvent::BackendReady(_) => "BackendReady",
             UiEvent::BackendFailed(_) => "BackendFailed",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
             UiEvent::Sessions(_) => "Sessions",
-            UiEvent::Approval { .. } => "Approval",
             UiEvent::StepStart { .. } => "StepStart",
         }
     }
@@ -2437,12 +3698,10 @@ mod probe {
                 agent_client_protocol::on_receive_notification!(),
             )
             .on_receive_request(
-                async |_request: RequestPermissionRequest, responder, _cx| {
-                    let _ = responder.respond(RequestPermissionResponse::new(
-                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                            PermissionOptionId::new("reject-once"),
-                        )),
-                    ));
+                async |request: RequestPermissionRequest, responder, _cx| {
+                    let _ = responder.respond(RequestPermissionResponse::new(permission_outcome(
+                        &request, true,
+                    )));
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),

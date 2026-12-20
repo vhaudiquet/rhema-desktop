@@ -7,11 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Markdown, ScrollBar, Spinner, root};
+use rune_kit::{Markdown, ScrollBar, Spinner, root};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
-use crate::state::{App, CatalogState, Row, SettingsSection};
+use crate::state::{App, CatalogState, LiveJob, LiveSubagent, Row, SettingsSection};
 
 pub(crate) const TITLEBAR_H: f32 = 44.0;
 const SIDEBAR_W: f32 = 264.0;
@@ -346,7 +346,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .pt(space::S3)
         .pb(space::S3)
         .gap(10.0);
-    if s.rows.is_empty() && s.live.is_none() && !s.turn_pending() {
+    if s.rows.is_empty() && s.live.is_none() && !s.turn_pending() && s.activity.is_empty() {
         content = content.child(empty_state(s, t, k));
     }
     for (index, row) in s.rows.iter().enumerate() {
@@ -364,6 +364,16 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
                     .build(&content_kit(s, k)),
             ),
         );
+    }
+    for (index, queued) in s.queued.iter().enumerate() {
+        content = content.child(user_row(
+            s,
+            t,
+            k,
+            &queued.prompt,
+            &queued.sent,
+            s.rows.len() + index,
+        ));
     }
 
     // The bar attaches after the content child: it wraps the
@@ -383,9 +393,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     if s.running {
         parts.push(running_strip(s, t));
     }
-    if s.pending_approval.is_some() {
-        parts.push(approval_card(s, t, k));
-    }
+    parts.push(live_activity(s, t, k));
     parts.push(composer(s, t, k));
     col()
         .key("main")
@@ -397,7 +405,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .on_drop_files(|s: &mut App, paths: &[std::path::PathBuf], _tx: &mut Tx| {
             if !s.vision_enabled() {
                 s.notices.push(crate::state::Notice {
-                    text: "this model does not accept images".to_owned(),
+                    text: "this agent or model does not accept images".to_owned(),
                     kind: crate::state::NoticeKind::Info,
                 });
                 return;
@@ -533,32 +541,6 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .fill(t.error.alpha(0.10))
             .child(text("turn failed").font(type_::SECTION).color(t.error))
             .child(text(err.clone()).font(type_::LABEL).color(t.error).wrap()),
-        Row::ApprovalDone { command, approved } => row()
-            .key(format!("approval-done-{index}"))
-            .w_full()
-            .gap(space::S2)
-            .center_y()
-            .child(
-                icon(
-                    if *approved {
-                        &icons::SQUARE_TERMINAL
-                    } else {
-                        &icons::X
-                    },
-                    12.0,
-                )
-                .color(if *approved { t.ok } else { t.error }),
-            )
-            .child(
-                text(if *approved {
-                    format!("approved · {command}")
-                } else {
-                    format!("denied · {command}")
-                })
-                .font(mono_ui())
-                .color(t.text3)
-                .wrap_anywhere(),
-            ),
     }
 }
 
@@ -601,7 +583,6 @@ fn user_row(
 }
 
 fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
-    let id = tool.id.clone();
     let is_bash = tool.name == "bash";
     let failed = tool.error || tool.exit.is_some_and(|code| code != 0);
 
@@ -655,11 +636,6 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         .w_full()
         .gap(10.0)
         .center_y()
-        .on_press(move |s: &mut App| {
-            if let Some(tool) = crate::state::tool_row_mut(&mut s.rows, &id) {
-                tool.expanded = !tool.expanded;
-            }
-        })
         .child(icon(head_icon, 12.0).color(if elevated { t.warn } else { t.text3 }))
         .child(
             text(head_label.replace('\n', " "))
@@ -678,111 +654,13 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         head = head.child(text("Failed.").font(type_::LABEL).color(t.error));
     }
 
-    let mut card = col()
+    col()
         .key(format!("tool-{index}"))
         .w_full()
         .pl(26.0)
         .py(2.0)
         .gap(2.0)
-        .child(head);
-    if tool.expanded && !tool.output.is_empty() {
-        card = card.child(
-            text(tool.output.clone())
-                .font(mono_ui())
-                .color(if tool.error { t.error } else { t.text3 })
-                .wrap_anywhere()
-                .pl(22.0)
-                .max_h(240.0),
-        );
-    }
-    card
-}
-
-// --- Approval card -------------------------------------------------------
-
-fn approval_card(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
-    let Some(pending) = &s.pending_approval else {
-        return el();
-    };
-    let command = pending.command.clone();
-    let answer = pending.answer.clone();
-    let command_always = command.clone();
-    let command_display = command.clone();
-    row()
-        .key("approval-card-wrap")
-        .w_full()
-        .px(16.0)
-        .pb(space::S2)
-        .child(
-            row()
-                .key("approval-card")
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S2)
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border_strong)
-                .child(
-                    col()
-                        .gap(6.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text("Run this command?").font(type_::TITLE).color(t.text))
-                        .child(
-                            text(command_display)
-                                .wrap_anywhere()
-                                .font(mono_ui())
-                                .color(t.text2),
-                        ),
-                )
-                .child(
-                    row()
-                        .shrink()
-                        .gap(space::S2)
-                        .child(
-                            Button::new("Deny")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(move |_s: &mut App, _tx: &mut Tx| {
-                                    let _ = answer.send(crate::state::PermissionChoice::Deny);
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("Always")
-                                .variant(ButtonVariant::Outline)
-                                .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    let _ = pending_answer(
-                                        s,
-                                        crate::state::PermissionChoice::AllowAlways,
-                                    );
-                                    s.cmds
-                                        .send(crate::state::Cmd::AllowAlways(
-                                            command_always.clone(),
-                                        ))
-                                        .ok();
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new("Allow")
-                                .variant(ButtonVariant::Submit)
-                                .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                    let _ =
-                                        pending_answer(s, crate::state::PermissionChoice::Allow);
-                                })
-                                .build(k),
-                        ),
-                ),
-        )
-}
-
-fn pending_answer(s: &mut App, choice: crate::state::PermissionChoice) -> Result<(), ()> {
-    if let Some(pending) = s.pending_approval.take() {
-        let _ = pending.answer.send(choice);
-        Ok(())
-    } else {
-        Err(())
-    }
+        .child(head)
 }
 
 // --- Running strip + composer -------------------------------------------
@@ -846,8 +724,150 @@ fn running_strip(s: &App, t: &Theme) -> El {
     strip
 }
 
+/// Live work stays outside the transcript and outlives the foreground
+/// turn. Subagents pin first, then at most four shells, as in the TUI.
+/// The region scrolls at a bounded height so it cannot displace the composer.
+fn live_activity(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
+    if s.activity.is_empty() {
+        return el();
+    }
+    let mut rows = col()
+        .key("live-activity-content")
+        .w_full()
+        .px(20.0)
+        .pt(space::S2)
+        .gap(4.0);
+    for subagent in &s.activity.subagents {
+        rows = rows.child(live_subagent_row(t, subagent));
+    }
+    for job in s.activity.jobs.iter().take(4) {
+        rows = rows.child(live_job_row(t, job));
+    }
+    col()
+        .key("live-activity")
+        .w_full()
+        .max_h(144.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(rows)
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k))
+}
+
+fn live_subagent_row(t: &Theme, subagent: &LiveSubagent) -> El {
+    let mut details = Vec::new();
+    if let Some(context) = subagent.context_tokens {
+        let mut figure = format_tokens(Some(context));
+        if let Some(window) = subagent.context_window {
+            figure.push_str(&format!("/{}", format_tokens(Some(window))));
+        }
+        details.push(figure);
+    }
+    if let Some(cost) = subagent.cost_usd {
+        details.push(cost_text(cost));
+    }
+    details.push(live_elapsed(subagent.started_ms));
+    let phase = one_line(&subagent.phase);
+    let phase = if phase.is_empty() {
+        "running".to_owned()
+    } else {
+        phase
+    };
+    let identity = format!("{} ({})", one_line(&subagent.name), subagent.id);
+    let phase_end = identity.len() + " · ".len() + phase.len();
+    let line = format!("{identity} · {phase} · {}", details.join(" · "));
+    row()
+        .key(format!("live-subagent-{}", subagent.id))
+        .w_full()
+        .min_h(24.0)
+        .pl(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(icon(&icons::BOT, 13.0).color(t.text3))
+        .child(
+            Spinner::new()
+                .size(12.0)
+                .color(t.info)
+                .build(&palette::kit(*t)),
+        )
+        .child(
+            text(line)
+                .font(mono_ui())
+                .color(t.text3)
+                .spans([
+                    rune::Span::new(0, identity.len()).color(t.info),
+                    rune::Span::new(identity.len(), phase_end).color(t.running),
+                ])
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn live_job_row(t: &Theme, job: &LiveJob) -> El {
+    let identity = job.run_key.as_deref().unwrap_or(&job.id);
+    let command = one_line(&job.command);
+    let status = one_line(&job.status);
+    let status = if status.is_empty() {
+        "running".to_owned()
+    } else {
+        status
+    };
+    let line = format!("{command} · {status} {}", live_elapsed(job.started_ms));
+    let status_end = line.len();
+    row()
+        .key(format!("live-job-{identity}"))
+        .w_full()
+        .min_h(24.0)
+        .pl(4.0)
+        .gap(4.0)
+        .center_y()
+        .child(icon(&icons::PLAY, 12.0).color(t.text3))
+        .child(
+            text(line)
+                .font(mono_ui())
+                .color(t.text)
+                .spans([rune::Span::new(command.len(), status_end).color(t.running)])
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+fn one_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn live_elapsed(started_ms: u64) -> String {
+    format_elapsed(now_ms().saturating_sub(started_ms))
+}
+
+fn format_elapsed(elapsed_ms: u64) -> String {
+    let secs = elapsed_ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}min {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}min", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn cost_text(cost: f64) -> String {
+    if cost >= 0.01 || cost == 0.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
+fn composer_cancels(turn_pending: bool, has_prompt: bool) -> bool {
+    turn_pending && !has_prompt
+}
+
 fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let running = s.running;
+    let has_prompt = !s.composer.text.trim().is_empty() || !s.pending.is_empty();
+    let cancelling = composer_cancels(s.turn_pending(), has_prompt);
     let border = if running { t.border_strong } else { t.accent };
     let placeholder = if s.backend.is_some() {
         "Ask rhema to change something…"
@@ -871,7 +891,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 };
                 if !s.vision_enabled() {
                     s.notices.push(crate::state::Notice {
-                        text: "this model does not accept images".to_owned(),
+                        text: "this agent or model does not accept images".to_owned(),
                         kind: crate::state::NoticeKind::Info,
                     });
                     return true;
@@ -895,7 +915,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .on_press(|s: &mut App, tx: &mut Tx| {
             if !s.vision_enabled() {
                 s.notices.push(crate::state::Notice {
-                    text: "this model does not accept images".to_owned(),
+                    text: "this agent or model does not accept images".to_owned(),
                     kind: crate::state::NoticeKind::Info,
                 });
                 return;
@@ -929,33 +949,37 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let send_button = el()
         .key("send")
         .role("button")
-        .label(if running { "Cancel" } else { "Send" })
+        .label(if cancelling { "Cancel" } else { "Send" })
         .size(28.0, 28.0)
         .center()
         .radius(radius::SM)
-        .fill(if running {
+        .fill(if cancelling {
             Color::TRANSPARENT
         } else {
             t.accent
         })
-        .hover(if running {
+        .hover(if cancelling {
             Color::TRANSPARENT
         } else {
             t.accent.alpha(0.85)
         })
-        .on_press(|s: &mut App| {
-            if s.turn_pending() {
+        .on_press(move |s: &mut App| {
+            if cancelling {
                 cancel(s);
             } else {
                 submit(s);
             }
         })
         .child(
-            icon(if running { &icons::X } else { &icons::ARROW_UP }, 15.0).color(if running {
-                t.text2
-            } else {
-                t.on_accent
-            }),
+            icon(
+                if cancelling {
+                    &icons::X
+                } else {
+                    &icons::ARROW_UP
+                },
+                15.0,
+            )
+            .color(if cancelling { t.text2 } else { t.on_accent }),
         );
 
     let foot = row()
@@ -1129,7 +1153,7 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
     }
     let pending = std::mem::take(&mut s.pending);
     s.composer = rune::TextEdit::default();
-    // The prompt shows as sent immediately; the worker queues it.
+    // The bubble shows immediately, below the live answer when queued.
     let images: Vec<rhema_core::message::Image> = pending
         .iter()
         .map(|image| rhema_core::message::Image::new(image.media, image.b64.clone()))
@@ -1173,7 +1197,7 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
 }
 
 /// Stops the foreground turn and drops prompts still waiting for their
-/// own Running update. The agent drains the same parked prompts.
+/// own Running generation. The agent drains the same parked prompts.
 pub(crate) fn cancel(s: &mut App) {
     s.queued.clear();
     // Keep an accepted, not-yet-running prompt pending until its
@@ -1319,4 +1343,34 @@ pub fn footer_folder(
         String::new()
     };
     (prefix, parents, (*folder).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_composer_only_cancels_when_it_has_no_prompt() {
+        assert!(composer_cancels(true, false));
+        assert!(!composer_cancels(true, true));
+        assert!(!composer_cancels(false, false));
+        assert!(!composer_cancels(false, true));
+    }
+
+    #[test]
+    fn live_ages_read_like_the_tui() {
+        assert_eq!(format_elapsed(0), "0s");
+        assert_eq!(format_elapsed(59_999), "59s");
+        assert_eq!(format_elapsed(65_000), "1min 5s");
+        assert_eq!(format_elapsed(3_600_000), "1h 0min");
+        assert_eq!(format_elapsed(3_780_000), "1h 3min");
+    }
+
+    #[test]
+    fn live_costs_keep_small_amounts_visible() {
+        assert_eq!(cost_text(0.0), "$0.00");
+        assert_eq!(cost_text(0.0042), "$0.0042");
+        assert_eq!(cost_text(0.0134), "$0.01");
+        assert_eq!(cost_text(1.234), "$1.23");
+    }
 }

@@ -62,6 +62,11 @@ fn rail(s: &App, t: &Theme) -> El {
 }
 
 pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
+    if s.mcp.supported == Some(false) {
+        s.mcp.loading = false;
+        s.mcp.error = None;
+        return;
+    }
     let action = command.action();
     s.mcp.loading = true;
     s.mcp.error = None;
@@ -689,26 +694,36 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
 // --- MCP -----------------------------------------------------------------
 
 fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let mut pane = col().key("mcp-pane").w_full().gap(space::S3).child(
-        row()
-            .key("mcp-header")
-            .w_full()
-            .center_y()
-            .child(page_header("MCP", "", t).grow(1.0))
-            .child(
-                el().key("add-mcp-server")
-                    .role("button")
-                    .label("Add MCP server")
-                    .size(28.0, 28.0)
-                    .center()
-                    .radius(radius::SM)
-                    .hover(t.elevated)
-                    .on_press(|s: &mut App| {
-                        s.settings.mcp_add = Some(crate::state::AddMcpServer::default());
-                    })
-                    .child(icon(&icons::PLUS, 15.0).color(t.text2)),
-            ),
-    );
+    let supported = s.mcp.supported != Some(false);
+    let mut header = row()
+        .key("mcp-header")
+        .w_full()
+        .center_y()
+        .child(page_header("MCP", "", t).grow(1.0));
+    if supported {
+        header = header.child(
+            el().key("add-mcp-server")
+                .role("button")
+                .label("Add MCP server")
+                .size(28.0, 28.0)
+                .center()
+                .radius(radius::SM)
+                .hover(t.elevated)
+                .on_press(|s: &mut App| {
+                    s.settings.mcp_add = Some(crate::state::AddMcpServer::default());
+                })
+                .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+        );
+    }
+    let mut pane = col().key("mcp-pane").w_full().gap(space::S3).child(header);
+    if !supported {
+        return pane.child(
+            text("This agent does not expose MCP settings.")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        );
+    }
     if s.mcp.loading && s.mcp.snapshot.is_none() {
         pane = pane.child(
             text("Loading MCP servers…")
@@ -854,6 +869,9 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 fn mcp_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    if s.mcp.supported == Some(false) {
+        return;
+    }
     let Some(add) = &s.settings.mcp_add else {
         return;
     };

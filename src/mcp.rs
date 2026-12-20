@@ -9,7 +9,7 @@ use agent_client_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const METHOD: &str = "_fr.vhaudiquet/rhema/mcp";
+pub const METHOD: &str = "_rs.rhema/mcp";
 
 /// One MCP server as stored in Rhema's shared `mcp/config.json`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,7 +215,7 @@ mod tests {
             },
         };
         let message = request.to_untyped_message().unwrap();
-        assert_eq!(message.method(), METHOD);
+        assert_eq!(message.method(), "_rs.rhema/mcp");
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["sessionId"], "session-1");
         assert_eq!(value["action"], "set_disabled");

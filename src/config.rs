@@ -220,6 +220,7 @@ pub fn profile_can_serve(
 /// The saved-sessions base: the TUI's own cache
 /// (`$XDG_CACHE_HOME/rhema/sessions`), so a session saved here resumes
 /// there and the other way around.
+#[cfg(any(feature = "embedded", test))]
 pub fn sessions_base(home: &Home) -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CACHE_HOME")
         && !dir.trim().is_empty()
@@ -232,6 +233,7 @@ pub fn sessions_base(home: &Home) -> PathBuf {
 }
 
 /// A saved session's on-disk facts.
+#[cfg(any(feature = "embedded", test))]
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct SavedSessionFile {
@@ -245,6 +247,7 @@ pub struct SavedSessionFile {
 /// under per-workspace directories (`FileStore::scoped`), so both
 /// levels are read; the file format is the engine's `Session` JSON and
 /// the title rides the first user message.
+#[cfg(any(feature = "embedded", test))]
 pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
     let mut out = Vec::new();
     let Ok(workspaces) = std::fs::read_dir(base) else {
@@ -284,6 +287,7 @@ pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
 }
 
 /// Reads a saved session's first user prompt for the picker row.
+#[cfg(any(feature = "embedded", test))]
 fn read_title(path: &Path) -> Option<String> {
     // Sessions run into the hundreds of megabytes; a full parse at
     // boot cost seconds. Scan the first kilobytes for the first user
@@ -351,6 +355,7 @@ fn read_title(path: &Path) -> Option<String> {
 
 /// Reads a JSON-escaped string up to its closing quote, capped at a
 /// title's worth of characters.
+#[cfg(any(feature = "embedded", test))]
 fn json_string_head(raw: &str) -> String {
     let mut out = String::new();
     let mut chars = raw.chars();

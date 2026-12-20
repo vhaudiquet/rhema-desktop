@@ -38,7 +38,7 @@ rhema-decision-registry = { version = "0.6.3", optional = true }
 
 base64 = "0.22"
 rand = "0.10"
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 # The default backend drives a `rhema acp` subprocess. v2's schema is
@@ -47,10 +47,14 @@ agent-client-protocol = { version = "5.6", features = [
     "process",
     "unstable_protocol_v2",
     "unstable_session_cursors",
+    "unstable_session_status",
 ] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [features]
 default = []
@@ -58,6 +62,7 @@ default = []
 # skills, subagents, websearch, decisions) and the worker's turn
 # engine. Without it the desktop is a pure ACP frontend.
 embedded = [
+    "dep:tempfile",
     "dep:rhema-host-agent",
     "dep:rhema-provider-registry",
     "dep:rhema-session-store-file",
