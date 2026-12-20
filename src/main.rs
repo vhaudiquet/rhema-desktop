@@ -721,6 +721,12 @@ fn finish_turn(s: &mut App, _ok: bool, error: Option<String>, cost: f64, automat
     }
 }
 
+fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
+    let (instance, model) = crate::acp::model_parts(qualified);
+    backend.instance = instance;
+    backend.model = Some(model);
+}
+
 fn apply_event(s: &mut App, event: UiEvent) {
     match event {
         UiEvent::TurnStart => begin_turn(s, false),
@@ -910,15 +916,13 @@ fn apply_event(s: &mut App, event: UiEvent) {
             }
         }
         UiEvent::ModelChanged(qualified) => {
-            // The backend stores the bare model id; the instance is
-            // already its own field.
-            let bare = crate::acp::bare_model(&qualified).unwrap_or_else(|| qualified.clone());
+            let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
             if let Some(backend) = s.backend.as_mut() {
-                backend.model = Some(bare);
+                set_qualified_model(backend, &qualified);
             }
             if let CatalogState::Ready(rows) = &mut s.catalog {
                 for row in rows {
-                    row.selected = format!("{}/{}", row.instance, row.card.id) == qualified;
+                    row.selected = row.qualified() == qualified;
                 }
             }
             s.picker.open = false;
@@ -1195,6 +1199,30 @@ mod tests {
         ));
         assert!(rows.is_empty());
         assert!(live.is_some_and(|live| live.text == "still current"));
+    }
+
+    #[test]
+    fn the_footer_keeps_the_acp_instance_and_slashed_model_id() {
+        let mut backend = state::BackendInfo {
+            kind: "acp".to_owned(),
+            instance: Some("rhema".to_owned()),
+            model: Some("old-model".to_owned()),
+            vision: None,
+        };
+        set_qualified_model(&mut backend, "glm-coding-plan/glm-5.3-flash");
+        assert_eq!(
+            backend.qualified_model().as_deref(),
+            Some("glm-coding-plan/glm-5.3-flash")
+        );
+
+        set_qualified_model(&mut backend, "openrouter/vendor/model");
+        assert_eq!(
+            backend.qualified_model().as_deref(),
+            Some("openrouter/vendor/model")
+        );
+
+        set_qualified_model(&mut backend, "plain-model");
+        assert_eq!(backend.qualified_model().as_deref(), Some("plain-model"));
     }
 
     #[test]

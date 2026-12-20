@@ -120,7 +120,7 @@ enum Cmd {
 #[derive(Default)]
 struct Core {
     session_id: Option<String>,
-    /// The model select's current value, `kind/model`.
+    /// The model select's current value, `instance/model`.
     model: Option<String>,
     /// The session's config selects; the picker reads the model one.
     options: Vec<SessionConfigOption>,
@@ -182,8 +182,6 @@ struct Shared {
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     workspace: PathBuf,
-    /// The agent's display name (its binary), for the backend chip.
-    label: String,
     core: Mutex<Core>,
 }
 
@@ -269,10 +267,6 @@ impl Acp {
         generation: u64,
     ) -> Result<Acp> {
         let (command, args) = command_line();
-        let label = command
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "rhema".to_owned());
         let mut config = AcpAgentConfig::new(command);
         if !args.is_empty() {
             config = config.args(args);
@@ -283,7 +277,6 @@ impl Acp {
             events,
             waker,
             AcpAgent::new(config),
-            label,
             generation,
         )
     }
@@ -296,12 +289,9 @@ impl Acp {
         events: Sender<UiEvent>,
         waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
         transport: T,
-        label: String,
         generation: u64,
     ) -> Result<Acp> {
-        start_body(
-            handle, workspace, events, waker, transport, label, generation,
-        )
+        start_body(handle, workspace, events, waker, transport, generation)
     }
 
     /// Sends a prompt. A negotiated agent steers it into a running turn;
@@ -353,9 +343,8 @@ impl Acp {
         let _ = self.cmds.send(Cmd::NewSession);
     }
 
-    /// Switches the model. The picker's qualified spelling for an ACP
-    /// row is `/<select value>` (the rows carry an empty instance), so
-    /// the prefix strips off here.
+    /// Switches the model with the picker's `instance/model` value. A
+    /// leading slash from older desktop rows is ignored.
     pub fn set_model(&self, qualified: String) {
         let value = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
         let _ = self.cmds.send(Cmd::SetModel(value));
@@ -392,7 +381,6 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     events: Sender<UiEvent>,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
     transport: T,
-    label: String,
     generation: u64,
 ) -> Result<Acp> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
@@ -410,7 +398,6 @@ fn start_body<T: ConnectTo<Client> + 'static>(
         waker: waker.clone(),
         cmds: tx.clone(),
         workspace,
-        label,
         core: Mutex::new(Core::default()),
     });
 
@@ -1127,15 +1114,18 @@ async fn switch_model(
         .await;
     match response {
         Ok(response) => {
-            let thinking = {
+            let (current, thinking) = {
                 let mut core = shared.core();
                 core.options = response.config_options;
-                core.model = Some(value.clone());
-                effort_from_options(&core.options)
+                // The agent can canonicalize a legacy kind/model request to
+                // instance/model. Its returned select is authoritative.
+                core.model = model_value(&core.options);
+                (core.model.clone(), effort_from_options(&core.options))
             };
             shared.emit(UiEvent::ThinkingChanged(thinking));
-            // The picker's qualified spelling for an ACP row.
-            shared.emit(UiEvent::ModelChanged(format!("/{value}")));
+            if let Some(current) = current {
+                shared.emit(UiEvent::ModelChanged(current));
+            }
             emit_backend(shared);
             emit_catalog_rows(shared);
         }
@@ -1202,7 +1192,7 @@ async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
 }
 
 /// The picker's rows, read from the session's model select: the value
-/// is `kind/model`, the name the model's display name, the
+/// is `instance/model`, the name the model's display name, the
 /// description the facts line the TUI's picker shows.
 fn emit_catalog_rows(shared: &Shared) {
     let core = shared.core();
@@ -1224,12 +1214,10 @@ fn emit_catalog_rows(shared: &Shared) {
     let rows: Vec<ModelRow> = select_options(&options)
         .into_iter()
         .map(|option| {
-            let (value, card) = model_card(option);
+            let (value, instance, card) = model_card(option);
             ModelRow {
                 card,
-                // The instance column stays empty: the qualified
-                // spelling of an ACP row is `/<value>`.
-                instance: String::new(),
+                instance,
                 selected: value == current,
             }
         })
@@ -1247,15 +1235,19 @@ fn emit_backend(shared: &Shared) {
             select_options(&select)
                 .into_iter()
                 .find(|option| option.value.0.as_ref() == current)
-                .and_then(|option| model_card(option).1.supports_vision)
+                .and_then(|option| model_card(option).2.supports_vision)
         })
     } else {
         Some(false)
     };
+    let (instance, model) = core.model.as_deref().map_or((None, None), |value| {
+        let (instance, model) = model_parts(value);
+        (instance, Some(model))
+    });
     let info = crate::state::BackendInfo {
         kind: "acp".to_owned(),
-        instance: Some(shared.label.clone()),
-        model: core.model.as_deref().and_then(bare_model),
+        instance,
+        model,
         vision,
     };
     drop(core);
@@ -1277,8 +1269,9 @@ fn select_options(select: &SessionConfigSelect) -> Vec<SessionConfigSelectOption
 /// Builds the picker's card from the agent's option and its Rhema
 /// metadata. Unknown capabilities stay unknown; in particular, a model
 /// without `rs.rhema/vision` is not declared vision-capable.
-fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
+fn model_card(option: SessionConfigSelectOption) -> (String, String, ModelCard) {
     let value = option.value.0.as_ref().to_owned();
+    let (instance, id) = model_parts(&value);
     let meta = option.meta.unwrap_or_default();
     let input_token_limit = meta
         .get("rs.rhema/context_window")
@@ -1300,7 +1293,7 @@ fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
         .get("rs.rhema/vision")
         .and_then(serde_json::Value::as_bool);
     let card = ModelCard {
-        id: value.clone(),
+        id,
         display_name: option.name,
         description: option.description.unwrap_or_default(),
         input_token_limit,
@@ -1312,7 +1305,7 @@ fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
         release_date: None,
         reasoning_levels: Vec::new(),
     };
-    (value, card)
+    (value, instance.unwrap_or_default(), card)
 }
 
 /// The live session id, cloned out.
@@ -1326,7 +1319,7 @@ fn session_path(shared: &Shared) -> Option<PathBuf> {
     session(shared).map(PathBuf::from)
 }
 
-/// The model select's current value, `kind/model`.
+/// The model select's current value, `instance/model`.
 fn model_value(options: &[SessionConfigOption]) -> Option<String> {
     let select = select_of(options, "model")?;
     Some(select.current_value.0.as_ref().to_owned())
@@ -1339,14 +1332,19 @@ fn model_bare(shared: &Shared) -> Option<String> {
 }
 
 pub(crate) fn bare_model(value: &str) -> Option<String> {
+    Some(model_parts(value).1)
+}
+
+/// Splits an ACP model value at its first slash. Later slashes belong to
+/// the model id, as they do for OpenRouter's `vendor/model` ids.
+pub(crate) fn model_parts(value: &str) -> (Option<String>, String) {
     let value = value.strip_prefix('/').unwrap_or(value);
-    Some(
-        value
-            .split_once('/')
-            .map(|(_, model)| model)
-            .unwrap_or(value)
-            .to_owned(),
-    )
+    match value.split_once('/') {
+        Some((instance, model)) if !instance.is_empty() => {
+            (Some(instance.to_owned()), model.to_owned())
+        }
+        _ => (None, value.to_owned()),
+    }
 }
 
 /// The thinking select's current level, for the UI's effort chip.
@@ -1540,8 +1538,7 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             };
             shared.emit(UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
-                // The picker's qualified spelling for an ACP row.
-                shared.emit(UiEvent::ModelChanged(format!("/{current}")));
+                shared.emit(UiEvent::ModelChanged(current));
             }
             emit_backend(shared);
             emit_catalog_rows(shared);
@@ -1978,7 +1975,6 @@ mod tests {
                 waker: Arc::new(Mutex::new(None)),
                 cmds,
                 workspace: PathBuf::new(),
-                label: "mock".to_owned(),
                 core: Mutex::new(Core::default()),
             },
             rx,
@@ -2227,7 +2223,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(Core::default()),
         };
 
@@ -2281,7 +2276,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(core),
         };
 
@@ -2344,7 +2338,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(Core {
                 replay: Some(Vec::new()),
                 ..Core::default()
@@ -2396,7 +2389,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds: cmds.clone(),
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(Core::default()),
         });
         let acp = Acp {
@@ -2425,7 +2417,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds: cmds.clone(),
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(Core {
                 turn_open: true,
                 turn_steered: 2,
@@ -2482,7 +2473,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(core),
         };
         let chunk = || {
@@ -2516,7 +2506,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(core),
         };
         let chunk = || {
@@ -2624,7 +2613,6 @@ mod tests {
             waker: Arc::new(Mutex::new(None)),
             cmds,
             workspace: PathBuf::new(),
-            label: "mock".to_owned(),
             core: Mutex::new(Core::default()),
         };
         shared.emit(UiEvent::Notice("candidate".to_owned(), NoticeKind::Info));
@@ -2650,6 +2638,24 @@ mod tests {
     }
 
     #[test]
+    fn backend_facts_keep_the_session_instance_and_model() {
+        let (shared, rx) = test_shared();
+        shared.core().model = Some("glm-coding-plan/glm-5.3-flash".to_owned());
+
+        emit_backend(&shared);
+
+        let Ok(UiEvent::BackendReady(info)) = rx.try_recv() else {
+            panic!("the backend facts were not emitted");
+        };
+        assert_eq!(info.instance.as_deref(), Some("glm-coding-plan"));
+        assert_eq!(info.model.as_deref(), Some("glm-5.3-flash"));
+        assert_eq!(
+            info.qualified_model().as_deref(),
+            Some("glm-coding-plan/glm-5.3-flash")
+        );
+    }
+
+    #[test]
     fn model_cards_read_capability_and_price_metadata() {
         let option = SessionConfigSelectOption::new("mock/vision", "Mock Vision").meta(
             serde_json::Map::from_iter([
@@ -2668,13 +2674,15 @@ mod tests {
                 ),
             ]),
         );
-        let (value, card) = model_card(option);
+        let (value, instance, card) = model_card(option);
         assert_eq!(value, "mock/vision");
+        assert_eq!(instance, "mock");
+        assert_eq!(card.id, "vision");
         assert_eq!(card.input_token_limit, Some(128_000));
         assert_eq!(card.supports_vision, Some(true));
         assert_eq!(card.pricing.map(|price| price.output_per_mtok), Some(5.0));
 
-        let (_, plain) = model_card(SessionConfigSelectOption::new("mock/plain", "Plain"));
+        let (_, _, plain) = model_card(SessionConfigSelectOption::new("mock/plain", "Plain"));
         assert_eq!(plain.supports_vision, None);
     }
 
@@ -2719,16 +2727,9 @@ mod tests {
             vec![(true, "hi".to_owned()), (false, "hello agent".to_owned())],
             status,
         );
-        let acp = Acp::start_with_transport(
-            &rt,
-            workspace.to_path_buf(),
-            events,
-            waker,
-            _client_end,
-            "mock".to_owned(),
-            0,
-        )
-        .expect("the mock agent handshakes");
+        let acp =
+            Acp::start_with_transport(&rt, workspace.to_path_buf(), events, waker, _client_end, 0)
+                .expect("the mock agent handshakes");
         (acp, rx)
     }
 
@@ -3115,7 +3116,6 @@ mod tests {
             events,
             Arc::new(Mutex::new(None)),
             client_end,
-            "mock".to_owned(),
             0,
         )
         .expect("the mock agent handshakes");
@@ -3327,7 +3327,6 @@ mod tests {
             events,
             Arc::new(Mutex::new(None)),
             client_end,
-            "plain".to_owned(),
             0,
         )
         .expect("a baseline agent needs no Rhema extension to handshake");

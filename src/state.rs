@@ -235,6 +235,18 @@ pub struct ModelRow {
     pub selected: bool,
 }
 
+impl ModelRow {
+    /// The value sent back to the agent when this row is picked. Baseline
+    /// ACP agents may advertise bare model ids, which stay bare.
+    pub fn qualified(&self) -> String {
+        if self.instance.is_empty() {
+            self.card.id.clone()
+        } else {
+            format!("{}/{}", self.instance, self.card.id)
+        }
+    }
+}
+
 /// The catalog fetch's state.
 #[derive(Debug, Clone)]
 pub enum CatalogState {
@@ -592,16 +604,27 @@ pub struct BackendInfo {
     pub vision: Option<bool>,
 }
 
+impl BackendInfo {
+    /// The model as the footer and picker spell it. An empty instance is
+    /// treated as absent so baseline ACP values never gain a leading slash.
+    pub fn qualified_model(&self) -> Option<String> {
+        let model = self.model.as_deref().filter(|model| !model.is_empty())?;
+        match self
+            .instance
+            .as_deref()
+            .filter(|instance| !instance.is_empty())
+        {
+            Some(instance) => Some(format!("{instance}/{model}")),
+            None => Some(model.to_owned()),
+        }
+    }
+}
+
 impl App {
     /// The model as the picker spells it: `instance/model-id`, the
     /// instance the backend serves over the model id.
     pub fn model_qualified(&self) -> Option<String> {
-        let backend = self.backend.as_ref()?;
-        let model = backend.model.as_deref().filter(|m| !m.is_empty())?;
-        match &backend.instance {
-            Some(instance) => Some(format!("{instance}/{model}")),
-            None => Some(model.to_owned()),
-        }
+        self.backend.as_ref().and_then(BackendInfo::qualified_model)
     }
 
     /// Whether the foreground turn or an accepted prompt still owns the

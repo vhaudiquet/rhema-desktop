@@ -612,8 +612,7 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -> El {
-    let id = model.card.id.clone();
-    let instance = model.instance.clone();
+    let qualified = model.qualified();
     let context = model
         .card
         .input_token_limit
@@ -652,8 +651,10 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
                 });
                 return;
             }
-            let qualified = format!("{instance}/{id}");
-            if s.cmds.send(crate::state::Cmd::SetModel(qualified)).is_err() {
+            if s.cmds
+                .send(crate::state::Cmd::SetModel(qualified.clone()))
+                .is_err()
+            {
                 s.notices.push(crate::state::Notice {
                     text: "The agent connection is closed.".to_owned(),
                     kind: crate::state::NoticeKind::Error,
