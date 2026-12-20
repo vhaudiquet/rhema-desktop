@@ -19,8 +19,8 @@
 //! (src/agent.rs, the `embedded` feature) serves when
 //! `RHEMA_DESKTOP_ACP=0` asks for it and takes over with a notice
 //! when the subprocess cannot be started or does not speak v2 (a
-//! rhema built without the `acp-v2` feature rejects `--protocol v2`);
-//! a build without the feature reports the failure instead.
+//! rhema older than 0.6.5 rejects `--protocol v2`); a build without
+//! the embedded agent reports the failure instead.
 //!
 //! Approvals ride the wire: the agent's `session/request_permission`
 //! is forwarded to the UI as the same approval card the embedded gate
