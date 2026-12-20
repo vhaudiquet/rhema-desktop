@@ -31,10 +31,21 @@ pub enum Row {
     Tool(ToolRow),
     /// A dim notice: resumed history, compaction, retries.
     Meta(String),
+    /// A live background job or subagent card from the agent.
+    Automatic(String),
     /// A turn failed.
     TurnError(String),
     /// A gated call the user answered (the decision's record).
     ApprovalDone { command: String, approved: bool },
+}
+
+/// A prompt accepted behind the foreground turn. Its bubble stays out
+/// of the transcript until the agent actually starts this prompt, so a
+/// queued message cannot jump ahead of the answer before it.
+#[derive(Debug, Clone)]
+pub struct QueuedPrompt {
+    pub prompt: String,
+    pub sent: Vec<SentImage>,
 }
 
 /// One tool call's display row.
@@ -64,12 +75,11 @@ impl ToolRow {
     /// The display form of the arguments: `bash` reads as its command,
     /// everything else as pretty JSON.
     pub fn pretty_args(&self) -> String {
-        if self.name == "bash" {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&self.args) {
-                if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
-                    return cmd.to_owned();
-                }
-            }
+        if self.name == "bash"
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&self.args)
+            && let Some(cmd) = v.get("command").and_then(|c| c.as_str())
+        {
+            return cmd.to_owned();
         }
         serde_json::from_str::<serde_json::Value>(&self.args)
             .ok()
@@ -239,6 +249,8 @@ pub struct SettingsUi {
     pub section: SettingsSection,
     /// The add-provider form, when open.
     pub add: Option<AddProvider>,
+    /// The MCP server form, when open.
+    pub mcp_add: Option<AddMcpServer>,
     /// The message-font picker, when open. Its filter text lives in
     /// `font_filter`, read fresh each frame so typing narrows the list.
     pub font_picker: bool,
@@ -258,6 +270,7 @@ impl Default for SettingsUi {
         Self {
             section: SettingsSection::Providers,
             add: None,
+            mcp_add: None,
             font_picker: false,
             font_filter: rune::TextEdit::default(),
             size_field: NumberFieldState::default(),
@@ -273,6 +286,7 @@ pub enum SettingsSection {
     #[default]
     Providers,
     Models,
+    Mcp,
     Appearance,
     About,
 }
@@ -281,6 +295,7 @@ impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
         SettingsSection::Providers,
         SettingsSection::Models,
+        SettingsSection::Mcp,
         SettingsSection::Appearance,
         SettingsSection::About,
     ];
@@ -289,6 +304,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Providers => "Providers",
             SettingsSection::Models => "Models",
+            SettingsSection::Mcp => "MCP",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::About => "About",
         }
@@ -323,6 +339,28 @@ impl AddProvider {
             error: None,
         }
     }
+}
+
+/// The add-MCP-server form. Transport 0 is stdio, 1 is HTTP.
+#[derive(Debug, Clone, Default)]
+pub struct AddMcpServer {
+    pub name: TextEdit,
+    pub description: TextEdit,
+    pub transport: usize,
+    pub command: TextEdit,
+    pub url: TextEdit,
+    pub env: TextEdit,
+    pub headers: TextEdit,
+    pub error: Option<String>,
+}
+
+/// The MCP page's agent-owned snapshot and its pending form.
+#[derive(Debug, Clone, Default)]
+pub struct McpUi {
+    pub snapshot: Option<crate::mcp::Snapshot>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub remove: Option<String>,
 }
 
 /// How a provider kind is reached, the add dialog's filter chips.
@@ -464,7 +502,11 @@ pub struct App {
     pub cfg: Cfg,
     /// The resolved backend's UI facts.
     pub backend: Option<BackendInfo>,
+    /// Events from older ACP connections are discarded after a restart.
+    pub backend_generation: u64,
     pub catalog: CatalogState,
+    /// The MCP settings the live agent reports.
+    pub mcp: McpUi,
     /// The provider build failed or the worker noticed something.
     pub notices: Vec<Notice>,
 
@@ -472,6 +514,10 @@ pub struct App {
     pub rows: Vec<Row>,
     pub live: Option<LiveTurn>,
     pub running: bool,
+    /// The first prompt was sent and its Running update is still due.
+    pub awaiting_turn: bool,
+    /// Accepted prompts whose bubbles wait for their own Running update.
+    pub queued: Vec<QueuedPrompt>,
     /// Whether a turn may be cancelled (the worker owns the flag).
     pub cancel: Option<Arc<AtomicBool>>,
     pub thinking: ThinkingEffort,
@@ -534,6 +580,12 @@ impl App {
         }
     }
 
+    /// Whether the foreground turn or an accepted prompt still owns the
+    /// composer. Queued prompts count even between two Running updates.
+    pub fn turn_pending(&self) -> bool {
+        self.running || self.awaiting_turn || !self.queued.is_empty()
+    }
+
     /// Whether the model takes image blocks. Unknown counts as yes;
     /// the provider errors on the turn if it really cannot.
     pub fn vision_enabled(&self) -> bool {
@@ -560,6 +612,8 @@ pub enum Cmd {
     SetModel(String),
     /// The catalog fetch.
     FetchCatalog,
+    /// Read or change the live session's MCP settings.
+    Mcp(crate::mcp::Command),
     /// An instance was added/removed/activated: rebuild the backend.
     RebuildBackend,
     /// A command approved for the rest of the session.
@@ -571,8 +625,17 @@ pub enum Cmd {
 #[derive(Clone)]
 #[allow(dead_code)]
 pub enum UiEvent {
-    /// A turn began.
+    /// A user prompt's turn began. Repeated Running snapshots are idempotent.
     TurnStart,
+    /// A job or subagent notification started a turn without a user bubble.
+    AutomaticTurnStart,
+    /// The session's thinking effort changed.
+    ThinkingChanged(ThinkingEffort),
+    /// The agent refused one accepted prompt, not the foreground turn.
+    PromptFailed {
+        prompt: String,
+        error: String,
+    },
     StepStart {
         iteration: u32,
     },
@@ -616,6 +679,12 @@ pub enum UiEvent {
     StepEnd {
         usage: Usage,
     },
+    /// An automatic turn finished; any user prompt remains queued.
+    AutomaticTurnDone {
+        ok: bool,
+        error: Option<String>,
+        cost: f64,
+    },
     /// The turn finished: the full reply, the session's cost so far.
     TurnDone {
         ok: bool,
@@ -632,8 +701,24 @@ pub enum UiEvent {
     ModelChanged(String),
     /// The catalog fetch failed.
     CatalogFailed(String),
+    /// The live session's MCP settings and the action that produced them.
+    Mcp {
+        snapshot: crate::mcp::Snapshot,
+        action: crate::mcp::Action,
+    },
+    /// An MCP settings request failed.
+    McpFailed {
+        error: String,
+        action: crate::mcp::Action,
+    },
     /// A worker-side notice.
     Notice(String, NoticeKind),
+    /// A live automatic job or subagent card.
+    Automatic(String),
+    /// Select the connection generation whose events the UI accepts.
+    BackendGeneration(u64),
+    /// An event tagged with its ACP connection generation.
+    ScopedBackendEvent(u64, Box<UiEvent>),
     /// The backend (re)built, or failed to.
     BackendReady(BackendInfo),
     BackendFailed(String),
@@ -657,15 +742,15 @@ pub enum UiEvent {
 
 /// The waker helper: wakes the UI thread when events land.
 pub fn wake(waker: &Arc<Mutex<Option<rune::runtime::Waker>>>) {
-    if let Ok(guard) = waker.lock() {
-        if let Some(wake) = guard.as_ref() {
-            wake();
-        }
+    if let Ok(guard) = waker.lock()
+        && let Some(wake) = guard.as_ref()
+    {
+        wake();
     }
 }
 
 /// The per-id tool-row lookup helper the poll uses.
-pub fn tool_row_mut<'a>(rows: &'a mut Vec<Row>, id: &str) -> Option<&'a mut ToolRow> {
+pub fn tool_row_mut<'a>(rows: &'a mut [Row], id: &str) -> Option<&'a mut ToolRow> {
     rows.iter_mut().rev().find_map(|row| match row {
         Row::Tool(tool) if tool.id == id => Some(tool),
         _ => None,

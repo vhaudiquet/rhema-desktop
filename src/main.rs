@@ -8,6 +8,7 @@ mod agent;
 mod config;
 mod icons;
 mod intents;
+mod mcp;
 mod palette;
 mod settings;
 mod state;
@@ -23,7 +24,7 @@ use std::sync::Mutex;
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
 use state::{
-    App, CatalogState, Cmd, LivePhase, LiveTurn, Notice, NoticeKind, Row, ToolRow, UiEvent,
+    App, CatalogState, Cmd, LivePhase, LiveTurn, McpUi, Notice, NoticeKind, Row, ToolRow, UiEvent,
 };
 
 fn main() {
@@ -83,11 +84,15 @@ fn main() {
         test_prompt,
         cfg: cfg.clone(),
         backend: None,
+        backend_generation: 0,
         catalog: CatalogState::Idle,
+        mcp: McpUi::default(),
         notices: Vec::new(),
         rows: Vec::new(),
         live: None,
         running: false,
+        awaiting_turn: false,
+        queued: Vec::new(),
         cancel: None,
         thinking: cfg.profile().thinking_effort(),
         cost: 0.0,
@@ -158,7 +163,7 @@ fn main() {
             let raw_command = "git -C /tmp/rune rev-parse HEAD; echo ===; curl -s https://crates.io/api/v1/crates/rhema-core | jq -r '.versions[0].version'".to_owned();
             s.rows = vec![
                 Row::Meta("resumed · 6 messages · 1 turn".into()),
-                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: format!("{raw_command}"), output: String::new(), output_lines: 0, exit: Some(0), error: false, running: false, expanded: false }),
+                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: raw_command.to_string(), output: String::new(), output_lines: 0, exit: Some(0), error: false, running: false, expanded: false }),
                 Row::Assistant { text: "Empty workspace, so I'm building from scratch. Let me explore the sibling projects to understand what \"Rhema\" looks like and what frameworks are available.".into(), streaming: false },
             ];
         }),
@@ -171,11 +176,9 @@ fn main() {
                 if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
                     .into_iter()
                     .next()
+                    && let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
                 {
-                    if let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
-                    {
-                        s.rows = crate::transcript::rows_from_history(&session);
-                    }
+                    s.rows = crate::transcript::rows_from_history(&session);
                 }
             }
             #[cfg(not(feature = "embedded"))]
@@ -262,6 +265,49 @@ fn main() {
                 command: "cargo test -p parser -- --ignored".into(),
                 answer: tx,
             });
+        }),
+        ("settings-mcp", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Mcp;
+            s.mcp.snapshot = Some(crate::mcp::Snapshot {
+                servers: std::collections::BTreeMap::from_iter([
+                    (
+                        "jira".to_owned(),
+                        crate::mcp::ServerEntry {
+                            description: "Read and update Jira issues".to_owned(),
+                            command: Some(vec![
+                                "npx".to_owned(),
+                                "-y".to_owned(),
+                                "jira-mcp".to_owned(),
+                            ]),
+                            env: std::collections::BTreeMap::from_iter([(
+                                "JIRA_TOKEN".to_owned(),
+                                "secret".to_owned(),
+                            )]),
+                            ..crate::mcp::ServerEntry::default()
+                        },
+                    ),
+                    (
+                        "docs".to_owned(),
+                        crate::mcp::ServerEntry {
+                            description: "Search the product documentation".to_owned(),
+                            url: Some("https://docs.example.com/mcp".to_owned()),
+                            ..crate::mcp::ServerEntry::default()
+                        },
+                    ),
+                ]),
+                disabled: std::collections::BTreeSet::from_iter(["docs".to_owned()]),
+                notices: Vec::new(),
+                prompt: Some("MCP servers installed".to_owned()),
+            });
+        }),
+        ("mcp-form", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Mcp;
+            s.mcp.snapshot = Some(crate::mcp::Snapshot::default());
+            s.settings.mcp_add = Some(crate::state::AddMcpServer::default());
         }),
         ("add-provider", |s: &mut App| {
             demo_rows(s);
@@ -467,7 +513,18 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
 fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(event) = s.events.try_recv() {
-        apply_event(s, event);
+        match event {
+            UiEvent::BackendGeneration(generation) => {
+                s.backend_generation = generation;
+            }
+            UiEvent::ScopedBackendEvent(generation, event)
+                if generation == s.backend_generation =>
+            {
+                apply_event(s, *event);
+            }
+            UiEvent::ScopedBackendEvent(_, _) => {}
+            event => apply_event(s, event),
+        }
         changed = true;
     }
     // The composer takes focus once, so the window opens ready to type.
@@ -477,7 +534,9 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     }
     // The test hook fires on the UI thread, through the same submit the
     // composer presses.
-    if let Some(prompt) = s.test_prompt.take() {
+    if s.backend.is_some()
+        && let Some(prompt) = s.test_prompt.take()
+    {
         crate::view::submit_text(s, prompt);
     }
     // The window title reads like the TUI's terminal title: mark, then
@@ -491,18 +550,75 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+fn begin_turn(s: &mut App, automatic: bool) {
+    // Running is a state snapshot as well as an edge. A repeated one
+    // must not close the live row or reset its spinner.
+    if s.running {
+        return;
+    }
+    if !automatic {
+        reveal_user_bubble(&mut s.rows, &mut s.awaiting_turn, &mut s.queued);
+    }
+    if s.live.is_some() {
+        s.running = true;
+        return;
+    }
+    s.live = Some(LiveTurn {
+        started_ms: now_ms(),
+        phase: LivePhase::Thinking,
+        ..LiveTurn::default()
+    });
+    s.running = true;
+}
+
+/// Reveals only the bubble whose own Running update arrived. Later
+/// prompts stay queued until their turns, after the preceding answer.
+fn reveal_user_bubble(
+    rows: &mut Vec<Row>,
+    awaiting_turn: &mut bool,
+    queued: &mut Vec<state::QueuedPrompt>,
+) {
+    if *awaiting_turn {
+        // The first prompt's bubble was drawn at submit time.
+        *awaiting_turn = false;
+    } else if !queued.is_empty() {
+        let next = queued.remove(0);
+        rows.push(Row::User {
+            text: next.prompt,
+            images: next.sent,
+        });
+    }
+}
+
+fn finish_turn(s: &mut App, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
+    s.running = false;
+    s.cancel = None;
+    if let Some(live) = s.live.take() {
+        finish_live_text(s, live);
+    }
+    if !automatic {
+        s.awaiting_turn = false;
+    }
+    s.cost = cost;
+    if let Some(err) = error {
+        s.rows.push(Row::TurnError(err));
+    }
+}
+
 fn apply_event(s: &mut App, event: UiEvent) {
     match event {
-        UiEvent::TurnStart => {
-            if let Some(live) = s.live.take() {
-                finish_live_text(s, live);
+        UiEvent::TurnStart => begin_turn(s, false),
+        UiEvent::AutomaticTurnStart => begin_turn(s, true),
+        UiEvent::PromptFailed { prompt, error } => {
+            if let Some(index) = s.queued.iter().position(|queued| queued.prompt == prompt) {
+                s.queued.remove(index);
+            } else if s.awaiting_turn
+                && matches!(s.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
+            {
+                s.awaiting_turn = false;
+                s.rows.pop();
             }
-            s.live = Some(LiveTurn {
-                started_ms: now_ms(),
-                phase: LivePhase::Thinking,
-                ..LiveTurn::default()
-            });
-            s.running = true;
+            s.rows.push(Row::TurnError(error));
         }
         UiEvent::StepStart { iteration: _ } => {
             if let Some(live) = s.live.as_mut() {
@@ -525,33 +641,46 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 live.thinking_tail = tail.chars().rev().collect();
             }
         }
-        UiEvent::TextDelta(text) => {
-            if let Some(live) = s.live.as_mut() {
-                live.text.push_str(&text);
-            }
-        }
+        UiEvent::TextDelta(text) => push_text_delta(&mut s.rows, &mut s.live, text),
         UiEvent::ToolCallStart { id, name } => {
-            if let Some(mut live) = s.live.take() {
-                finish_live_text(s, std::mem::take(&mut live));
-                s.live = Some(live);
+            // A permission request repeats the call's pending update.
+            // Upsert by id so the approval card never adds a second row.
+            let known = s
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Tool(tool) if tool.id == id));
+            if !known {
+                if let Some(mut live) = s.live.take() {
+                    finish_live_text(s, std::mem::take(&mut live));
+                    s.live = Some(live);
+                }
+                s.rows.push(Row::Tool(ToolRow {
+                    id: id.clone(),
+                    name: name.clone(),
+                    args: String::new(),
+                    output: String::new(),
+                    output_lines: 0,
+                    exit: None,
+                    error: false,
+                    running: true,
+                    expanded: false,
+                }));
+            } else if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                // The permission subject carries no name. Keep the name
+                // the call's own pending update supplied.
+                if name != "tool" && !name.trim().is_empty() {
+                    tool.name = name;
+                }
+                tool.running = true;
             }
-            s.rows.push(Row::Tool(ToolRow {
-                id,
-                name,
-                args: String::new(),
-                output: String::new(),
-                output_lines: 0,
-                exit: None,
-                error: false,
-                running: true,
-                expanded: false,
-            }));
             if let Some(live) = s.live.as_mut() {
                 live.phase = LivePhase::Running;
             }
         }
         UiEvent::ToolCallName { id, name } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            if !name.trim().is_empty()
+                && let Some(tool) = state::tool_row_mut(&mut s.rows, &id)
+            {
                 tool.name = name;
             }
         }
@@ -617,17 +746,16 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 s.live = Some(live);
             }
         }
-        UiEvent::TurnDone { ok, error, cost } => {
-            s.running = false;
-            s.cancel = None;
-            if let Some(live) = s.live.take() {
-                finish_live_text(s, live);
-            }
-            s.cost = cost;
-            match error {
-                Some(err) => s.rows.push(Row::TurnError(err)),
-                None if ok => {}
-                None => {}
+        UiEvent::TurnDone { ok, error, cost } => finish_turn(s, ok, error, cost, false),
+        UiEvent::AutomaticTurnDone { ok, error, cost } => {
+            finish_turn(s, ok, error, cost, true);
+        }
+        UiEvent::BackendGeneration(generation) => {
+            s.backend_generation = generation;
+        }
+        UiEvent::ScopedBackendEvent(generation, event) => {
+            if generation == s.backend_generation {
+                apply_event(s, *event);
             }
         }
         UiEvent::Catalog(rows) => {
@@ -636,12 +764,37 @@ fn apply_event(s: &mut App, event: UiEvent) {
         UiEvent::CatalogFailed(err) => {
             s.catalog = CatalogState::Failed(err);
         }
+        UiEvent::Mcp { snapshot, action } => {
+            s.mcp.snapshot = Some(snapshot);
+            s.mcp.loading = false;
+            s.mcp.error = None;
+            if action == crate::mcp::Action::Put {
+                s.settings.mcp_add = None;
+            }
+            if action == crate::mcp::Action::Remove {
+                s.mcp.remove = None;
+            }
+        }
+        UiEvent::McpFailed { error, action } => {
+            s.mcp.loading = false;
+            if action == crate::mcp::Action::Put
+                && let Some(add) = s.settings.mcp_add.as_mut()
+            {
+                add.error = Some(error);
+            } else {
+                s.mcp.error = Some(error.clone());
+                s.notices.push(Notice {
+                    text: error,
+                    kind: NoticeKind::Error,
+                });
+            }
+        }
         UiEvent::ModelChanged(qualified) => {
             // The backend stores the bare model id; the instance is
             // already its own field.
-            let bare = qualified.rsplit('/').next().unwrap_or(&qualified);
+            let bare = crate::acp::bare_model(&qualified).unwrap_or_else(|| qualified.clone());
             if let Some(backend) = s.backend.as_mut() {
-                backend.model = Some(bare.to_owned());
+                backend.model = Some(bare);
             }
             if let CatalogState::Ready(rows) = &mut s.catalog {
                 for row in rows {
@@ -649,6 +802,21 @@ fn apply_event(s: &mut App, event: UiEvent) {
                 }
             }
             s.picker.open = false;
+        }
+        UiEvent::ThinkingChanged(thinking) => {
+            s.thinking = thinking;
+        }
+        UiEvent::Automatic(text) => {
+            if let Some(live) = s.live.as_mut() {
+                let pending = std::mem::take(&mut live.text);
+                if !pending.trim().is_empty() {
+                    s.rows.push(Row::Assistant {
+                        text: pending,
+                        streaming: false,
+                    });
+                }
+            }
+            s.rows.push(Row::Automatic(text));
         }
         UiEvent::Notice(text, kind) => {
             s.notices.push(Notice {
@@ -684,6 +852,13 @@ fn apply_event(s: &mut App, event: UiEvent) {
         }
         UiEvent::BackendFailed(err) => {
             s.backend = None;
+            if let Some(live) = s.live.take() {
+                finish_live_text(s, live);
+            }
+            s.running = false;
+            s.awaiting_turn = false;
+            s.queued.clear();
+            s.cancel = None;
             s.notices.push(Notice {
                 text: err.clone(),
                 kind: NoticeKind::Error,
@@ -699,18 +874,24 @@ fn apply_event(s: &mut App, event: UiEvent) {
             thinking,
         } => {
             s.rows = rows;
+            s.mcp.snapshot = None;
+            if s.settings_open && s.settings.section == state::SettingsSection::Mcp {
+                crate::settings::send_mcp(s, crate::mcp::Command::List);
+            }
             crate::view::hydrate_previews(s);
             s.live = None;
             s.running = false;
+            s.awaiting_turn = false;
+            s.queued.clear();
             s.loading_session = false;
             s.cost = cost;
             s.last_usage = usage;
             s.checkpoint = checkpoint;
             s.thinking = thinking;
-            if let Some(model) = model {
-                if let Some(backend) = s.backend.as_mut() {
-                    backend.model = Some(model);
-                }
+            if let Some(model) = model
+                && let Some(backend) = s.backend.as_mut()
+            {
+                backend.model = Some(model);
             }
         }
         UiEvent::Sessions(rows) => {
@@ -719,6 +900,27 @@ fn apply_event(s: &mut App, event: UiEvent) {
         UiEvent::Approval { command, answer } => {
             s.pending_approval = Some(state::PendingApproval { command, answer });
         }
+    }
+}
+
+/// Appends a text chunk to the live turn, or to a standalone assistant
+/// row when the agent answers outside a Running/Idle pair (a slash
+/// command, for example). Adjacent chunks must never disappear or
+/// each become a separate row.
+fn push_text_delta(rows: &mut Vec<Row>, live: &mut Option<LiveTurn>, text: String) {
+    if let Some(live) = live.as_mut() {
+        live.text.push_str(&text);
+    } else if let Some(Row::Assistant {
+        text: previous,
+        streaming: false,
+    }) = rows.last_mut()
+    {
+        previous.push_str(&text);
+    } else {
+        rows.push(Row::Assistant {
+            text,
+            streaming: false,
+        });
     }
 }
 
@@ -749,11 +951,11 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             }
             true
         }
-        Key::Escape if s.running => {
+        Key::Escape if s.turn_pending() => {
             if let Some(cancel) = s.cancel.clone() {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            s.cmds.send(Cmd::Cancel).ok();
+            crate::view::cancel(s);
             true
         }
         Key::Command('n') => {
@@ -772,5 +974,55 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_bubbles_follow_the_answer_before_them() {
+        let mut rows = vec![Row::User {
+            text: "first".to_owned(),
+            images: Vec::new(),
+        }];
+        let mut awaiting = true;
+        let mut queued = vec![state::QueuedPrompt {
+            prompt: "second".to_owned(),
+            sent: Vec::new(),
+        }];
+
+        reveal_user_bubble(&mut rows, &mut awaiting, &mut queued);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(rows.len(), 1);
+        rows.push(Row::Assistant {
+            text: "first answer".to_owned(),
+            streaming: false,
+        });
+        reveal_user_bubble(&mut rows, &mut awaiting, &mut queued);
+
+        assert!(queued.is_empty());
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                Row::User { text: first, .. },
+                Row::Assistant { text: answer, .. },
+                Row::User { text: second, .. }
+            ] if first == "first" && answer == "first answer" && second == "second"
+        ));
+    }
+
+    #[test]
+    fn standalone_text_chunks_form_one_assistant_row() {
+        let mut rows = Vec::new();
+        let mut live = None;
+        push_text_delta(&mut rows, &mut live, "Reasoning is now".to_owned());
+        push_text_delta(&mut rows, &mut live, " medium.".to_owned());
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(
+            &rows[0],
+            Row::Assistant { text, streaming: false } if text == "Reasoning is now medium."
+        ));
     }
 }

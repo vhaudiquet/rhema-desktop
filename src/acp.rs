@@ -32,7 +32,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -42,14 +42,14 @@ use agent_client_protocol::v2::ConnectionTo;
 use agent_client_protocol::v2::schema::{
     AbsolutePath, AuthStatusRequest, AuthStatusResponse, CancelSessionNotification, ContentBlock,
     ImageContent, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, NewSessionRequest, NewSessionResponse, PermissionOptionId, PromptRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    RequestPermissionSubject, ResumeSessionRequest, ResumeSessionResponse,
-    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOptions,
-    SessionConfigValueId, SessionId, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StateUpdate, StopReason, TextContent, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice, NoticeSeverity,
+    PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
+    ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate, StopReason,
+    TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, ConnectTo, Error as AcpError};
 use anyhow::Result;
@@ -99,6 +99,7 @@ enum Cmd {
     SetModel(String),
     Catalog,
     List,
+    Mcp(crate::mcp::Command),
     Shutdown,
 }
 
@@ -115,15 +116,46 @@ struct Core {
     /// Rows a `session/resume` replay accumulates, sent once the
     /// response lands (it carries the selects).
     replay: Option<Vec<Row>>,
+    /// The session those buffered notifications belong to. Updates from
+    /// the previously displayed session are discarded during the swap.
+    replay_session: Option<String>,
     /// The last cost the agent reported, cumulative for the session.
     cost: f64,
+    /// Whether Running opened a turn that Idle still needs to close.
+    turn_open: bool,
+    /// Whether that open turn came from a job or subagent notification.
+    turn_automatic: bool,
+    /// MCP requests are concurrent; only the newest response may render.
+    mcp_next_id: u64,
+    mcp_applied_id: u64,
+}
+
+/// Candidate connections buffer their events until the worker accepts
+/// them. Retiring a connection closes this gate before its shutdown.
+struct Gate {
+    active: bool,
+    pending: Vec<UiEvent>,
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            active: true,
+            pending: Vec::new(),
+        }
+    }
 }
 
 /// Everything the handlers share: the UI feed and the mutable core.
 struct Shared {
     /// Whether a turn is live, the Running/Idle pair's mirror. The
     /// worker reads it to gate the actions that refuse mid-turn.
-    busy: AtomicBool,
+    busy: Arc<AtomicBool>,
+    /// Accepted prompts not yet closed, including parked prompts.
+    accepted: AtomicUsize,
+    /// Zero means an unscoped test or embedded-era connection.
+    generation: u64,
+    gate: Mutex<Gate>,
     events: Sender<UiEvent>,
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
@@ -139,12 +171,49 @@ impl Shared {
     }
 
     fn emit(&self, event: UiEvent) {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !gate.active {
+            gate.pending.push(event);
+            return;
+        }
+        drop(gate);
+        self.send(event);
+    }
+
+    fn send(&self, event: UiEvent) {
         // Unbounded send: cannot block, cannot fail while the UI lives.
+        let event = if self.generation == 0 {
+            event
+        } else {
+            UiEvent::ScopedBackendEvent(self.generation, Box::new(event))
+        };
         let _ = self.events.send(event);
         wake(&self.waker);
     }
 
+    fn activate(&self) {
+        let pending = {
+            let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.active = true;
+            std::mem::take(&mut gate.pending)
+        };
+        for event in pending {
+            self.send(event);
+        }
+    }
+
+    fn retire(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.active = false;
+        gate.pending.clear();
+        drop(gate);
+        self.accepted.store(0, Ordering::Relaxed);
+        self.busy.store(false, Ordering::Relaxed);
+    }
+
     fn fail(&self, message: String) {
+        self.accepted.store(0, Ordering::Relaxed);
+        self.busy.store(false, Ordering::Relaxed);
         self.emit(UiEvent::BackendFailed(message));
     }
 }
@@ -153,6 +222,7 @@ impl Shared {
 pub struct Acp {
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     pub busy: Arc<AtomicBool>,
+    shared: Arc<Shared>,
 }
 
 impl Acp {
@@ -162,11 +232,13 @@ impl Acp {
     /// [`HANDSHAKE_TIMEOUT`]; a failure before the session came up is
     /// the `Err` the worker falls back from.
     #[allow(clippy::too_many_lines)]
-    pub fn start(
+    /// Starts a candidate whose events stay buffered until `activate`.
+    pub fn start_generated(
         handle: &tokio::runtime::Handle,
         workspace: PathBuf,
         events: Sender<UiEvent>,
         waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+        generation: u64,
     ) -> Result<Acp> {
         let (command, args) = command_line();
         let label = command
@@ -184,6 +256,7 @@ impl Acp {
             waker,
             AcpAgent::new(config),
             label,
+            generation,
         )
     }
 
@@ -196,19 +269,42 @@ impl Acp {
         waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
         transport: T,
         label: String,
+        generation: u64,
     ) -> Result<Acp> {
-        start_body(handle, workspace, events, waker, transport, label)
+        start_body(
+            handle, workspace, events, waker, transport, label, generation,
+        )
     }
 
     /// Sends a prompt. The agent parks it behind a running turn; the
-    /// UI already drew the bubble, the stream brackets the turn.
+    /// UI holds its bubble until this prompt's own Running update.
     pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
-        let _ = self.cmds.send(Cmd::Submit { prompt, images });
+        // Mark the turn before queuing it. The worker can otherwise
+        // process a resume immediately after this call, before the
+        // connection task handles the prompt and sees a Running update.
+        self.shared.accepted.fetch_add(1, Ordering::Relaxed);
+        self.busy.store(true, Ordering::Relaxed);
+        if self.cmds.send(Cmd::Submit { prompt, images }).is_err() {
+            self.shared.accepted.store(0, Ordering::Relaxed);
+            self.busy.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Cancels the running turn; prompts parked behind it are
     /// dropped, the agent's queue discipline.
     pub fn cancel(&self) {
+        // The UI drops every parked bubble on Cancel. Keep only the
+        // foreground acceptance in the worker's count; a prompt caught
+        // before Running raises the count again when its cancelled
+        // Running/Idle pair arrives.
+        let (open, automatic) = {
+            let core = self.shared.core();
+            (core.turn_open, core.turn_automatic)
+        };
+        self.shared
+            .accepted
+            .store(usize::from(open && !automatic), Ordering::Relaxed);
+        self.busy.store(open, Ordering::Relaxed);
         let _ = self.cmds.send(Cmd::Cancel);
     }
 
@@ -231,6 +327,11 @@ impl Acp {
         let _ = self.cmds.send(Cmd::SetModel(value));
     }
 
+    /// Reads or changes the live session's MCP settings.
+    pub fn mcp(&self, command: crate::mcp::Command) {
+        let _ = self.cmds.send(Cmd::Mcp(command));
+    }
+
     /// Re-emits the picker rows from the session's model select.
     pub fn catalog(&self) {
         let _ = self.cmds.send(Cmd::Catalog);
@@ -238,7 +339,14 @@ impl Acp {
 
     /// Ends the connection; the agent process is shut down with it.
     pub fn shutdown(&self) {
+        self.shared.retire();
         let _ = self.cmds.send(Cmd::Shutdown);
+    }
+
+    /// Publishes a successfully handshaken candidate and its buffered
+    /// backend, catalog, session, and session-list events.
+    pub fn activate(&self) {
+        self.shared.activate();
     }
 }
 
@@ -251,12 +359,19 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
     transport: T,
     label: String,
+    generation: u64,
 ) -> Result<Acp> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let busy = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let shared = Arc::new(Shared {
-        busy: AtomicBool::new(false),
+        busy: busy.clone(),
+        accepted: AtomicUsize::new(0),
+        generation,
+        gate: Mutex::new(Gate {
+            active: false,
+            pending: Vec::new(),
+        }),
         events: events.clone(),
         waker: waker.clone(),
         cmds: tx.clone(),
@@ -269,7 +384,7 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     // runtime; nothing joins it. A death after the handshake reports
     // through the same feed.
     let loop_shared = shared.clone();
-    handle.spawn(async move {
+    let connection = handle.spawn(async move {
         let connect_shared = loop_shared.clone();
         let result: Result<(), AcpError> = Client
             .v2()
@@ -287,7 +402,7 @@ fn start_body<T: ConnectTo<Client> + 'static>(
                 {
                     let shared = loop_shared.clone();
                     async move |notification: UpdateSessionNotification, _cx| {
-                        on_update(&shared, notification.update);
+                        on_session_update(&shared, &notification.session_id, notification.update);
                         Ok(())
                     }
                 },
@@ -310,13 +425,34 @@ fn start_body<T: ConnectTo<Client> + 'static>(
         }
     });
 
+    let acp = Acp {
+        cmds: tx,
+        busy,
+        shared: shared.clone(),
+    };
     match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
-        Ok(Ok(())) => Ok(Acp { cmds: tx, busy }),
-        Ok(Err(err)) => Err(err),
-        Err(_) => Err(anyhow::anyhow!(
-            "the ACP agent did not answer within {}s",
-            HANDSHAKE_TIMEOUT.as_secs()
-        )),
+        Ok(Ok(())) => {
+            // Generation zero is the direct/test API. Worker-owned
+            // candidates are activated only after the old connection
+            // has a generation boundary in the UI event queue.
+            if generation == 0 {
+                acp.activate();
+            }
+            Ok(acp)
+        }
+        Ok(Err(err)) => {
+            shared.retire();
+            connection.abort();
+            Err(err)
+        }
+        Err(_) => {
+            shared.retire();
+            connection.abort();
+            Err(anyhow::anyhow!(
+                "the ACP agent did not answer within {}s",
+                HANDSHAKE_TIMEOUT.as_secs()
+            ))
+        }
     }
 }
 
@@ -346,12 +482,30 @@ async fn handshake(
         .block_task()
         .await
         .map_err(|err| format!("session/new: {err}"))?;
-    {
+    let loaded = {
         let mut core = shared.core();
         core.session_id = Some(id_string(&session.session_id));
         core.options = session.config_options;
         core.model = model_value(&core.options);
-    }
+        core.cost = 0.0;
+        core.turn_open = false;
+        core.turn_automatic = false;
+        let checkpoint = core.session_id.clone().map(PathBuf::from);
+        let model = core.model.as_deref().and_then(bare_model);
+        let thinking = effort_from_options(&core.options);
+        (checkpoint, model, thinking)
+    };
+    // SessionLoaded precedes BackendReady, as it does for new and
+    // resumed sessions. The UI can therefore accept its first prompt
+    // only after the initial empty-session boundary has passed.
+    shared.emit(UiEvent::SessionLoaded {
+        rows: Vec::new(),
+        checkpoint: loaded.0,
+        cost: 0.0,
+        usage: None,
+        model: loaded.1,
+        thinking: loaded.2,
+    });
     emit_backend(shared);
     emit_catalog_rows(shared);
     let _ = shared.cmds.send(Cmd::List);
@@ -362,7 +516,7 @@ async fn handshake(
 /// updates streamed in by the notification handler on other threads.
 async fn run_loop(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
 ) -> Result<(), AcpError> {
     while let Some(cmd) = rx.recv().await {
@@ -378,10 +532,62 @@ async fn run_loop(
             Cmd::SetModel(value) => switch_model(cx, shared, value).await,
             Cmd::Catalog => emit_catalog_rows(shared),
             Cmd::List => list_sessions(cx, shared).await,
+            Cmd::Mcp(command) => {
+                // Probe and save can wait on an external MCP process.
+                // Keep Cancel, prompts, and session commands moving.
+                let request_id = {
+                    let mut core = shared.core();
+                    core.mcp_next_id += 1;
+                    core.mcp_next_id
+                };
+                let cx = cx.clone();
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    mcp_request(&cx, &shared, command, request_id).await;
+                });
+            }
             Cmd::Shutdown => return Ok(()),
         }
     }
     Ok(())
+}
+
+/// Reads or changes MCP settings on the live session. The agent
+/// answers with the whole snapshot, so a mutation and its rendered
+/// rows cannot drift apart.
+async fn mcp_request(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    command: crate::mcp::Command,
+    request_id: u64,
+) {
+    let action = command.action();
+    let result = match session(shared) {
+        Some(session_id) => {
+            let request = crate::mcp::Request {
+                session_id,
+                command,
+            };
+            cx.send_request(request)
+                .block_task()
+                .await
+                .map_err(|err| format!("MCP settings: {err}"))
+        }
+        None => Err("no session is open".to_owned()),
+    };
+    // A slow list must not overwrite a newer mutation, and a response
+    // for the previous session must not populate this one's settings.
+    {
+        let mut core = shared.core();
+        if request_id <= core.mcp_applied_id {
+            return;
+        }
+        core.mcp_applied_id = request_id;
+    }
+    match result {
+        Ok(snapshot) => shared.emit(UiEvent::Mcp { snapshot, action }),
+        Err(error) => shared.emit(UiEvent::McpFailed { error, action }),
+    }
 }
 
 /// One prompt: acceptance is the response, the turn is the stream. An
@@ -398,7 +604,7 @@ async fn prompt_request(
     };
     let mut blocks = Vec::new();
     if !prompt.is_empty() {
-        blocks.push(ContentBlock::Text(TextContent::new(prompt)));
+        blocks.push(ContentBlock::Text(TextContent::new(prompt.clone())));
     }
     for image in images {
         blocks.push(ContentBlock::Image(ImageContent::new(
@@ -406,20 +612,25 @@ async fn prompt_request(
             image.media_type.as_str(),
         )));
     }
-    let cost = shared.core().cost;
     if let Err(err) = cx
         .send_request(PromptRequest::new(session_id, blocks))
         .block_task()
         .await
     {
-        shared.emit(UiEvent::Notice(
-            format!("the agent refused the prompt: {err}"),
-            NoticeKind::Error,
-        ));
-        shared.emit(UiEvent::TurnDone {
-            ok: false,
-            error: Some(err.to_string()),
-            cost,
+        let running = shared.core().turn_open;
+        let remaining = shared
+            .accepted
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                Some(count.saturating_sub(1))
+            })
+            .map(|count| count.saturating_sub(1))
+            .unwrap_or(0);
+        shared
+            .busy
+            .store(running || remaining > 0, Ordering::Relaxed);
+        shared.emit(UiEvent::PromptFailed {
+            prompt,
+            error: format!("the agent refused the prompt: {err}"),
         });
     }
 }
@@ -447,6 +658,11 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         core.options = session.config_options;
         core.model = model_value(&core.options);
         core.cost = 0.0;
+        core.replay = None;
+        core.replay_session = None;
+        core.turn_open = false;
+        core.turn_automatic = false;
+        core.mcp_applied_id = core.mcp_next_id;
     }
     shared.emit(UiEvent::SessionLoaded {
         rows: Vec::new(),
@@ -472,6 +688,8 @@ async fn resume_session(
     {
         let mut core = shared.core();
         core.replay = Some(Vec::new());
+        core.replay_session = Some(id.clone());
+        core.cost = 0.0;
     }
     let response: Result<ResumeSessionResponse, _> = cx
         .send_request(ResumeSessionRequest::new(
@@ -485,7 +703,11 @@ async fn resume_session(
         Err(err) => {
             #[cfg(test)]
             eprintln!("acp-test: resume failed: {err}");
-            shared.core().replay = None;
+            {
+                let mut core = shared.core();
+                core.replay = None;
+                core.replay_session = None;
+            }
             shared.emit(UiEvent::Notice(
                 format!("resume failed: {err}"),
                 NoticeKind::Error,
@@ -493,14 +715,18 @@ async fn resume_session(
             return;
         }
     };
-    let rows = shared.core().replay.take().unwrap_or_default();
-    {
+    let (rows, cost) = {
         let mut core = shared.core();
+        let rows = core.replay.take().unwrap_or_default();
+        core.replay_session = None;
         core.session_id = Some(id.clone());
         core.options = response.config_options;
         core.model = model_value(&core.options);
-    }
-    let cost = shared.core().cost;
+        core.turn_open = false;
+        core.turn_automatic = false;
+        core.mcp_applied_id = core.mcp_next_id;
+        (rows, core.cost)
+    };
     let model = model_bare(shared);
     let thinking = effort_of(shared);
     shared.emit(UiEvent::SessionLoaded {
@@ -538,14 +764,17 @@ async fn switch_model(
         .await;
     match response {
         Ok(response) => {
-            {
+            let thinking = {
                 let mut core = shared.core();
                 core.options = response.config_options;
                 core.model = Some(value.clone());
-            }
+                effort_from_options(&core.options)
+            };
+            shared.emit(UiEvent::ThinkingChanged(thinking));
             // The picker's qualified spelling for an ACP row.
             shared.emit(UiEvent::ModelChanged(format!("/{value}")));
             emit_backend(shared);
+            emit_catalog_rows(shared);
         }
         Err(err) => shared.emit(UiEvent::Notice(
             format!("the model switch failed: {err}"),
@@ -557,21 +786,40 @@ async fn switch_model(
 /// The saved sessions, the sidebar's rows. The "path" carries the
 /// session id, opaque in this mode; `resume` sends it back.
 async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
-    let mut request = ListSessionsRequest::new();
-    request.cwd = Some(AbsolutePath::new(shared.workspace.clone()));
-    let response: ListSessionsResponse = match cx.send_request(request).block_task().await {
-        Ok(response) => response,
-        Err(err) => {
-            shared.emit(UiEvent::Notice(
-                format!("session/list failed: {err}"),
-                NoticeKind::Error,
-            ));
-            return;
+    let mut infos = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut request = ListSessionsRequest::new();
+        request.cwd = Some(AbsolutePath::new(shared.workspace.clone()));
+        request.cursor = cursor.clone();
+        let response: ListSessionsResponse = match cx.send_request(request).block_task().await {
+            Ok(response) => response,
+            Err(err) => {
+                shared.emit(UiEvent::Notice(
+                    format!("session/list failed: {err}"),
+                    NoticeKind::Error,
+                ));
+                return;
+            }
+        };
+        infos.extend(response.sessions);
+        match response.next_cursor {
+            Some(next) => {
+                if cursor.as_ref() == Some(&next) {
+                    shared.emit(UiEvent::Notice(
+                        "session/list returned a repeated cursor".to_owned(),
+                        NoticeKind::Error,
+                    ));
+                    return;
+                }
+                cursor = Some(next);
+            }
+            None => break,
         }
-    };
+    }
+
     let active = session(shared);
-    let rows: Vec<SessionRow> = response
-        .sessions
+    let rows: Vec<SessionRow> = infos
         .into_iter()
         .map(|info| {
             let id = id_string(&info.session_id);
@@ -610,28 +858,12 @@ fn emit_catalog_rows(shared: &Shared) {
             return;
         }
     };
-    let ungrouped = match &options.options {
-        SessionConfigSelectOptions::Ungrouped(rows) => rows.clone(),
-        _ => Vec::new(),
-    };
-    let rows: Vec<ModelRow> = ungrouped
+    let rows: Vec<ModelRow> = select_options(&options)
         .into_iter()
         .map(|option| {
-            let value = option.value.0.as_ref().to_owned();
+            let (value, card) = model_card(option);
             ModelRow {
-                card: ModelCard {
-                    id: value.clone(),
-                    display_name: option.name,
-                    description: option.description.unwrap_or_default(),
-                    input_token_limit: None,
-                    output_token_limit: None,
-                    supports_vision: None,
-                    supports_chat: true,
-                    pricing: None,
-                    family: None,
-                    release_date: None,
-                    reasoning_levels: Vec::new(),
-                },
+                card,
                 // The instance column stays empty: the qualified
                 // spelling of an ACP row is `/<value>`.
                 instance: String::new(),
@@ -646,14 +878,74 @@ fn emit_catalog_rows(shared: &Shared) {
 /// The backend chip's facts, off the session's selects.
 fn emit_backend(shared: &Shared) {
     let core = shared.core();
-    shared.emit(UiEvent::BackendReady(crate::state::BackendInfo {
+    let vision = core.model.as_deref().and_then(|current| {
+        let select = select_of(&core.options, "model")?;
+        select_options(&select)
+            .into_iter()
+            .find(|option| option.value.0.as_ref() == current)
+            .and_then(|option| model_card(option).1.supports_vision)
+    });
+    let info = crate::state::BackendInfo {
         kind: "acp".to_owned(),
         instance: Some(shared.label.clone()),
         model: core.model.as_deref().and_then(bare_model),
-        // The agent advertises image prompts; a vision-less model
-        // fails the turn, same as the embedded path.
-        vision: Some(true),
-    }));
+        vision,
+    };
+    drop(core);
+    shared.emit(UiEvent::BackendReady(info));
+}
+
+/// Both flat and grouped model selects carry the same option rows.
+fn select_options(select: &SessionConfigSelect) -> Vec<SessionConfigSelectOption> {
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(rows) => rows.clone(),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.clone())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Builds the picker's card from the agent's option and its Rhema
+/// metadata. Unknown capabilities stay unknown; in particular, a model
+/// without `rhema/vision` is not declared vision-capable.
+fn model_card(option: SessionConfigSelectOption) -> (String, ModelCard) {
+    let value = option.value.0.as_ref().to_owned();
+    let meta = option.meta.unwrap_or_default();
+    let input_token_limit = meta
+        .get("rhema/context_window")
+        .and_then(serde_json::Value::as_u64);
+    let pricing = match (
+        meta.get("rhema/input_usd_per_mtok")
+            .and_then(serde_json::Value::as_f64),
+        meta.get("rhema/output_usd_per_mtok")
+            .and_then(serde_json::Value::as_f64),
+    ) {
+        (Some(input_per_mtok), Some(output_per_mtok)) => Some(rhema_provider::Pricing {
+            input_per_mtok,
+            output_per_mtok,
+            cached_input_per_mtok: None,
+        }),
+        _ => None,
+    };
+    let supports_vision = meta
+        .get("rhema/vision")
+        .and_then(serde_json::Value::as_bool);
+    let card = ModelCard {
+        id: value.clone(),
+        display_name: option.name,
+        description: option.description.unwrap_or_default(),
+        input_token_limit,
+        output_token_limit: None,
+        supports_vision,
+        supports_chat: true,
+        pricing,
+        family: None,
+        release_date: None,
+        reasoning_levels: Vec::new(),
+    };
+    (value, card)
 }
 
 /// The live session id, cloned out.
@@ -679,14 +971,24 @@ fn model_bare(shared: &Shared) -> Option<String> {
     core.model.as_deref().and_then(bare_model)
 }
 
-fn bare_model(value: &str) -> Option<String> {
-    Some(value.rsplit('/').next().unwrap_or(value).to_owned())
+pub(crate) fn bare_model(value: &str) -> Option<String> {
+    let value = value.strip_prefix('/').unwrap_or(value);
+    Some(
+        value
+            .split_once('/')
+            .map(|(_, model)| model)
+            .unwrap_or(value)
+            .to_owned(),
+    )
 }
 
 /// The thinking select's current level, for the UI's effort chip.
 fn effort_of(shared: &Shared) -> ThinkingEffort {
-    let core = shared.core();
-    match select_of(&core.options, "thinking") {
+    effort_from_options(&shared.core().options)
+}
+
+fn effort_from_options(options: &[SessionConfigOption]) -> ThinkingEffort {
+    match select_of(options, "thinking") {
         Some(select) => {
             ThinkingEffort::parse(select.current_value.0.as_ref()).unwrap_or(ThinkingEffort::Medium)
         }
@@ -709,14 +1011,36 @@ fn id_string(id: &SessionId) -> String {
     id.0.as_ref().to_owned()
 }
 
+/// Whether an update belongs to the session the window is showing.
+/// During resume only the incoming session is accepted; at every other
+/// time only the active one is. This keeps a late chunk from an old turn
+/// out of the transcript the user just switched to.
+fn session_accepted(shared: &Shared, id: &SessionId) -> bool {
+    let core = shared.core();
+    let id = id_string(id);
+    match core.replay_session.as_deref() {
+        Some(replay) => id == replay,
+        None => core.session_id.as_deref() == Some(id.as_str()),
+    }
+}
+
+fn on_session_update(shared: &Shared, id: &SessionId, update: SessionUpdate) {
+    if session_accepted(shared, id) {
+        on_update(shared, update);
+    }
+}
+
 /// One `session/update`, the wire's whole live surface, mapped onto
-/// the embedded path's events. The desktop drew its own prompt bubble
-/// at submit, so the agent's `UserMessage` echo is ignored; the
-/// Running/Idle pair brackets the turn; a replay buffers into rows
-/// instead of streaming.
+/// the embedded path's events. The desktop draws its own prompt bubbles,
+/// so the agent's `UserMessage` echo is ignored; the Running/Idle pair
+/// brackets the turn; a replay buffers into rows instead of streaming.
 fn on_update(shared: &Shared, update: SessionUpdate) {
     match update {
-        SessionUpdate::UserMessageChunk(chunk) => replay_text(shared, true, text_of(&chunk)),
+        SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+            ContentBlock::Text(text) => replay_text(shared, true, text.text.clone()),
+            ContentBlock::Image(image) => replay_image(shared, image.data.clone()),
+            _ => {}
+        },
         SessionUpdate::AgentMessageChunk(chunk) => {
             let text = text_of(&chunk);
             if text.is_empty() {
@@ -736,18 +1060,70 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
         }
         SessionUpdate::ToolCallUpdate(update) => tool_update(shared, update),
         SessionUpdate::UserMessage(_) => {}
-        SessionUpdate::StateUpdate(StateUpdate::Running(_)) => {
+        SessionUpdate::StateUpdate(StateUpdate::Running(running)) => {
+            let automatic = running
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("rhema"))
+                .and_then(|meta| meta.get("automatic"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            {
+                let mut core = shared.core();
+                core.turn_open = true;
+                core.turn_automatic = automatic;
+            }
+            if !automatic {
+                shared.accepted.fetch_max(1, Ordering::Relaxed);
+            }
             shared.busy.store(true, Ordering::Relaxed);
-            shared.emit(UiEvent::TurnStart);
+            shared.emit(if automatic {
+                UiEvent::AutomaticTurnStart
+            } else {
+                UiEvent::TurnStart
+            });
         }
         SessionUpdate::StateUpdate(StateUpdate::Idle(idle)) => {
-            shared.busy.store(false, Ordering::Relaxed);
-            let ok = !matches!(idle.stop_reason, Some(StopReason::Error(_)));
-            shared.emit(UiEvent::TurnDone {
-                ok,
-                error: None,
-                cost: shared.core().cost,
-            });
+            let (was_open, automatic, cost) = {
+                let mut core = shared.core();
+                (
+                    std::mem::take(&mut core.turn_open),
+                    std::mem::take(&mut core.turn_automatic),
+                    core.cost,
+                )
+            };
+            let remaining = if automatic {
+                shared.accepted.load(Ordering::Relaxed)
+            } else {
+                shared
+                    .accepted
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                        Some(count.saturating_sub(1))
+                    })
+                    .map(|count| count.saturating_sub(1))
+                    .unwrap_or(0)
+            };
+            shared.busy.store(remaining > 0, Ordering::Relaxed);
+            // Idle snapshots without a preceding Running do not finish
+            // somebody else's turn.
+            if !was_open {
+                return;
+            }
+            let error = match &idle.stop_reason {
+                Some(StopReason::Error(details)) => Some(details.error.as_ref().map_or_else(
+                    || "the agent stopped with an error".to_owned(),
+                    |err| err.to_string(),
+                )),
+                _ => None,
+            };
+            let done = |ok, error, cost| {
+                if automatic {
+                    UiEvent::AutomaticTurnDone { ok, error, cost }
+                } else {
+                    UiEvent::TurnDone { ok, error, cost }
+                }
+            };
+            shared.emit(done(error.is_none(), error, cost));
         }
         SessionUpdate::UsageUpdate(usage) => {
             let mut core = shared.core();
@@ -770,31 +1146,45 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             let _ = shared.cmds.send(Cmd::List);
         }
         SessionUpdate::ConfigOptionUpdate(update) => {
-            let current = {
+            let (current, thinking) = {
                 let mut core = shared.core();
                 core.options = update.config_options;
                 core.model = model_value(&core.options);
-                core.model.clone()
+                (core.model.clone(), effort_from_options(&core.options))
             };
+            shared.emit(UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
                 // The picker's qualified spelling for an ACP row.
                 shared.emit(UiEvent::ModelChanged(format!("/{current}")));
             }
             emit_backend(shared);
+            emit_catalog_rows(shared);
         }
         SessionUpdate::Notice(notice) => {
-            let error = matches!(
-                notice.severity,
-                agent_client_protocol::v2::schema::NoticeSeverity::Error
-            );
-            shared.emit(UiEvent::Notice(
-                notice.title,
-                if error {
-                    NoticeKind::Error
-                } else {
-                    NoticeKind::Info
-                },
-            ));
+            if is_automatic_notice(&notice) {
+                let replayed = {
+                    let mut core = shared.core();
+                    if let Some(rows) = core.replay.as_mut() {
+                        rows.push(Row::Automatic(notice.title.clone()));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !replayed {
+                    shared.emit(UiEvent::Automatic(notice.title));
+                }
+            } else {
+                let error = matches!(notice.severity, NoticeSeverity::Error);
+                shared.emit(UiEvent::Notice(
+                    notice.title,
+                    if error {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Info
+                    },
+                ));
+            }
         }
         // The replay's rows wait for the resume response, which
         // carries the selects the SessionLoaded needs.
@@ -803,6 +1193,19 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
         // renders yet.
         _ => {}
     }
+}
+
+/// Whether a notice carries the agent's automatic card contract. The
+/// metadata belongs to the notice, not the session/update envelope.
+fn is_automatic_notice(notice: &Notice) -> bool {
+    let Some(rhema) = notice.meta.as_ref().and_then(|meta| meta.get("rhema")) else {
+        return false;
+    };
+    rhema.get("automatic").and_then(serde_json::Value::as_bool) == Some(true)
+        && matches!(
+            rhema.get("kind").and_then(serde_json::Value::as_str),
+            Some("job" | "subagent")
+        )
 }
 
 /// The text a message chunk carries.
@@ -825,7 +1228,9 @@ fn replay_text(shared: &Shared, user: bool, text: String) {
     };
     match rows.last_mut() {
         Some(Row::User { text: last, .. }) if user => {
-            last.push('\n');
+            if !last.is_empty() {
+                last.push('\n');
+            }
             last.push_str(&text);
         }
         Some(Row::Assistant { text: last, .. }) if !user => {
@@ -848,6 +1253,26 @@ fn replay_text(shared: &Shared, user: bool, text: String) {
     }
 }
 
+/// A replayed user image joins the preceding user bubble. Live user
+/// echoes are ignored here because the composer already drew the row.
+fn replay_image(shared: &Shared, data: String) {
+    if data.is_empty() {
+        return;
+    }
+    let mut core = shared.core();
+    let Some(rows) = core.replay.as_mut() else {
+        return;
+    };
+    let image = crate::state::SentImage::pending(data);
+    match rows.last_mut() {
+        Some(Row::User { images, .. }) => images.push(image),
+        _ => rows.push(Row::User {
+            text: String::new(),
+            images: vec![image],
+        }),
+    }
+}
+
 /// One tool call update, live or replayed. A pending call opens the
 /// row, in-progress content streams into it, the completed update
 /// closes it with the full output, the error mark, and the raw
@@ -865,6 +1290,14 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
     };
     let raw_input = into_value(update.raw_input.clone());
     let raw_output = into_value(update.raw_output.clone());
+    let title = into_value(update.title.clone());
+    // The protocol's name is the tool identifier; its title is the
+    // human-readable command. Prefer the identifier so bash intents and
+    // elevated-command styling still work when the result arrives.
+    let display_name = name
+        .clone()
+        .or(title)
+        .filter(|name| !name.trim().is_empty());
     let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
     let is_error = matches!(status, ToolCallStatus::Failed);
 
@@ -874,12 +1307,18 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
     }
     match status {
         ToolCallStatus::Pending => {
-            let name = name
-                .or(into_value(update.title.clone()))
-                .unwrap_or_else(|| "tool".to_owned());
-            shared.emit(UiEvent::ToolCallStart { id, name });
+            shared.emit(UiEvent::ToolCallStart {
+                id,
+                name: display_name.unwrap_or_else(|| "tool".to_owned()),
+            });
         }
         ToolCallStatus::InProgress => {
+            if let Some(name) = display_name {
+                shared.emit(UiEvent::ToolCallName {
+                    id: id.clone(),
+                    name,
+                });
+            }
             for chunk in content {
                 shared.emit(UiEvent::ToolOutputDelta {
                     id: id.clone(),
@@ -891,10 +1330,10 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
             // The row's display line lands first: the wire names a
             // call in its completed update, the announce may have had
             // no name at all (a permission subject carries none).
-            if let Some(title) = into_value(update.title.clone()) {
+            if let Some(name) = display_name {
                 shared.emit(UiEvent::ToolCallName {
                     id: id.clone(),
-                    name: title,
+                    name,
                 });
             }
             // The row's arguments land once, complete, before the
@@ -1020,6 +1459,14 @@ fn permission(
     request: RequestPermissionRequest,
     responder: agent_client_protocol::v2::Responder<RequestPermissionResponse>,
 ) {
+    if !session_accepted(shared, &request.session_id) {
+        let _ = responder.respond(RequestPermissionResponse::new(
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                PermissionOptionId::new("reject-once"),
+            )),
+        ));
+        return;
+    }
     let command = permission_command(&request);
     // The pending call shows in the transcript while the card waits,
     // exactly as a client-side tool_call upsert should.
@@ -1144,6 +1591,443 @@ mod tests {
     };
     use agent_client_protocol::{Agent, Channel};
 
+    const CARD_LINE: &str = "background job finished";
+
+    fn test_shared() -> (Shared, std::sync::mpsc::Receiver<UiEvent>) {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Shared {
+                busy: Arc::new(AtomicBool::new(false)),
+                accepted: AtomicUsize::new(0),
+                generation: 0,
+                gate: Mutex::new(Gate::default()),
+                events,
+                waker: Arc::new(Mutex::new(None)),
+                cmds,
+                workspace: PathBuf::new(),
+                label: "mock".to_owned(),
+                core: Mutex::new(Core::default()),
+            },
+            rx,
+        )
+    }
+
+    fn notice_with_rhema(rhema: serde_json::Value) -> Notice {
+        Notice::new(NoticeSeverity::Info, CARD_LINE)
+            .meta(serde_json::Map::from_iter([("rhema".to_owned(), rhema)]))
+    }
+
+    fn emitted_notice_event(notice: Notice) -> UiEvent {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(Core::default()),
+        };
+
+        on_update(&shared, SessionUpdate::Notice(notice));
+        let event = rx.try_recv().expect("the notice emitted one UI event");
+        assert!(
+            rx.try_recv().is_err(),
+            "the notice emitted more than one UI event"
+        );
+        event
+    }
+
+    #[test]
+    fn marked_job_notice_emits_only_an_automatic_event() {
+        let event = emitted_notice_event(notice_with_rhema(serde_json::json!({
+            "automatic": true,
+            "kind": "job"
+        })));
+        match &event {
+            UiEvent::Automatic(text) => assert_eq!(text.as_str(), CARD_LINE),
+            other => panic!("expected Automatic, got {}", event_kind(other)),
+        }
+    }
+
+    #[test]
+    fn marked_subagent_notice_emits_only_an_automatic_event() {
+        let event = emitted_notice_event(notice_with_rhema(serde_json::json!({
+            "automatic": true,
+            "kind": "subagent"
+        })));
+        match &event {
+            UiEvent::Automatic(text) => assert_eq!(text.as_str(), CARD_LINE),
+            other => panic!("expected Automatic, got {}", event_kind(other)),
+        }
+    }
+
+    #[test]
+    fn marked_notice_during_replay_buffers_an_automatic_row() {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Core {
+            replay: Some(Vec::new()),
+            ..Core::default()
+        };
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(core),
+        };
+
+        on_update(
+            &shared,
+            SessionUpdate::Notice(notice_with_rhema(serde_json::json!({
+                "automatic": true,
+                "kind": "job"
+            }))),
+        );
+
+        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        let rows = shared.core().replay.take().unwrap_or_default();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Row::Automatic(text) => assert_eq!(text, CARD_LINE),
+            other => panic!("expected an automatic row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmarked_notice_keeps_the_existing_notice_event() {
+        let event = emitted_notice_event(Notice::new(NoticeSeverity::Error, "provider degraded"));
+        match &event {
+            UiEvent::Notice(text, NoticeKind::Error) => {
+                assert_eq!(text.as_str(), "provider degraded");
+            }
+            other => panic!("expected Notice, got {}", event_kind(other)),
+        }
+    }
+
+    #[test]
+    fn malformed_automatic_metadata_keeps_the_existing_notice_event() {
+        for rhema in [
+            serde_json::json!({"automatic": "true", "kind": "job"}),
+            serde_json::json!({"automatic": true, "kind": "unknown"}),
+            serde_json::json!({"automatic": true}),
+            serde_json::json!("job"),
+        ] {
+            let event = emitted_notice_event(notice_with_rhema(rhema));
+            match &event {
+                UiEvent::Notice(text, NoticeKind::Info) => {
+                    assert_eq!(text.as_str(), CARD_LINE);
+                }
+                other => panic!("expected Notice, got {}", event_kind(other)),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_keeps_user_images_in_their_message_bubble() {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(Core {
+                replay: Some(Vec::new()),
+                ..Core::default()
+            }),
+        };
+        let message_id = MessageId::new("message");
+        on_update(
+            &shared,
+            SessionUpdate::UserMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new("look at this")),
+                message_id.clone(),
+            )),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::UserMessageChunk(ContentChunk::new(
+                ContentBlock::Image(agent_client_protocol::v2::schema::ImageContent::new(
+                    "aGVsbG8=",
+                    "image/png",
+                )),
+                message_id,
+            )),
+        );
+
+        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        let rows = shared.core().replay.take().unwrap_or_default();
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Row::User { text, images } => {
+                assert_eq!(text, "look at this");
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].b64, "aGVsbG8=");
+            }
+            other => panic!("expected a user row, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submit_marks_busy_before_the_command_is_queued() {
+        let (cmds, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let (events, _events_rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Shared {
+            busy: busy.clone(),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds: cmds.clone(),
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(Core::default()),
+        });
+        let acp = Acp {
+            cmds,
+            busy: busy.clone(),
+            shared,
+        };
+        acp.submit("hi".to_owned(), Vec::new());
+        assert!(busy.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Submit { .. })));
+        drop(rx);
+        acp.submit("again".to_owned(), Vec::new());
+        assert!(!busy.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn updates_from_another_session_never_reach_the_transcript() {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Core {
+            session_id: Some("new".to_owned()),
+            ..Core::default()
+        };
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(core),
+        };
+        let chunk = || {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new("stale")),
+                MessageId::new("message"),
+            ))
+        };
+        on_session_update(&shared, &SessionId::new("old"), chunk());
+        assert!(rx.try_recv().is_err());
+        on_session_update(&shared, &SessionId::new("new"), chunk());
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TextDelta(text)) if text == "stale"));
+    }
+
+    #[test]
+    fn resume_rejects_the_old_sessions_late_updates() {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = Core {
+            session_id: Some("old".to_owned()),
+            replay: Some(Vec::new()),
+            replay_session: Some("new".to_owned()),
+            ..Core::default()
+        };
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 0,
+            gate: Mutex::new(Gate::default()),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(core),
+        };
+        let chunk = || {
+            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                ContentBlock::Text(TextContent::new("replayed")),
+                MessageId::new("message"),
+            ))
+        };
+        on_session_update(&shared, &SessionId::new("old"), chunk());
+        assert!(rx.try_recv().is_err());
+        assert!(shared.core().replay.as_ref().is_some_and(Vec::is_empty));
+        on_session_update(&shared, &SessionId::new("new"), chunk());
+        let rows = shared.core().replay.take().unwrap_or_default();
+        assert!(matches!(
+            rows.as_slice(),
+            [Row::Assistant { text, .. }] if text == "replayed"
+        ));
+    }
+
+    #[test]
+    fn idle_without_running_does_not_finish_a_turn() {
+        let (shared, rx) = test_shared();
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert!(rx.try_recv().is_err());
+
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_parked_acceptance_keeps_the_worker_busy_between_turns() {
+        let (shared, rx) = test_shared();
+        shared.accepted.store(2, Ordering::Relaxed);
+        for remaining in [1, 0] {
+            on_update(
+                &shared,
+                SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
+            );
+            on_update(
+                &shared,
+                SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+            );
+            assert_eq!(
+                shared.accepted.load(Ordering::Relaxed),
+                remaining,
+                "accepted count after Idle"
+            );
+            assert_eq!(shared.busy.load(Ordering::Relaxed), remaining > 0);
+            assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+            assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+        }
+    }
+
+    #[test]
+    fn an_automatic_turn_does_not_consume_user_acceptances() {
+        let (shared, rx) = test_shared();
+        shared.accepted.store(2, Ordering::Relaxed);
+        let meta = notice_with_rhema(serde_json::json!({
+            "automatic": true,
+            "kind": "job"
+        }))
+        .meta;
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new().meta(meta))),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert_eq!(shared.accepted.load(Ordering::Relaxed), 2);
+        assert!(shared.busy.load(Ordering::Relaxed));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::AutomaticTurnStart)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::AutomaticTurnDone { ok: true, .. })
+        ));
+    }
+
+    #[test]
+    fn candidate_events_wait_for_activation_and_stop_after_retirement() {
+        let (events, rx) = std::sync::mpsc::channel();
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let shared = Shared {
+            busy: Arc::new(AtomicBool::new(false)),
+            accepted: AtomicUsize::new(0),
+            generation: 9,
+            gate: Mutex::new(Gate {
+                active: false,
+                pending: Vec::new(),
+            }),
+            events,
+            waker: Arc::new(Mutex::new(None)),
+            cmds,
+            workspace: PathBuf::new(),
+            label: "mock".to_owned(),
+            core: Mutex::new(Core::default()),
+        };
+        shared.emit(UiEvent::Notice("candidate".to_owned(), NoticeKind::Info));
+        assert!(rx.try_recv().is_err());
+        shared.activate();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiEvent::ScopedBackendEvent(9, event))
+                if matches!(*event, UiEvent::Notice(_, _))
+        ));
+        shared.retire();
+        shared.emit(UiEvent::Notice("stale".to_owned(), NoticeKind::Info));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn model_ids_keep_slashes_after_the_provider_prefix() {
+        assert_eq!(
+            bare_model("/openrouter/anthropic/claude-sonnet-4").as_deref(),
+            Some("anthropic/claude-sonnet-4")
+        );
+        assert_eq!(bare_model("plain").as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn model_cards_read_capability_and_price_metadata() {
+        let option = SessionConfigSelectOption::new("mock/vision", "Mock Vision").meta(
+            serde_json::Map::from_iter([
+                (
+                    "rhema/context_window".to_owned(),
+                    serde_json::json!(128_000),
+                ),
+                ("rhema/vision".to_owned(), serde_json::json!(true)),
+                (
+                    "rhema/input_usd_per_mtok".to_owned(),
+                    serde_json::json!(1.25),
+                ),
+                (
+                    "rhema/output_usd_per_mtok".to_owned(),
+                    serde_json::json!(5.0),
+                ),
+            ]),
+        );
+        let (value, card) = model_card(option);
+        assert_eq!(value, "mock/vision");
+        assert_eq!(card.input_token_limit, Some(128_000));
+        assert_eq!(card.supports_vision, Some(true));
+        assert_eq!(card.pricing.map(|price| price.output_per_mtok), Some(5.0));
+
+        let (_, plain) = model_card(SessionConfigSelectOption::new("mock/plain", "Plain"));
+        assert_eq!(plain.supports_vision, None);
+    }
+
     /// Drains the feed and waits until `done` holds over everything
     /// seen so far.
     fn wait_for(
@@ -1183,6 +2067,7 @@ mod tests {
             waker,
             _client_end,
             "mock".to_owned(),
+            0,
         )
         .expect("the mock agent handshakes");
         (acp, rx)
@@ -1242,14 +2127,26 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    async move |_request: ListSessionsRequest, responder, _cx| {
-                        let _ = responder.respond(ListSessionsResponse::new(vec![
-                            SessionInfo::new(
-                                SessionId::new("mock-1"),
-                                AbsolutePath::new(std::path::PathBuf::from("/ws")),
-                            )
-                            .title("Mock session"),
-                        ]));
+                    async move |request: ListSessionsRequest, responder, _cx| {
+                        let response = if request.cursor.is_none() {
+                            ListSessionsResponse::new(vec![
+                                SessionInfo::new(
+                                    SessionId::new("mock-1"),
+                                    AbsolutePath::new(std::path::PathBuf::from("/ws")),
+                                )
+                                .title("Mock session"),
+                            ])
+                            .next_cursor("page-2")
+                        } else {
+                            ListSessionsResponse::new(vec![
+                                SessionInfo::new(
+                                    SessionId::new("mock-2"),
+                                    AbsolutePath::new(std::path::PathBuf::from("/ws")),
+                                )
+                                .title("Older session"),
+                            ])
+                        };
+                        let _ = responder.respond(response);
                         Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -1383,8 +2280,25 @@ mod tests {
                 .collect::<Vec<_>>()
         );
 
+        let listed = seen
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                UiEvent::Sessions(rows) => Some(rows),
+                _ => None,
+            })
+            .expect("the sidebar listed");
+        assert_eq!(listed.len(), 2, "the client followed the list cursor");
+
         // One turn: the stream brackets the turn, the text lands.
         acp.submit("hi".to_owned(), Vec::new());
+        assert!(
+            acp.busy.load(Ordering::Relaxed)
+                || seen
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::TurnDone { .. })),
+            "submitting did not mark the connection busy"
+        );
         assert!(
             wait_for(&rx, &mut seen, |seen| {
                 seen.iter().any(|event| {
@@ -1462,6 +2376,9 @@ mod tests {
     fn event_kind(event: &UiEvent) -> &'static str {
         match event {
             UiEvent::TurnStart => "TurnStart",
+            UiEvent::AutomaticTurnStart => "AutomaticTurnStart",
+            UiEvent::ThinkingChanged(_) => "ThinkingChanged",
+            UiEvent::PromptFailed { .. } => "PromptFailed",
             UiEvent::TextDelta(_) => "TextDelta",
             UiEvent::ThinkingDelta(_) => "ThinkingDelta",
             UiEvent::ToolCallStart { .. } => "ToolCallStart",
@@ -1474,11 +2391,17 @@ mod tests {
             UiEvent::RetryWait { .. } => "RetryWait",
             UiEvent::StepEnd { .. } => "StepEnd",
             UiEvent::TurnDone { .. } => "TurnDone",
+            UiEvent::AutomaticTurnDone { .. } => "AutomaticTurnDone",
+            UiEvent::BackendGeneration(_) => "BackendGeneration",
+            UiEvent::ScopedBackendEvent(_, _) => "ScopedBackendEvent",
             UiEvent::Booted(_) => "Booted",
             UiEvent::Catalog(_) => "Catalog",
             UiEvent::ModelChanged(_) => "ModelChanged",
             UiEvent::CatalogFailed(_) => "CatalogFailed",
+            UiEvent::Mcp { .. } => "Mcp",
+            UiEvent::McpFailed { .. } => "McpFailed",
             UiEvent::Notice(_, _) => "Notice",
+            UiEvent::Automatic(_) => "Automatic",
             UiEvent::BackendReady(_) => "BackendReady",
             UiEvent::BackendFailed(_) => "BackendFailed",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",

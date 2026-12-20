@@ -70,9 +70,7 @@ fn icon_for(kind: IntentKind) -> &'static Icon {
             GitIntent::Commit { .. } | GitIntent::Stage { .. } | GitIntent::StageAll => {
                 &icons::GIT_BRANCH
             }
-            GitIntent::Status { .. } | GitIntent::Log | GitIntent::Diff { .. } => {
-                &icons::GIT_BRANCH
-            }
+            GitIntent::Status | GitIntent::Log | GitIntent::Diff { .. } => &icons::GIT_BRANCH,
             _ => &icons::GIT_BRANCH,
         },
         _ => &icons::SQUARE_TERMINAL,

@@ -34,9 +34,14 @@ rendered) instead of a terminal grid.
   (subscription, api, local), and asks for what the pick needs; saving
   rebuilds the backend without a restart. Twelve kinds are supported,
   from Anthropic and OpenAI to a local llama.cpp server.
-- **Models** list from the live catalog of the logged-in provider.
-  Click a row to switch; pricing, context window, and the vision
-  verdict follow the card.
+- **Models** come from the live session's selects across every
+  provider instance. Click a row to switch; pricing, context window,
+  and the vision verdict follow the agent's model metadata.
+- **MCP** settings live in the same store as the terminal. The
+  settings sheet lists stdio and HTTP servers, adds and removes them,
+  and mutes them without exposing environment or header values.
+- **Background work** from the agent arrives as job and subagent cards
+  in the transcript, including cards recovered when a session resumes.
 - **Skills** load from the same four tiers as the terminal (workspace,
   config dir, `.agents` dirs). A trigger match reads its own SKILL.md
   through bash, exactly as rhema-code does.
@@ -105,7 +110,7 @@ rhema-code's own bridge doc spells out.
 
 ## Status
 
-Early. Session resume, provider management, catalogs, streaming, the
-approval gate, and both themes work. Subagents, MCP servers, sandboxes,
-and background shells are not wired yet; the config's MCP and sandbox
-sections are carried through untouched.
+The default ACP backend owns providers, sessions, MCP, jobs, subagents,
+vision, search, and decision wiring. The desktop renders their streamed
+updates and approval requests. Remote SSH attachment is not implemented
+yet; quitting the window stops the local agent subprocess.

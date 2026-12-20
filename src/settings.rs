@@ -1,6 +1,6 @@
 //! The settings sheet: a window in the window, the TUI's settings
 //! screen carried to a floating panel with its own sidebar. Sections:
-//! Providers, Models, Appearance, About.
+//! Providers, Models, MCP, Appearance, About.
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
@@ -29,10 +29,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             s.settings.pos = at;
         })
         .resizable(s.settings.size, |s: &mut App, size| {
-            let clamped = [
-                size[0].max(640.0).min(1280.0),
-                size[1].max(420.0).min(900.0),
-            ];
+            let clamped = [size[0].clamp(640.0, 1280.0), size[1].clamp(420.0, 900.0)];
             s.settings.size = clamped;
             clamped
         })
@@ -43,8 +40,9 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .on_close(|s: &mut App| s.settings_open = false)
         .child(body)
         .build(k, layer);
-    // The add dialog stacks over the sheet when open.
+    // The add dialogs stack over the sheet when open.
     add_dialog(s, t, k, layer);
+    mcp_dialog(s, t, k, layer);
 }
 
 /// The sheet's section rail, the TUI settings page's sidebar.
@@ -61,6 +59,23 @@ fn rail(s: &App, t: &Theme) -> El {
         rail = rail.child(rail_row(s, t, *section));
     }
     rail
+}
+
+pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
+    let action = command.action();
+    s.mcp.loading = true;
+    s.mcp.error = None;
+    if s.cmds.send(crate::state::Cmd::Mcp(command)).is_err() {
+        s.mcp.loading = false;
+        let error = "The agent connection is closed.".to_owned();
+        if action == crate::mcp::Action::Put
+            && let Some(add) = s.settings.mcp_add.as_mut()
+        {
+            add.error = Some(error);
+        } else {
+            s.mcp.error = Some(error);
+        }
+    }
 }
 
 fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
@@ -80,7 +95,12 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
             Color::TRANSPARENT
         })
         .hover(t.elevated)
-        .on_press(move |s: &mut App| s.settings.section = section)
+        .on_press(move |s: &mut App| {
+            s.settings.section = section;
+            if section == SettingsSection::Mcp {
+                send_mcp(s, crate::mcp::Command::List);
+            }
+        })
         .child(text(section.label()).font(type_::LABEL).color(if active {
             t.accent_text
         } else {
@@ -93,6 +113,7 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
     let pane = match s.settings.section {
         SettingsSection::Providers => providers_pane(s, t, k),
         SettingsSection::Models => models_pane(s, t, k),
+        SettingsSection::Mcp => mcp_pane(s, t, k),
         SettingsSection::Appearance => appearance_pane(s, t, k),
         SettingsSection::About => about_pane(s, t),
     };
@@ -117,17 +138,21 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 fn page_header(title: &str, hint: &str, t: &Theme) -> El {
-    col()
+    let header = col()
         .key("page-header")
         .w_full()
         .gap(2.0)
-        .child(text(title.to_owned()).font(type_::TITLE).color(t.text))
-        .child(
+        .child(text(title.to_owned()).font(type_::TITLE).color(t.text));
+    if hint.is_empty() {
+        header
+    } else {
+        header.child(
             text(hint.to_owned())
                 .font(type_::LABEL)
                 .color(t.text3)
                 .wrap(),
         )
+    }
 }
 
 // --- Providers -----------------------------------------------------------
@@ -382,12 +407,48 @@ fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) 
                         .color(t.text),
                 ),
         );
-    form = form.child(field("Name", &add.name, "personal", t).w_full());
+    form = form.child(
+        field("Name", &add.name, "personal", t, |s| {
+            &mut s
+                .settings
+                .add
+                .as_mut()
+                .expect("the provider form is open")
+                .name
+        })
+        .w_full(),
+    );
     if entry.kind != "llama-cpp" {
-        form = form.child(field("API key", &add.key, "sk-…", t).w_full());
+        form = form.child(
+            field("API key", &add.key, "sk-…", t, |s| {
+                &mut s
+                    .settings
+                    .add
+                    .as_mut()
+                    .expect("the provider form is open")
+                    .key
+            })
+            .w_full(),
+        );
     }
     if takes_base_url {
-        form = form.child(field("Base URL (optional)", &add.base_url, "https://…", t).w_full());
+        form = form.child(
+            field(
+                "Base URL (optional)",
+                &add.base_url,
+                "https://…",
+                t,
+                |s| {
+                    &mut s
+                        .settings
+                        .add
+                        .as_mut()
+                        .expect("the provider form is open")
+                        .base_url
+                },
+            )
+            .w_full(),
+        );
     }
     if let Some(error) = &add.error {
         form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
@@ -419,10 +480,16 @@ fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) 
     form
 }
 
-fn field(label: &'static str, edit: &rune::TextEdit, placeholder: &str, t: &Theme) -> El {
-    let _ = t;
+fn field(
+    label: &'static str,
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    t: &Theme,
+    on_edit: fn(&mut App) -> &mut rune::TextEdit,
+) -> El {
     TextField::new(label, edit)
         .placeholder(placeholder)
+        .on_edit(on_edit)
         .build(&palette::kit(*t))
 }
 
@@ -573,18 +640,20 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .border(1.0, if selected { t.accent } else { t.border })
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
+            if s.turn_pending() {
+                s.notices.push(crate::state::Notice {
+                    text: "Wait for the current turn before changing the model.".to_owned(),
+                    kind: crate::state::NoticeKind::Error,
+                });
+                return;
+            }
             let qualified = format!("{instance}/{id}");
-            s.cmds
-                .send(crate::state::Cmd::SetModel(qualified.clone()))
-                .ok();
-            let kind = s
-                .cfg
-                .profile()
-                .instances
-                .get(&instance)
-                .map(|instance| instance.provider.clone())
-                .unwrap_or_default();
-            let _ = s.cfg.set_active_model(&instance, &kind, &id);
+            if s.cmds.send(crate::state::Cmd::SetModel(qualified)).is_err() {
+                s.notices.push(crate::state::Notice {
+                    text: "The agent connection is closed.".to_owned(),
+                    kind: crate::state::NoticeKind::Error,
+                });
+            }
         })
         .child(
             col()
@@ -615,6 +684,375 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         .child(text(context).font(crate::view::mono_ui()).color(t.text3))
         .child(text(price).font(crate::view::mono_ui()).color(t.text3))
         .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
+}
+
+// --- MCP -----------------------------------------------------------------
+
+fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let mut pane = col().key("mcp-pane").w_full().gap(space::S3).child(
+        row()
+            .key("mcp-header")
+            .w_full()
+            .center_y()
+            .child(page_header("MCP", "", t).grow(1.0))
+            .child(
+                el().key("add-mcp-server")
+                    .role("button")
+                    .label("Add MCP server")
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(radius::SM)
+                    .hover(t.elevated)
+                    .on_press(|s: &mut App| {
+                        s.settings.mcp_add = Some(crate::state::AddMcpServer::default());
+                    })
+                    .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+            ),
+    );
+    if s.mcp.loading && s.mcp.snapshot.is_none() {
+        pane = pane.child(
+            text("Loading MCP servers…")
+                .font(type_::LABEL)
+                .color(t.text3),
+        );
+    }
+    if let Some(error) = &s.mcp.error {
+        pane = pane.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    let Some(snapshot) = &s.mcp.snapshot else {
+        return pane;
+    };
+    for notice in &snapshot.notices {
+        pane = pane.child(text(notice.clone()).font(type_::LABEL).color(t.warn).wrap());
+    }
+    if snapshot.servers.is_empty() {
+        pane = pane.child(
+            text("No MCP servers are configured. Use the plus button to add one.")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        );
+    }
+    for (name, entry) in &snapshot.servers {
+        let globally_muted = snapshot.disabled.contains("*");
+        let muted = snapshot.disabled.contains(name) || globally_muted;
+        let target = entry
+            .command
+            .as_ref()
+            .map(|command| command.join(" "))
+            .or_else(|| entry.url.clone())
+            .unwrap_or_else(|| "invalid server entry".to_owned());
+        let transport = if entry.command.is_some() {
+            "stdio"
+        } else {
+            "HTTP"
+        };
+        let extras = match (entry.env.len(), entry.headers.len()) {
+            (0, 0) => String::new(),
+            (env, 0) => format!(
+                " · {env} environment {}",
+                if env == 1 { "value" } else { "values" }
+            ),
+            (0, headers) => format!(
+                " · {headers} {}",
+                if headers == 1 { "header" } else { "headers" }
+            ),
+            (env, headers) => format!(" · {env} environment values · {headers} headers"),
+        };
+        let toggle_name = name.clone();
+        let remove_name = name.clone();
+        let confirming = s.mcp.remove.as_deref() == Some(name.as_str());
+        pane = pane.child(
+            col()
+                .key(format!("mcp-server-{name}"))
+                .w_full()
+                .padding(space::S3)
+                .gap(space::S2)
+                .radius(radius::MD)
+                .fill(t.surface)
+                .border(1.0, t.border)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(space::S2)
+                        .child(
+                            text(name.clone())
+                                .font(type_::LABEL)
+                                .color(t.text)
+                                .truncate(),
+                        )
+                        .child(rune::el().grow(1.0).min_w(0.0))
+                        .child(
+                            text(if muted { "Muted" } else { "Enabled" })
+                                .font(type_::SECTION)
+                                .color(if muted { t.text3 } else { t.ok }),
+                        ),
+                )
+                .child(
+                    text(if entry.description.is_empty() {
+                        "No description".to_owned()
+                    } else {
+                        entry.description.clone()
+                    })
+                    .font(type_::LABEL)
+                    .color(t.text2)
+                    .wrap(),
+                )
+                .child(
+                    text(format!("{transport} · {target}{extras}"))
+                        .font(crate::view::mono_ui())
+                        .color(t.text3)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(space::S2)
+                        .child(rune::el().grow(1.0).min_w(0.0))
+                        .child(if globally_muted {
+                            rune::el()
+                        } else {
+                            Button::new(if muted { "Enable" } else { "Mute" })
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(move |s: &mut App| {
+                                    send_mcp(
+                                        s,
+                                        crate::mcp::Command::SetDisabled {
+                                            name: toggle_name.clone(),
+                                            disabled: !muted,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                        })
+                        .child(
+                            Button::new(if confirming {
+                                "Confirm remove"
+                            } else {
+                                "Remove"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |s: &mut App| {
+                                if s.mcp.remove.as_deref() == Some(remove_name.as_str()) {
+                                    send_mcp(
+                                        s,
+                                        crate::mcp::Command::Remove {
+                                            name: remove_name.clone(),
+                                        },
+                                    );
+                                } else {
+                                    s.mcp.remove = Some(remove_name.clone());
+                                }
+                            })
+                            .build(k),
+                        ),
+                ),
+        );
+    }
+    pane
+}
+
+fn mcp_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.mcp_add else {
+        return;
+    };
+    let stdio = add.transport == 0;
+    let mut form = col()
+        .key("mcp-server-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(mcp_field(
+            "Name",
+            &add.name,
+            "jira",
+            t,
+            |add| &mut add.name,
+            false,
+        ))
+        .child(mcp_field(
+            "Description",
+            &add.description,
+            "What this server lets the agent do",
+            t,
+            |add| &mut add.description,
+            false,
+        ))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::S3)
+                .child(text("Transport").font(type_::LABEL).color(t.text))
+                .child(rune::el().grow(1.0).min_w(0.0))
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "mcp-transport",
+                    &[("Stdio", "stdio"), ("HTTP", "http")],
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        if let Some(add) = s.settings.mcp_add.as_mut() {
+                            add.transport = usize::from(value == "http");
+                            add.error = None;
+                        }
+                    },
+                    |s: &App, value| {
+                        s.settings
+                            .mcp_add
+                            .as_ref()
+                            .is_some_and(|add| (value == "http") == (add.transport == 1))
+                    },
+                )),
+        );
+    if stdio {
+        form = form
+            .child(mcp_field(
+                "Command",
+                &add.command,
+                "npx -y @modelcontextprotocol/server-example",
+                t,
+                |add| &mut add.command,
+                false,
+            ))
+            .child(mcp_field(
+                "Environment (optional)",
+                &add.env,
+                "API_KEY=value\nOTHER=value",
+                t,
+                |add| &mut add.env,
+                true,
+            ));
+    } else {
+        form = form
+            .child(mcp_field(
+                "URL",
+                &add.url,
+                "https://example.com/mcp",
+                t,
+                |add| &mut add.url,
+                false,
+            ))
+            .child(mcp_field(
+                "Headers (optional)",
+                &add.headers,
+                "Authorization=Bearer …",
+                t,
+                |add| &mut add.headers,
+                true,
+            ));
+    }
+    if let Some(error) = &add.error {
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(rune::el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.mcp_add = None)
+                    .build(k),
+            )
+            .child(if s.mcp.loading {
+                text("Saving…").font(type_::LABEL).color(t.text3)
+            } else {
+                Button::new("Add server")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| save_mcp_server(s))
+                    .build(k)
+            }),
+    );
+    Dialog::new("add-mcp-server-dialog", "Add MCP server")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut App| s.settings.mcp_add = None)
+        .child(form)
+        .build(k, layer);
+}
+
+fn mcp_field(
+    label: &'static str,
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    t: &Theme,
+    on_edit: fn(&mut crate::state::AddMcpServer) -> &mut rune::TextEdit,
+    multiline: bool,
+) -> El {
+    let field = TextField::new(label, edit)
+        .placeholder(placeholder)
+        .on_edit(move |s: &mut App| {
+            on_edit(
+                s.settings
+                    .mcp_add
+                    .as_mut()
+                    .expect("the MCP server form is open"),
+            )
+        });
+    let field = if multiline { field.multiline() } else { field };
+    let field = field.build(&palette::kit(*t)).w_full();
+    if multiline { field.h(88.0) } else { field }
+}
+
+fn save_mcp_server(s: &mut App) {
+    let result = (|| {
+        let add = s
+            .settings
+            .mcp_add
+            .as_ref()
+            .expect("the save button only exists in the form");
+        let name = add.name.text.trim().to_owned();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "Use lowercase letters, digits, hyphens, or underscores for the name.".to_owned(),
+            );
+        }
+        if s.mcp
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.servers.contains_key(&name))
+        {
+            return Err("An MCP server with that name already exists.".to_owned());
+        }
+        let mut entry = crate::mcp::ServerEntry {
+            description: add.description.text.trim().to_owned(),
+            ..crate::mcp::ServerEntry::default()
+        };
+        if add.transport == 0 {
+            entry.command = Some(crate::mcp::parse_command(&add.command.text)?);
+            entry.env = crate::mcp::parse_map(&add.env.text)?;
+        } else {
+            let url = add.url.text.trim().to_owned();
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err("Enter an http:// or https:// URL.".to_owned());
+            }
+            entry.url = Some(url);
+            entry.headers = crate::mcp::parse_map(&add.headers.text)?;
+        }
+        Ok((name, entry))
+    })();
+    match result {
+        Ok((name, entry)) => {
+            if let Some(add) = s.settings.mcp_add.as_mut() {
+                add.error = None;
+            }
+            send_mcp(s, crate::mcp::Command::Put { name, entry });
+        }
+        Err(error) => {
+            if let Some(add) = s.settings.mcp_add.as_mut() {
+                add.error = Some(error);
+            }
+        }
+    }
 }
 
 // --- Appearance ----------------------------------------------------------
@@ -919,6 +1357,7 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
         .child(
             TextField::new("Filter", &s.settings.font_filter)
                 .placeholder("Type part of a font name")
+                .on_edit(|s: &mut App| &mut s.settings.font_filter)
                 .build(k),
         )
         .child(

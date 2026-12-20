@@ -85,7 +85,7 @@ pub fn named_family(name: &str) -> rune::tok::Family {
         .lock()
         .unwrap();
     rune::tok::Family::Named(
-        *map.entry(name.to_owned())
+        map.entry(name.to_owned())
             .or_insert_with(|| Box::leak(name.to_owned().into_boxed_str())),
     )
 }
@@ -314,7 +314,7 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
         .fill(bg)
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
-            if !s.running {
+            if !s.turn_pending() {
                 s.loading_session = true;
                 s.cmds.send(crate::state::Cmd::Resume(path.clone())).ok();
             }
@@ -346,24 +346,24 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .pt(space::S3)
         .pb(space::S3)
         .gap(10.0);
-    if s.rows.is_empty() && s.live.is_none() && !s.running {
+    if s.rows.is_empty() && s.live.is_none() && !s.turn_pending() {
         content = content.child(empty_state(s, t, k));
     }
     for (index, row) in s.rows.iter().enumerate() {
         content = content.child(row_view(s, t, k, row, index));
     }
-    if let Some(live) = &s.live {
-        if !live.text.is_empty() {
-            content = content.child(
-                col().key("live-assistant").w_full().child(
-                    Markdown::new(live.text.as_str())
-                        .selectable(true)
-                        .wrap_code(true)
-                        .wrap_anywhere(true)
-                        .build(&content_kit(s, k)),
-                ),
-            );
-        }
+    if let Some(live) = &s.live
+        && !live.text.is_empty()
+    {
+        content = content.child(
+            col().key("live-assistant").w_full().child(
+                Markdown::new(live.text.as_str())
+                    .selectable(true)
+                    .wrap_code(true)
+                    .wrap_anywhere(true)
+                    .build(&content_kit(s, k)),
+            ),
+        );
     }
 
     // The bar attaches after the content child: it wraps the
@@ -509,6 +509,20 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .color(t.text3)
             .wrap_anywhere()
             .pt(4.0),
+        Row::Automatic(line) => col()
+            .key(format!("automatic-{index}"))
+            .w_full()
+            .px(space::S3)
+            .py(space::S2)
+            .radius(radius::MD)
+            .fill(t.surface)
+            .border(1.0, t.border)
+            .child(
+                text(line.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .font(type_::LABEL)
+                    .color(t.text2)
+                    .wrap_anywhere(),
+            ),
         Row::TurnError(err) => col()
             .key(format!("error-{index}"))
             .w_full()
@@ -596,7 +610,9 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     // prose and indented under it, like the terminal's own tool lines.
     // A sudo/doas command reads bold and warn-yellow, rhema-code's
     // elevated mark; a failed call ends with a red `Failed.`
-    let command = is_bash.then(|| tool.pretty_args());
+    let command = is_bash
+        .then(|| tool.pretty_args())
+        .filter(|command| !command.trim().is_empty());
     let (head_icon, mut head_label, label_mono, elevated) =
         match command.as_deref().and_then(crate::intents::summary) {
             Some((icon, sentence, more, elevated)) => {
@@ -606,12 +622,19 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 }
                 (icon, label, false, elevated)
             }
-            None => (
-                &icons::SQUARE_TERMINAL,
-                command.unwrap_or_else(|| tool.label()),
-                true,
-                false,
-            ),
+            None => {
+                let label = command.unwrap_or_else(|| tool.label());
+                (
+                    &icons::SQUARE_TERMINAL,
+                    if label.trim().is_empty() {
+                        tool.name.clone()
+                    } else {
+                        label
+                    },
+                    true,
+                    false,
+                )
+            }
         };
     if elevated {
         head_label.push_str("  ·  elevated");
@@ -776,8 +799,7 @@ fn running_strip(s: &App, t: &Theme) -> El {
     });
     // Clamped so a clock jump mid-run cannot spell nonsense.
     let elapsed = now_ms()
-        .checked_sub(live.started_ms)
-        .unwrap_or(0)
+        .saturating_sub(live.started_ms)
         .div_ceil(1000)
         .min(3600);
     let phase = match &live.phase {
@@ -907,7 +929,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let send_button = el()
         .key("send")
         .role("button")
-        .label("Send")
+        .label(if running { "Cancel" } else { "Send" })
         .size(28.0, 28.0)
         .center()
         .radius(radius::SM)
@@ -921,7 +943,13 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         } else {
             t.accent.alpha(0.85)
         })
-        .on_press(|s: &mut App| submit(s))
+        .on_press(|s: &mut App| {
+            if s.turn_pending() {
+                cancel(s);
+            } else {
+                submit(s);
+            }
+        })
         .child(
             icon(if running { &icons::X } else { &icons::ARROW_UP }, 15.0).color(if running {
                 t.text2
@@ -1037,7 +1065,7 @@ fn attach_bytes(s: &mut App, name: &str, bytes: &[u8]) {
         return;
     };
     use base64::Engine as _;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let preview = s
         .images
         .as_ref()
@@ -1092,6 +1120,13 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
     if prompt.is_empty() && s.pending.is_empty() {
         return;
     }
+    if s.backend.is_none() {
+        s.notices.push(crate::state::Notice {
+            text: "The agent is still connecting.".to_owned(),
+            kind: crate::state::NoticeKind::Info,
+        });
+        return;
+    }
     let pending = std::mem::take(&mut s.pending);
     s.composer = rune::TextEdit::default();
     // The prompt shows as sent immediately; the worker queues it.
@@ -1106,17 +1141,45 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
             preview: image.preview,
         })
         .collect();
-    let worker_images = images.clone();
-    s.rows.push(Row::User {
-        text: prompt.clone(),
-        images: sent,
-    });
-    s.cmds
-        .send(crate::state::Cmd::Submit {
-            prompt,
-            images: worker_images,
-        })
-        .ok();
+    let defer = s.turn_pending();
+    let queued = crate::state::QueuedPrompt {
+        prompt: prompt.clone(),
+        sent,
+    };
+    if defer {
+        s.queued.push(queued);
+    } else {
+        s.rows.push(Row::User {
+            text: queued.prompt,
+            images: queued.sent,
+        });
+        s.awaiting_turn = true;
+    }
+    if s.cmds
+        .send(crate::state::Cmd::Submit { prompt, images })
+        .is_err()
+    {
+        if defer {
+            s.queued.pop();
+        } else {
+            s.awaiting_turn = false;
+            s.rows.pop();
+        }
+        s.notices.push(crate::state::Notice {
+            text: "the agent connection is closed".to_owned(),
+            kind: crate::state::NoticeKind::Error,
+        });
+    }
+}
+
+/// Stops the foreground turn and drops prompts still waiting for their
+/// own Running update. The agent drains the same parked prompts.
+pub(crate) fn cancel(s: &mut App) {
+    s.queued.clear();
+    // Keep an accepted, not-yet-running prompt pending until its
+    // cancelled Running/Idle pair arrives. Otherwise a new prompt can
+    // slip in and inherit the old turn's terminal update.
+    s.cmds.send(crate::state::Cmd::Cancel).ok();
 }
 
 /// Decodes previews for rows that came back with images and no

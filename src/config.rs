@@ -122,10 +122,10 @@ impl Cfg {
     pub fn remove_instance(&mut self, name: &str) -> Result<()> {
         let secrets = self.home.secret_store();
         let mut profile = self.profile();
-        if let Some(instance) = profile.remove_instance(name) {
-            if let Some(secret_ref) = &instance.secret_ref {
-                let _ = secrets.delete(secret_ref);
-            }
+        if let Some(instance) = profile.remove_instance(name)
+            && let Some(secret_ref) = &instance.secret_ref
+        {
+            let _ = secrets.delete(secret_ref);
         }
         self.doc
             .settings
@@ -135,6 +135,7 @@ impl Cfg {
         self.save()
     }
 
+    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
     /// Points the profile at an instance's model: the instance and its
     /// kind become active, the model id is stored bare.
     pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
@@ -220,10 +221,10 @@ pub fn profile_can_serve(
 /// (`$XDG_CACHE_HOME/rhema/sessions`), so a session saved here resumes
 /// there and the other way around.
 pub fn sessions_base(home: &Home) -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CACHE_HOME") {
-        if !dir.trim().is_empty() {
-            return Path::new(&dir).join("rhema").join("sessions");
-        }
+    if let Ok(dir) = std::env::var("XDG_CACHE_HOME")
+        && !dir.trim().is_empty()
+    {
+        return Path::new(&dir).join("rhema").join("sessions");
     }
     rhema_config::user_home()
         .map(|user| user.join(".cache").join("rhema").join("sessions"))

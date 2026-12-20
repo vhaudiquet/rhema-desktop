@@ -50,6 +50,9 @@ pub struct Worker {
     /// handshake. The default backend; `None` falls back to the
     /// embedded agent, when the build carries it.
     acp: Option<crate::acp::Acp>,
+    /// Monotonic id for ACP candidates; the UI accepts only the latest
+    /// published generation.
+    generation: u64,
     // The embedded backend's state: present only when the binary
     // carries the `embedded` feature.
     #[cfg(feature = "embedded")]
@@ -228,6 +231,7 @@ pub fn start(
         waker: waker.clone(),
         approval: gate.clone(),
         acp: None,
+        generation: 0,
         home: cfg.home.clone(),
         sessions_base: config::sessions_base(&cfg.home),
         cfg,
@@ -253,6 +257,7 @@ pub fn start(
         events: event_tx.clone(),
         waker: waker.clone(),
         acp: None,
+        generation: 0,
         cfg,
     };
     #[cfg(feature = "embedded")]
@@ -305,12 +310,7 @@ impl Worker {
         // agent serves when asked (RHEMA_DESKTOP_ACP=0) or as the
         // fallback, when the build carries it.
         if crate::acp::enabled() {
-            match crate::acp::Acp::start(
-                rt.handle(),
-                self.cfg.workspace.clone(),
-                self.events.clone(),
-                self.waker.clone(),
-            ) {
+            match self.start_acp(rt.handle()) {
                 Ok(handle) => {
                     self.acp = Some(handle);
                     loop {
@@ -354,6 +354,7 @@ impl Worker {
         }
         #[cfg(feature = "embedded")]
         {
+            let _ = self.events.send(UiEvent::BackendGeneration(0));
             match self.resolve_backend() {
                 Ok(info) => {
                     let _ = self.events.send(UiEvent::BackendReady(info));
@@ -392,10 +393,11 @@ impl Worker {
                     self.queued.push((prompt, images));
                     // Every queued prompt is its own turn, in order.
                     while let Some((prompt, images)) = self.next_prompt() {
-                        self.run_turn(&rt, prompt, images);
+                        self.run_turn(rt, prompt, images);
                     }
                 }
                 Cmd::Cancel => {
+                    self.queued.clear();
                     if let Some(cancel) = self.cancel_flag.clone() {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -403,9 +405,16 @@ impl Worker {
                 Cmd::Resume(path) => self.resume(path),
                 Cmd::NewSession => self.new_session(),
                 Cmd::SetModel(model) => self.set_model(model),
-                Cmd::FetchCatalog => self.fetch_catalog(&rt),
+                Cmd::FetchCatalog => self.fetch_catalog(rt),
+                Cmd::Mcp(command) => {
+                    let _ = self.events.send(UiEvent::McpFailed {
+                        error: "MCP settings need the ACP backend in this build".to_owned(),
+                        action: command.action(),
+                    });
+                }
                 Cmd::RebuildBackend => {
                     self.queued.clear();
+                    let _ = self.events.send(UiEvent::BackendGeneration(0));
                     match self.resolve_backend() {
                         Ok(info) => {
                             let _ = self.events.send(UiEvent::BackendReady(info));
@@ -426,26 +435,56 @@ impl Worker {
             }
             return;
         }
-        self.dispatch_acp(cmd);
+        self.dispatch_acp(rt, cmd);
     }
 
-    /// A command on the ACP backend: forward it. Busy gating is the
-    /// agent's (it parks prompts), the UI already drew queued bubbles,
-    /// and only the actions the embedded path refuses mid-turn stay
-    /// refused for the same UX.
-    fn dispatch_acp(&mut self, cmd: Cmd) {
+    /// A command on the ACP backend: forward it. The agent parks
+    /// prompts, and the UI holds queued bubbles until each turn starts.
+    /// Actions the embedded path refuses mid-turn stay refused here.
+    fn dispatch_acp(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
         let Some(acp) = self.acp.as_ref() else {
+            match cmd {
+                Cmd::Mcp(command) => {
+                    let _ = self.events.send(UiEvent::McpFailed {
+                        error: "the ACP agent is not connected".to_owned(),
+                        action: command.action(),
+                    });
+                }
+                Cmd::Submit { .. } => {
+                    let _ = self.events.send(UiEvent::TurnDone {
+                        ok: false,
+                        error: Some("the ACP agent is not connected".to_owned()),
+                        cost: 0.0,
+                    });
+                }
+                _ => {
+                    let _ = self.events.send(UiEvent::Notice(
+                        "the ACP agent is not connected".to_owned(),
+                        crate::state::NoticeKind::Error,
+                    ));
+                }
+            }
+            wake(&self.waker);
             return;
         };
         match cmd {
             Cmd::Submit { prompt, images } => acp.submit(prompt, images),
             Cmd::Cancel => acp.cancel(),
+            Cmd::Resume(_) | Cmd::NewSession | Cmd::SetModel(_) | Cmd::RebuildBackend
+                if self.busy_running() =>
+            {
+                let _ = self.events.send(UiEvent::Notice(
+                    "wait for the current turn before changing the session or model".to_owned(),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+            }
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
-            Cmd::NewSession | Cmd::SetModel(_) | Cmd::RebuildBackend if self.busy_running() => {}
             Cmd::NewSession => acp.new_session(),
             Cmd::SetModel(qualified) => acp.set_model(qualified),
             Cmd::FetchCatalog => acp.catalog(),
-            Cmd::RebuildBackend => self.restart_acp(),
+            Cmd::Mcp(command) => acp.mcp(command),
+            Cmd::RebuildBackend => self.restart_acp(rt),
             // "Always allow" already rode the wire's answer; the
             // desktop's session set is the embedded gate's.
             Cmd::AllowAlways(_) => {}
@@ -464,51 +503,42 @@ impl Worker {
         }
     }
 
-    /// Tears the ACP subprocess down and spawns a fresh one; the old
-    /// session survives in the agent's store.
-    fn restart_acp(&mut self) {
-        if let Some(old) = self.acp.take() {
-            old.shutdown();
-        }
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle,
-            Err(_) => return,
-        };
-        match crate::acp::Acp::start(
-            &handle,
+    /// Starts a candidate without publishing its events. Success puts
+    /// the generation boundary in the UI queue before the buffered
+    /// handshake events; failure leaves the current generation live.
+    fn start_acp(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+    ) -> std::result::Result<crate::acp::Acp, anyhow::Error> {
+        self.generation += 1;
+        let generation = self.generation;
+        let acp = crate::acp::Acp::start_generated(
+            handle,
             self.cfg.workspace.clone(),
             self.events.clone(),
             self.waker.clone(),
-        ) {
-            Ok(handle) => self.acp = Some(handle),
+            generation,
+        )?;
+        let _ = self.events.send(UiEvent::BackendGeneration(generation));
+        acp.activate();
+        wake(&self.waker);
+        Ok(acp)
+    }
+
+    /// Spawns and handshakes a fresh ACP subprocess before shutting
+    /// down the old one. A failed restart leaves the current client live.
+    fn restart_acp(&mut self, rt: &tokio::runtime::Runtime) {
+        match self.start_acp(rt.handle()) {
+            Ok(new) => {
+                if let Some(old) = self.acp.replace(new) {
+                    old.shutdown();
+                }
+            }
             Err(err) => {
                 let _ = self.events.send(UiEvent::Notice(
-                    format!("ACP agent unavailable ({err:#})"),
+                    format!("ACP agent restart failed ({err:#}); keeping the current session"),
                     crate::state::NoticeKind::Error,
                 ));
-                #[cfg(feature = "embedded")]
-                {
-                    // The embedded agent takes over, the same fallback
-                    // the boot has.
-                    match self.resolve_backend() {
-                        Ok(info) => {
-                            let _ = self.events.send(UiEvent::BackendReady(info));
-                        }
-                        Err(fallback) => {
-                            let _ = self
-                                .events
-                                .send(UiEvent::BackendFailed(format!("{fallback:#}")));
-                        }
-                    }
-                    self.refresh_sessions();
-                }
-                #[cfg(not(feature = "embedded"))]
-                {
-                    let _ = self.events.send(UiEvent::BackendFailed(format!(
-                        "the ACP agent cannot restart ({err:#}); this build has no \
-                         embedded agent"
-                    )));
-                }
             }
         }
     }
@@ -753,8 +783,7 @@ impl Worker {
     fn session_id(&self) -> Option<String> {
         self.checkpoint
             .as_ref()
-            .map(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-            .flatten()
+            .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
     }
 
     /// Allocates the checkpoint path before the first turn, so a

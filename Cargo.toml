@@ -41,9 +41,8 @@ rand = "0.10"
 tempfile = "3"
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-# The ACP client: the desktop's optional backend drives a `rhema acp`
-# subprocess. v2's schema is unstable in the SDK, gated like the
-# agent's own adapter gates it.
+# The default backend drives a `rhema acp` subprocess. v2's schema is
+# unstable in the SDK, gated like the agent's own adapter gates it.
 agent-client-protocol = { version = "5.6", features = [
     "process",
     "unstable_protocol_v2",

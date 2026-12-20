@@ -184,7 +184,7 @@ pub fn session_wire(spec: SessionSpec) -> (HostAgentConfig, SessionWiring) {
         true => BTreeMap::new(),
         false => placement()
             .place(&kits, inherited.as_deref())
-            .map(|placed| (*placed).env.clone())
+            .map(|placed| placed.env.clone())
             .unwrap_or_default(),
     };
     shell_env.extend(mcp.env.clone());
