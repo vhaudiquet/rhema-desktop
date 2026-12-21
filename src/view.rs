@@ -508,24 +508,13 @@ fn workspace_header(
                 } else {
                     &icons::CHEVRON_DOWN
                 },
-                13.0,
+                14.0,
             )
             .color(t.text3),
         )
         .child(
-            icon(
-                if collapsed {
-                    &icons::FOLDER
-                } else {
-                    &icons::FOLDER_OPEN
-                },
-                13.0,
-            )
-            .color(if active { t.accent_text } else { t.text3 }),
-        )
-        .child(
             text(label.to_owned())
-                .font(type_::LABEL)
+                .font(type_::SECTION)
                 .color(if active { t.text2 } else { t.text3 })
                 .truncate()
                 .grow(1.0)
@@ -565,24 +554,30 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
             }
         })
         .child(
-            col()
+            icon(&icons::SQUARE_TERMINAL, 14.0).color(if running {
+                t.running
+            } else if active {
+                t.accent_text
+            } else {
+                t.text3
+            }),
+        )
+        .child(
+            text(title)
+                .font(type_::LABEL)
+                .truncate()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
-                .child(text(title).font(type_::LABEL).truncate().color(if active {
-                    t.accent_text
-                } else {
-                    t.text
-                }))
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .children(
-                            running.then(|| text("Running").font(type_::LABEL).color(t.running)),
-                        )
-                        .child(text(metadata).font(mono_ui()).color(t.text3).truncate()),
-                ),
+                .color(if active { t.accent_text } else { t.text }),
+        )
+        .child(
+            if running {
+                text("Running").font(type_::LABEL).color(t.running)
+            } else {
+                text(metadata)
+                    .font(type_::MONO_CAPTION.mono())
+                    .color(t.text3)
+            },
         )
 }
 
