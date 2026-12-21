@@ -6,9 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufReader, Read as _};
+use std::io::{BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,6 +21,10 @@ use crate::state::{BackendSnapshot, LiveActivity, LivePhase, SessionRow, UiEvent
 const SSH_TIMEOUT: Duration = Duration::from_secs(20);
 /// One more second than the launcher leaves for the broker's first listen.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Uploading a broker can take longer than the short launcher probe.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// The launcher's distinct status for a missing remote executable.
+const BROKER_NOT_INSTALLED: i32 = 42;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -162,20 +166,39 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
         .unwrap_or_default();
     format!(
         "set -eu\n\
+         PATH=\"$HOME/.local/bin:${{PATH:-/usr/bin:/bin}}\"\n\
+         export PATH\n\
+         broker={broker}\n\
+         case \"$broker\" in\n\
+           */*)\n\
+             if [ ! -x \"$broker\" ]; then\n\
+               printf 'remote broker is not executable: %s\\n' \"$broker\" >&2\n\
+               exit {BROKER_NOT_INSTALLED}\n\
+             fi\n\
+             ;;\n\
+           *)\n\
+             if [ \"$broker\" = 'rhema-broker' ] && [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
+               broker=\"$HOME/.local/bin/rhema-broker\"\n\
+             elif command -v \"$broker\" >/dev/null 2>&1; then\n\
+               broker=$(command -v \"$broker\")\n\
+             else\n\
+               printf 'remote broker is not installed: %s\\n' \"$broker\" >&2\n\
+               exit {BROKER_NOT_INSTALLED}\n\
+             fi\n\
+             ;;\n\
+         esac\n\
          dir=\"$HOME/.cache/rhema/desktop\"\n\
          mkdir -p -m 700 \"$dir\"\n\
          socket=\"$dir\"/{socket_name}\n\
          log=\"$dir\"/{log_name}\n\
-         if {broker} --probe-socket \"$socket\" >/dev/null 2>&1; then\n\
+         if \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1; then\n\
            printf '%s\\n' \"$socket\"\n\
            exit 0\n\
          fi\n\
-         nohup env RHEMA_DESKTOP_ACP_COMMAND={rhema} RHEMA_DESKTOP_ACP_ARGS={acp_args} \
-{broker} --broker --socket \"$socket\" --workspace {workspace}{resume} \
->>\"$log\" 2>&1 </dev/null &\n\
+         nohup env RHEMA_DESKTOP_ACP_COMMAND={rhema} RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace {workspace}{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
          broker_pid=$!\n\
          i=0\n\
-         while ! {broker} --probe-socket \"$socket\" >/dev/null 2>&1; do\n\
+         while ! \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1; do\n\
            if ! kill -0 \"$broker_pid\" 2>/dev/null; then\n\
              printf 'remote broker exited; see %s\\n' \"$log\" >&2\n\
              exit 1\n\
@@ -200,7 +223,11 @@ fn ssh_binary() -> PathBuf {
 
 /// Applies the noninteractive options shared by the launcher and forward.
 fn ssh_command(environment: &RemoteEnvironment) -> Command {
-    let mut command = Command::new(ssh_binary());
+    ssh_command_using(&ssh_binary(), environment)
+}
+
+fn ssh_command_using(ssh: &Path, environment: &RemoteEnvironment) -> Command {
+    let mut command = Command::new(ssh);
     command
         .arg("-T")
         .arg("-o")
@@ -222,58 +249,261 @@ fn ssh_command(environment: &RemoteEnvironment) -> Command {
     command
 }
 
-/// Runs the short remote launcher with a hard local deadline.
-fn launch_broker(environment: &RemoteEnvironment) -> Result<String> {
-    let script = launcher_script(environment);
-    let mut child = ssh_command(environment)
+/// Runs one remote command without letting a blocked pipe hold the worker.
+/// Optional input is streamed to stdin, which keeps the upload on the same
+/// authenticated SSH connection and avoids a separate scp dependency.
+fn run_ssh(
+    environment: &RemoteEnvironment,
+    script: &str,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    operation: &str,
+) -> Result<Output> {
+    run_ssh_using(
+        &ssh_binary(),
+        environment,
+        script,
+        input,
+        timeout,
+        operation,
+    )
+}
+
+fn run_ssh_using(
+    ssh: &Path,
+    environment: &RemoteEnvironment,
+    script: &str,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    operation: &str,
+) -> Result<Output> {
+    let mut command = ssh_command_using(ssh, environment);
+    command
         .arg("-o")
         .arg("ClearAllForwardings=yes")
         .arg(&environment.host)
         .arg(script)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
+    let mut child = command
         .spawn()
         .context("cannot run ssh; install OpenSSH or set RHEMA_DESKTOP_SSH")?;
-    let stdout = child.stdout.take().expect("the launcher pipes stdout");
-    let stderr = child.stderr.take().expect("the launcher pipes stderr");
+    let input_thread = match (child.stdin.take(), input) {
+        (Some(mut stdin), Some(bytes)) => Some(std::thread::spawn(move || stdin.write_all(&bytes))),
+        (stdin, _) => {
+            drop(stdin);
+            None
+        }
+    };
+    let stdout = child
+        .stdout
+        .take()
+        .expect("the remote command pipes stdout");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("the remote command pipes stderr");
     let out_thread = std::thread::spawn(move || read_bytes(stdout));
     let err_thread = std::thread::spawn(move || read_bytes(stderr));
     let started = Instant::now();
     let status = loop {
         if let Some(status) = child
             .try_wait()
-            .context("cannot wait for the SSH launcher")?
+            .with_context(|| format!("cannot wait for {operation}"))?
         {
             break status;
         }
-        if started.elapsed() >= SSH_TIMEOUT {
+        if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "the SSH launcher timed out; check the host, key, and remote rhema-broker install"
-            );
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            if let Some(thread) = input_thread {
+                let _ = thread.join();
+            }
+            bail!("{operation} timed out");
         }
         std::thread::sleep(Duration::from_millis(40));
     };
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    if !status.success() {
+    let input_error = input_thread
+        .and_then(|thread| thread.join().ok())
+        .and_then(|result| result.err());
+    if status.success()
+        && let Some(error) = input_error
+    {
+        bail!("{operation} could not send its input: {error}");
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs the short remote launcher with a hard local deadline.
+fn launch_broker_once(environment: &RemoteEnvironment) -> Result<Output> {
+    run_ssh(
+        environment,
+        &launcher_script(environment),
+        None,
+        SSH_TIMEOUT,
+        "the SSH launcher",
+    )
+}
+
+fn launcher_socket(output: Output) -> Result<String> {
+    if !output.status.success() {
         bail!(
             "the SSH launcher failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let output = String::from_utf8_lossy(&stdout);
-    let socket = output
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
         .map(str::trim)
         .filter(|line| line.starts_with('/') && !line.contains(':'))
         .map(str::to_owned)
-        .context("the remote launcher did not print an absolute socket path")?;
-    Ok(socket)
+        .context("the remote launcher did not print an absolute socket path")
+}
+
+fn launch_broker(environment: &RemoteEnvironment) -> Result<String> {
+    let output = launch_broker_once(environment)?;
+    if output.status.code() == Some(BROKER_NOT_INSTALLED) {
+        install_broker(environment)?;
+        return launcher_socket(launch_broker_once(environment)?);
+    }
+    launcher_socket(output)
+}
+
+/// Finds the standalone broker built beside the desktop. An explicit path is
+/// useful for packaged apps and for supplying a binary for another platform.
+fn local_broker() -> Result<(PathBuf, String)> {
+    if let Some(path) = std::env::var_os("RHEMA_DESKTOP_BROKER") {
+        return verify_local_broker(PathBuf::from(path));
+    }
+    let executable = if cfg!(windows) {
+        "rhema-broker.exe"
+    } else {
+        "rhema-broker"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        candidates.push(parent.join(executable));
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(root) = manifest.parent() {
+        for profile in ["release", "debug"] {
+            candidates.push(root.join("target").join(profile).join(executable));
+        }
+    }
+    if let Ok(current) = std::env::current_dir() {
+        for profile in ["release", "debug"] {
+            candidates.push(current.join("target").join(profile).join(executable));
+        }
+    }
+    let path = candidates.into_iter().find(|path| path.is_file()).context(
+        "the remote rhema-broker is missing and no local broker was found. \
+             Build one with `cargo build --release -p rhema-desktop-backend --bin rhema-broker`, \
+             or set RHEMA_DESKTOP_BROKER to its path",
+    )?;
+    verify_local_broker(path)
+}
+
+fn verify_local_broker(path: PathBuf) -> Result<(PathBuf, String)> {
+    let output = Command::new(&path)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("cannot run the local broker at {}", path.display()))?;
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() || !version.starts_with("rhema-broker ") {
+        bail!(
+            "{} is not a runnable rhema-broker executable",
+            path.display()
+        );
+    }
+    Ok((path, version))
+}
+
+fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
+    install_broker_using(&ssh_binary(), environment)
+}
+
+fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) -> Result<()> {
+    if environment.broker_path != default_broker_path() {
+        bail!(
+            "the remote broker '{}' is missing. Automatic installation only manages the default \
+             'rhema-broker' path; install this custom path manually or use the default",
+            environment.broker_path
+        );
+    }
+    let (path, version) = local_broker()?;
+    upload_broker(ssh, environment, &path, &version)
+}
+
+fn upload_broker(
+    ssh: &Path,
+    environment: &RemoteEnvironment,
+    local: &Path,
+    version: &str,
+) -> Result<()> {
+    let bytes = std::fs::read(local)
+        .with_context(|| format!("cannot read the local broker at {}", local.display()))?;
+    let output = run_ssh_using(
+        ssh,
+        environment,
+        &install_script(version),
+        Some(bytes),
+        INSTALL_TIMEOUT,
+        "the rhema-broker install",
+    )?;
+    if !output.status.success() {
+        bail!(
+            "cannot install rhema-broker in remote ~/.local/bin: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Installs beside the user's other local executables. The new file is run
+/// before the atomic rename, so an incompatible upload never replaces a
+/// working broker and a failed upload leaves no partial executable behind.
+fn install_script(version: &str) -> String {
+    let expected = shell_quote(version);
+    format!(
+        "set -eu\n\
+         umask 077\n\
+         dir=\"$HOME/.local/bin\"\n\
+         mkdir -p \"$dir\"\n\
+         tmp=$(mktemp \"$dir/.rhema-broker.XXXXXX\")\n\
+         trap 'rm -f \"$tmp\"' EXIT\n\
+         trap 'exit 1' HUP INT TERM\n\
+         cat >\"$tmp\"\n\
+         chmod 700 \"$tmp\"\n\
+         if ! actual=$(\"$tmp\" --version 2>/dev/null); then\n\
+           printf 'the uploaded rhema-broker cannot run on %s/%s; use a broker built for this platform\\n' \"$(uname -s)\" \"$(uname -m)\" >&2\n\
+           exit 1\n\
+         fi\n\
+         if [ \"$actual\" != {expected} ]; then\n\
+           printf 'the uploaded rhema-broker reported %s instead of %s\\n' \"$actual\" {expected} >&2\n\
+           exit 1\n\
+         fi\n\
+         mv -f \"$tmp\" \"$dir/rhema-broker\"\n\
+         trap - EXIT HUP INT TERM\n\
+         printf 'installed %s to %s\\n' \"$actual\" \"$dir/rhema-broker\"\n"
+    )
 }
 
 fn read_bytes(mut reader: impl std::io::Read) -> Vec<u8> {
@@ -969,6 +1199,16 @@ pub fn connect(
 mod tests {
     use super::*;
 
+    // Between fork and exec, a child holds its parent's socket peers open.
+    // Keep process creation from racing the closed-peer write assertion.
+    static PROCESS_SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn process_spawn_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        PROCESS_SPAWN_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn environment() -> RemoteEnvironment {
         RemoteEnvironment {
             name: "box-1".to_owned(),
@@ -983,6 +1223,26 @@ mod tests {
         }
     }
 
+    fn write_executable(path: &Path, contents: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Executes the requested remote script with an isolated HOME. Options
+    /// are shifted away until only the SSH destination and script remain.
+    fn fake_ssh(directory: &Path, remote_home: &Path) -> PathBuf {
+        let ssh = directory.join("ssh-wrapper");
+        write_executable(
+            &ssh,
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nHOME={}\nPATH=/usr/bin:/bin\nexport HOME PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_quote(&remote_home.to_string_lossy())
+            ),
+        );
+        ssh
+    }
+
     #[test]
     fn shell_quotes_one_word_without_eval() {
         assert_eq!(shell_quote("a b"), "'a b'");
@@ -994,7 +1254,11 @@ mod tests {
     fn the_launcher_detaches_all_standard_streams() {
         let script = launcher_script(&environment());
         assert!(script.contains("nohup env RHEMA_DESKTOP_ACP_COMMAND='rhema'"));
-        assert!(script.contains("'rhema-broker' --broker --socket"));
+        assert!(script.contains("PATH=\"$HOME/.local/bin:${PATH:-/usr/bin:/bin}\""));
+        assert!(script.contains("broker='rhema-broker'"));
+        assert!(script.contains("broker=\"$HOME/.local/bin/rhema-broker\""));
+        assert!(script.contains("\"$broker\" --broker --socket"));
+        assert!(script.contains("exit 42"));
         assert!(script.contains("--probe-socket"));
         assert!(!script.contains("--resume-session"));
         assert!(script.contains(">>\"$log\" 2>&1 </dev/null &"));
@@ -1003,6 +1267,96 @@ mod tests {
         assert!(script.contains("mkdir -p -m 700"));
         assert!(!script.contains("chmod"));
         assert!(!script.contains("dev@example.com"));
+    }
+
+    #[test]
+    fn a_missing_broker_has_a_distinct_launcher_status() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let ssh = fake_ssh(temp.path(), &home);
+        let environment = environment();
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(BROKER_NOT_INSTALLED),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not installed"));
+    }
+
+    #[test]
+    fn a_missing_broker_is_uploaded_to_remote_local_bin() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let ssh = fake_ssh(temp.path(), &home);
+        let local = temp.path().join("local broker");
+        let source = "#!/bin/sh\nprintf '%s\\n' 'rhema-broker 0.1.0'\n";
+        write_executable(&local, source);
+
+        upload_broker(&ssh, &environment(), &local, "rhema-broker 0.1.0").unwrap();
+
+        let installed = home.join(".local/bin/rhema-broker");
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), source);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                installed.metadata().unwrap().permissions().mode() & 0o111,
+                0
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(installed.parent().unwrap())
+                .unwrap()
+                .count(),
+            1,
+            "the temporary upload was not left behind"
+        );
+    }
+
+    #[test]
+    fn an_incompatible_upload_is_not_installed() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let ssh = fake_ssh(temp.path(), &home);
+        let local = temp.path().join("wrong-platform-broker");
+        write_executable(&local, "#!/bin/sh\nexit 1\n");
+
+        let error = upload_broker(&ssh, &environment(), &local, "rhema-broker 0.1.0")
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("cannot run on"), "{error}");
+        assert!(!home.join(".local/bin/rhema-broker").exists());
+        assert_eq!(
+            std::fs::read_dir(home.join(".local/bin")).unwrap().count(),
+            0,
+            "the failed temporary upload was not cleaned up"
+        );
+    }
+
+    #[test]
+    fn automatic_install_does_not_replace_a_custom_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(temp.path(), &temp.path().join("home"));
+        let mut environment = environment();
+        environment.broker_path = "/opt/rhema/bin/rhema-broker".to_owned();
+        let error = install_broker_using(&ssh, &environment)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("custom path"), "{error}");
     }
 
     #[test]
@@ -1338,6 +1692,7 @@ mod tests {
 
     #[test]
     fn a_write_failure_and_reader_wakeup_emit_one_failure() {
+        let _spawn_guard = process_spawn_test_guard();
         let (writer, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         let (shared, rx, busy) = test_shared();
         shared.activate();

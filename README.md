@@ -114,8 +114,19 @@ Build the server binary without the desktop or Rune:
 
     cargo build --release -p rhema-desktop-backend --bin rhema-broker
 
-Copy `target/release/rhema-broker` and a compatible `rhema` binary to
-the server. The desktop app is not needed there. Use the same Rhema
+Keep `target/release/rhema-broker` beside the desktop executable. When
+the default remote broker path is missing, the desktop uploads that
+standalone binary over SSH and installs it as
+`~/.local/bin/rhema-broker`. It checks the uploaded binary with
+`--version` before atomically moving it into place. Set
+`RHEMA_DESKTOP_BROKER` to use a different local broker path, including
+in a packaged app. The desktop app is not needed on the server.
+
+The uploaded broker must match the remote OS and architecture; the
+install stops without replacing the destination when it cannot run
+there. Provide a matching binary through `RHEMA_DESKTOP_BROKER`, or
+install it manually for cross-platform attachments. A compatible
+`rhema` binary must also be installed on the server. Use the same Rhema
 Desktop release for the local app and remote broker. Environments saved
 by older versions remain readable, but edit their executable path to
 point at `rhema-broker`.
