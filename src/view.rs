@@ -172,15 +172,13 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
             .max_w(420.0),
     };
 
-    row()
-        .key("titlebar")
-        .w_full()
-        .h(TITLEBAR_H)
+    let mut sidebar_controls = row()
+        .key("titlebar-sidebar")
+        .h_full()
         .pl(leading_controls + space::S6)
-        .pr(space::S2)
+        .pr(space::S3)
         .gap(space::S2)
         .center_y()
-        .window_drag()
         .child(title_button(
             s,
             "tb-sidebar",
@@ -190,7 +188,30 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
             |s: &mut App| {
                 s.sidebar_open = !s.sidebar_open;
             },
-        ))
+        ));
+    if s.sidebar_open {
+        sidebar_controls = sidebar_controls.w(SIDEBAR_W).child(spacer());
+    }
+    sidebar_controls = sidebar_controls.child(title_button(
+        s,
+        "tb-new",
+        "New conversation (Ctrl+N)",
+        &icons::PLUS,
+        t,
+        |s: &mut App| {
+            s.cmds.send(crate::state::Cmd::NewSession).ok();
+        },
+    ));
+
+    row()
+        .key("titlebar")
+        .w_full()
+        .h(TITLEBAR_H)
+        .pr(space::S2)
+        .gap(space::S2)
+        .center_y()
+        .window_drag()
+        .child(sidebar_controls)
         .child(workspace_title)
         .child(spacer())
         .child(title_button(
@@ -230,29 +251,6 @@ fn title_button(
 // --- Sidebar -------------------------------------------------------------
 
 fn sidebar(s: &App, t: &Theme) -> El {
-    let header = row()
-        .key("sidebar-header")
-        .w_full()
-        .h(44.0)
-        .px(space::S3)
-        .gap(space::S2)
-        .center_y()
-        .child(text("Sessions").font(type_::SECTION).color(t.text3))
-        .child(spacer())
-        .child(
-            el().key("sidebar-new")
-                .role("button")
-                .label("New conversation")
-                .size(26.0, 26.0)
-                .center()
-                .radius(radius::SM)
-                .hover(t.elevated)
-                .on_press(|s: &mut App| {
-                    s.cmds.send(crate::state::Cmd::NewSession).ok();
-                })
-                .child(icon(&icons::PLUS, 14.0).color(t.text2)),
-        );
-
     let mut list = col()
         .key("session-list")
         .w_full()
@@ -332,7 +330,6 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .h_full()
         .pt(TITLEBAR_H + HAIR)
         .fill(t.surface)
-        .child(header)
         .child(list)
         .child(el().key("hairline-sidebar").w_full().h(HAIR).fill(t.border))
         .child(footer)
