@@ -342,6 +342,7 @@ struct AcpCandidate {
     acp: Connection,
     active: Option<String>,
     workspace: PathBuf,
+    workspace_home: PathBuf,
     socket_path: Option<String>,
     generation: u64,
 }
@@ -683,16 +684,25 @@ impl Worker {
         // Candidate events use the next generation, but a failed handshake
         // must leave the published generation unchanged for the old backend.
         let generation = self.generation + 1;
-        let (acp, workspace, socket_path) = match environment {
+        let (acp, workspace, workspace_home, socket_path) = match environment {
             Some(environment) => {
-                let workspace = environment.workspace.clone();
-                let (connection, socket_path) = crate::remote::connect(
+                let (connection, socket_path, workspace_home) = crate::remote::connect(
                     &environment,
                     self.events.clone(),
                     self.waker.clone(),
                     generation,
                 )?;
-                (Connection::Remote(connection), workspace, Some(socket_path))
+                let workspace = if environment.workspace.as_os_str().is_empty() {
+                    workspace_home.clone()
+                } else {
+                    environment.workspace.clone()
+                };
+                (
+                    Connection::Remote(connection),
+                    workspace,
+                    workspace_home,
+                    Some(socket_path),
+                )
             }
             None => {
                 let connection = crate::acp::Acp::start_generated(
@@ -706,6 +716,7 @@ impl Worker {
                 (
                     Connection::Acp(connection),
                     self.local_workspace.clone(),
+                    self.cfg.home.home.clone(),
                     None,
                 )
             }
@@ -714,6 +725,7 @@ impl Worker {
             acp,
             active: target,
             workspace,
+            workspace_home,
             socket_path,
             generation,
         })
@@ -731,6 +743,7 @@ impl Worker {
             acp,
             active,
             workspace,
+            workspace_home,
             socket_path,
             generation,
         } = candidate;
@@ -760,9 +773,11 @@ impl Worker {
         self.broker_socket_path = socket_path;
         let _ = self.events.send(UiEvent::BackendGeneration(generation));
         if announce_environment {
-            let _ = self
-                .events
-                .send(UiEvent::EnvironmentChanged { active, workspace });
+            let _ = self.events.send(UiEvent::EnvironmentChanged {
+                active,
+                workspace,
+                workspace_home: Some(workspace_home),
+            });
         }
         if let Some(old) = self.acp.replace(acp) {
             // For SSH this closes only the local forward. The remote broker
@@ -952,6 +967,7 @@ impl Worker {
         let _ = self.events.send(UiEvent::EnvironmentChanged {
             active: None,
             workspace: self.local_workspace.clone(),
+            workspace_home: Some(self.cfg.home.home.clone()),
         });
         match self.reset_embedded_local() {
             Ok(info) => {

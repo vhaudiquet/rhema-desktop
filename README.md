@@ -108,7 +108,13 @@ Open **Settings**, then **Environments**, and add a name, SSH host, and the
 remote `rhema-broker` and `rhema` executable paths. A default workspace for
 new sessions is optional. The host uses OpenSSH syntax such as
 `user@example.com`. Port and identity file are optional. SSH keys and agent
-forwarding stay in OpenSSH's own configuration and stores.
+forwarding stay in OpenSSH's own configuration and stores. Bare executable
+names are resolved with `command -v` using the remote SSH session's `PATH`, in
+its existing order. A path containing `/` is used directly. The automatically
+installed `~/.local/bin/rhema-broker` is a fallback when the default broker name
+is absent from `PATH`. Interactive shell profiles do not always run for SSH
+commands, so make the executable directory available to the remote SSH `PATH`
+or enter an explicit path.
 
 The environment belongs to the SSH host and port, not to one project. Duplicate
 destinations are rejected. Its sidebar lists sessions from every workspace and

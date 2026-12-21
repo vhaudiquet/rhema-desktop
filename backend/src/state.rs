@@ -288,6 +288,9 @@ pub struct McpUi {
 /// drafts, settings, and decoded image previews stay in each window.
 pub struct BackendState {
     pub cfg: Cfg,
+    /// The home that shortens the displayed workspace. A remote attachment
+    /// supplies its own home without replacing the window's local config.
+    pub workspace_home: Option<PathBuf>,
     pub backend: Option<BackendInfo>,
     pub backend_generation: u64,
     pub catalog: CatalogState,
@@ -314,8 +317,10 @@ pub struct BackendState {
 impl BackendState {
     pub fn new(cfg: Cfg, prefs: crate::config::Prefs) -> Self {
         let thinking = cfg.profile().thinking_effort();
+        let workspace_home = Some(cfg.home.home.clone());
         Self {
             cfg,
+            workspace_home,
             backend: None,
             backend_generation: 0,
             catalog: CatalogState::Idle,
@@ -672,6 +677,9 @@ pub enum UiEvent {
     EnvironmentChanged {
         active: Option<String>,
         workspace: PathBuf,
+        /// The attachment's home for title formatting.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_home: Option<PathBuf>,
     },
     /// An attachment failed; the previous connection remains active.
     EnvironmentFailed {

@@ -129,9 +129,8 @@ fn theme_of(s: &App) -> Theme {
 // --- Title bar -----------------------------------------------------------
 
 fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
-    let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, &s.cfg.home.home);
-    let environment = s.active_environment().cloned();
-    let workspace_label = match &environment {
+    let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
+    let workspace_label = match s.active_environment() {
         Some(environment) => format!(
             "{} · {}",
             environment.name,
@@ -139,32 +138,12 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         ),
         None => folder_label(&prefix, &parents, &folder),
     };
-    let workspace_chip = row()
-        .key("workspace-chip")
-        .h(24.0)
-        .px(space::S2)
-        .gap(6.0)
-        .center_y()
-        .radius(radius::SM)
-        .fill(t.surface)
-        .child(
-            icon(
-                if environment.is_some() {
-                    &icons::GLOBE
-                } else {
-                    &icons::FOLDER
-                },
-                13.0,
-            )
-            .color(t.text3),
-        )
-        .child(
-            text(workspace_label)
-                .font(mono_ui())
-                .color(t.text2)
-                .truncate()
-                .max_w(420.0),
-        );
+    let workspace_title = text(workspace_label)
+        .key("workspace-title")
+        .font(mono_ui())
+        .color(t.text2)
+        .truncate()
+        .max_w(420.0);
 
     row()
         .key("titlebar")
@@ -175,7 +154,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .gap(space::S2)
         .center_y()
         .window_drag()
-        .child(workspace_chip)
+        .child(workspace_title)
         .child(spacer())
         .child(title_button(
             s,
@@ -1335,7 +1314,7 @@ fn effort_letter(effort: rhema_core::request::ThinkingEffort) -> &'static str {
     }
 }
 
-pub(crate) fn window_title(workspace: &std::path::Path, home: &std::path::Path) -> String {
+pub(crate) fn window_title(workspace: &std::path::Path, home: Option<&std::path::Path>) -> String {
     let (prefix, parents, folder) = footer_folder(workspace, home);
     format!(
         "\u{3c1} \u{b7} {}",
@@ -1380,16 +1359,18 @@ fn ago_text(saved_ms: u64) -> String {
 /// most two parents kept, `…/` when more fell off.
 pub fn footer_folder(
     workspace: &std::path::Path,
-    home: &std::path::Path,
+    home: Option<&std::path::Path>,
 ) -> (String, Vec<String>, String) {
     const PARENTS: usize = 2;
     let mut rel = std::path::PathBuf::from(workspace.to_string_lossy().replace('\\', "/"));
-    let home = std::path::PathBuf::from(home.to_string_lossy().replace('\\', "/"));
-    if let Ok(stripped) = rel.strip_prefix(&home) {
-        rel = stripped.to_path_buf();
-    }
-    if let Ok(stripped) = rel.strip_prefix("Documents") {
-        rel = stripped.to_path_buf();
+    if let Some(home) = home {
+        let home = std::path::PathBuf::from(home.to_string_lossy().replace('\\', "/"));
+        if let Ok(stripped) = rel.strip_prefix(&home) {
+            rel = stripped.to_path_buf();
+        }
+        if let Ok(stripped) = rel.strip_prefix("Documents") {
+            rel = stripped.to_path_buf();
+        }
     }
     let text = rel.to_string_lossy();
     let absolute = text.starts_with('/') || text.chars().nth(1) == Some(':');
@@ -1423,6 +1404,29 @@ pub fn footer_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_title_uses_the_rhema_code_folder_rule() {
+        use std::path::Path;
+
+        let home = Path::new("/home/u");
+        assert_eq!(
+            window_title(Path::new("/home/u/Documents/prjs/rhema"), Some(home)),
+            "ρ · prjs/rhema"
+        );
+        assert_eq!(
+            window_title(Path::new("/home/u/prjs/a/b/c/d/e"), Some(home)),
+            "ρ · …/c/d/e"
+        );
+        assert_eq!(
+            window_title(Path::new("/var/log/app"), Some(home)),
+            "ρ · /var/log/app"
+        );
+        assert_eq!(
+            window_title(Path::new("/home/u/Documents/prjs/rhema"), None),
+            "ρ · …/Documents/prjs/rhema"
+        );
+    }
 
     #[test]
     fn a_running_composer_only_cancels_when_it_has_no_prompt() {

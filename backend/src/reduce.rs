@@ -463,6 +463,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         UiEvent::Booted(cfg) => {
             let cfg = *cfg;
             s.thinking = cfg.profile().thinking_effort();
+            s.workspace_home = Some(cfg.home.home.clone());
             s.cfg = cfg;
         }
         UiEvent::EnvironmentsChanged(environments) => {
@@ -471,7 +472,13 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         UiEvent::EnvironmentConnecting(connecting) => {
             s.environment_connecting = connecting;
         }
-        UiEvent::EnvironmentChanged { active, workspace } => {
+        UiEvent::EnvironmentChanged {
+            active,
+            workspace,
+            workspace_home,
+        } => {
+            s.workspace_home =
+                workspace_home.or_else(|| active.is_none().then(|| s.cfg.home.home.clone()));
             s.prefs.active_environment = active;
             s.cfg.workspace = workspace;
             // The old connection's transcript must not remain visible under
@@ -628,6 +635,33 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_change_uses_the_attachment_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let local_home = state.cfg.home.home.clone();
+
+        apply_event(
+            &mut state,
+            UiEvent::EnvironmentChanged {
+                active: Some("remote".into()),
+                workspace: dir.path().join("remote-workspace"),
+                workspace_home: Some(dir.path().join("remote-home")),
+            },
+        );
+        assert_eq!(state.workspace_home, Some(dir.path().join("remote-home")));
+
+        apply_event(
+            &mut state,
+            UiEvent::EnvironmentChanged {
+                active: None,
+                workspace: dir.path().join("local-workspace"),
+                workspace_home: Some(local_home.clone()),
+            },
+        );
+        assert_eq!(state.workspace_home, Some(local_home));
+    }
+
+    #[test]
     fn a_late_acp_title_does_not_replace_the_tool_name() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
@@ -721,6 +755,7 @@ mod tests {
             UiEvent::EnvironmentChanged {
                 active: Some("new".into()),
                 workspace: dir.path().join("new-workspace"),
+                workspace_home: Some(dir.path().join("new-home")),
             },
         );
 

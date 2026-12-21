@@ -623,7 +623,7 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     }
     // The window title reads like the TUI's terminal title: mark, then
     // the workspace folder the footer spells.
-    let mut title = view::window_title(&s.cfg.workspace, &s.cfg.home.home);
+    let mut title = view::window_title(&s.cfg.workspace, s.workspace_home.as_deref());
     if let Some(environment) = s.active_environment() {
         title = format!("{} · {title}", environment.name);
     }

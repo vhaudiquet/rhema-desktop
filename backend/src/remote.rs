@@ -152,7 +152,9 @@ pub fn shell_quote(value: &str) -> String {
 
 /// The idempotent remote launcher. Starting a second broker while one is
 /// live is harmless: the listener keeps its socket and the new process exits.
-/// The absolute socket path is the launcher's only stdout line.
+/// The launcher prints the remote home and the absolute socket path.
+/// Bare names use the remote PATH in order. The installed default broker is
+/// only a fallback when PATH has no broker with that name.
 fn launcher_script(environment: &RemoteEnvironment) -> String {
     let broker = shell_quote(&environment.broker_path);
     let rhema = shell_quote(&environment.rhema_path);
@@ -172,7 +174,8 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
         .unwrap_or_default();
     format!(
         "set -eu\n\
-         PATH=\"$HOME/.local/bin:${{PATH:-/usr/bin:/bin}}\"\n\
+         printf 'RHEMA_DESKTOP_HOME=%s\\n' \"$HOME\"\n\
+         PATH=\"${{PATH:-/usr/bin:/bin}}\"\n\
          export PATH\n\
          broker={broker}\n\
          case \"$broker\" in\n\
@@ -183,10 +186,10 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
              fi\n\
              ;;\n\
            *)\n\
-             if [ \"$broker\" = 'rhema-broker' ] && [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
-               broker=\"$HOME/.local/bin/rhema-broker\"\n\
-             elif command -v \"$broker\" >/dev/null 2>&1; then\n\
+             if command -v \"$broker\" >/dev/null 2>&1; then\n\
                broker=$(command -v \"$broker\")\n\
+             elif [ \"$broker\" = 'rhema-broker' ] && [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
+               broker=\"$HOME/.local/bin/rhema-broker\"\n\
              else\n\
                printf 'remote broker is not installed: %s\\n' \"$broker\" >&2\n\
                exit {BROKER_NOT_INSTALLED}\n\
@@ -201,7 +204,24 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
            printf '%s\\n' \"$socket\"\n\
            exit 0\n\
          fi\n\
-         nohup env RHEMA_DESKTOP_ACP_COMMAND={rhema} RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace {workspace}{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
+         rhema_command={rhema}\n\
+         case \"$rhema_command\" in\n\
+           */*)\n\
+             if [ ! -x \"$rhema_command\" ]; then\n\
+               printf 'remote rhema is not executable: %s\\n' \"$rhema_command\" >&2\n\
+               exit 1\n\
+             fi\n\
+             ;;\n\
+           *)\n\
+             if command -v \"$rhema_command\" >/dev/null 2>&1; then\n\
+               rhema_command=$(command -v \"$rhema_command\")\n\
+             else\n\
+               printf 'remote rhema is not installed: %s\\n' \"$rhema_command\" >&2\n\
+               exit 1\n\
+             fi\n\
+             ;;\n\
+         esac\n\
+         nohup env RHEMA_DESKTOP_ACP_COMMAND=\"$rhema_command\" RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace {workspace}{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
          broker_pid=$!\n\
          i=0\n\
          while ! \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1; do\n\
@@ -382,13 +402,24 @@ fn launcher_socket(output: Output) -> Result<String> {
         .context("the remote launcher did not print an absolute socket path")
 }
 
-fn launch_broker(environment: &RemoteEnvironment) -> Result<String> {
-    let output = launch_broker_once(environment)?;
+fn launcher_home(output: &Output) -> Result<PathBuf> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("RHEMA_DESKTOP_HOME="))
+        .filter(|home| home.starts_with('/'))
+        .map(PathBuf::from)
+        .context("the remote launcher did not print its home")
+}
+
+fn launch_broker(environment: &RemoteEnvironment) -> Result<(String, PathBuf)> {
+    let mut output = launch_broker_once(environment)?;
     if output.status.code() == Some(BROKER_NOT_INSTALLED) {
         install_broker(environment)?;
-        return launcher_socket(launch_broker_once(environment)?);
+        output = launch_broker_once(environment)?;
     }
-    launcher_socket(output)
+    let home = launcher_home(&output)?;
+    Ok((launcher_socket(output)?, home))
 }
 
 /// Finds the standalone broker built beside the desktop. An explicit path is
@@ -1187,18 +1218,18 @@ fn forward(
     }
 }
 
-/// Attaches to an environment and returns its connection and learned socket.
+/// Attaches to an environment and returns its connection, socket, and home.
 /// The caller persists the socket beside the environment for diagnostics.
 pub fn connect(
     environment: &RemoteEnvironment,
     events: std::sync::mpsc::Sender<crate::state::UiEvent>,
     waker: crate::state::Waker,
     generation: u64,
-) -> Result<(RemoteConnection, String)> {
+) -> Result<(RemoteConnection, String, PathBuf)> {
     environment.validate()?;
-    let remote_socket = launch_broker(environment)?;
+    let (remote_socket, remote_home) = launch_broker(environment)?;
     let transport = forward(environment, &remote_socket, events, waker, generation)?;
-    Ok((transport, remote_socket))
+    Ok((transport, remote_socket, remote_home))
 }
 
 #[cfg(test)]
@@ -1235,15 +1266,62 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn write_broker_mock(path: &Path) {
+        write_executable(
+            path,
+            r#"#!/bin/sh
+if [ "${1:-}" = "--probe-socket" ]; then
+    if [ -f "$2" ]; then
+        exit 0
+    fi
+    exit 1
+fi
+if [ "${1:-}" != "--broker" ]; then
+    exit 2
+fi
+shift
+socket=
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--socket" ]; then
+        socket=$2
+        shift 2
+    else
+        shift
+    fi
+done
+printf '%s\n' "$0" > "$HOME/selected-broker"
+printf '%s\n' "$RHEMA_DESKTOP_ACP_COMMAND" > "$HOME/selected-rhema"
+printf '%s\n' "$PATH" > "$HOME/launcher-path"
+: > "$socket"
+"#,
+        );
+    }
+
+    fn link_launcher_utilities(directory: &Path) {
+        for name in ["env", "mkdir", "nohup", "sleep"] {
+            let source = [Path::new("/bin"), Path::new("/usr/bin")]
+                .into_iter()
+                .map(|dir| dir.join(name))
+                .find(|path| path.is_file())
+                .unwrap();
+            std::os::unix::fs::symlink(source, directory.join(name)).unwrap();
+        }
+    }
+
     /// Executes the requested remote script with an isolated HOME. Options
     /// are shifted away until only the SSH destination and script remain.
     fn fake_ssh(directory: &Path, remote_home: &Path) -> PathBuf {
+        fake_ssh_with_path(directory, remote_home, "/usr/bin:/bin")
+    }
+
+    fn fake_ssh_with_path(directory: &Path, remote_home: &Path, path: &str) -> PathBuf {
         let ssh = directory.join("ssh-wrapper");
         write_executable(
             &ssh,
             &format!(
-                "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nHOME={}\nPATH=/usr/bin:/bin\nexport HOME PATH\nexec /bin/sh -c \"$2\"\n",
-                shell_quote(&remote_home.to_string_lossy())
+                "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nHOME={}\nPATH={}\nexport HOME PATH\nexec /bin/sh -c \"$2\"\n",
+                shell_quote(&remote_home.to_string_lossy()),
+                shell_quote(path)
             ),
         );
         ssh
@@ -1259,10 +1337,11 @@ mod tests {
     #[test]
     fn the_launcher_detaches_all_standard_streams() {
         let script = launcher_script(&environment());
-        assert!(script.contains("nohup env RHEMA_DESKTOP_ACP_COMMAND='rhema'"));
-        assert!(script.contains("PATH=\"$HOME/.local/bin:${PATH:-/usr/bin:/bin}\""));
+        assert!(script.contains("nohup env RHEMA_DESKTOP_ACP_COMMAND=\"$rhema_command\""));
+        assert!(script.contains("PATH=\"${PATH:-/usr/bin:/bin}\""));
         assert!(script.contains("broker='rhema-broker'"));
         assert!(script.contains("broker=\"$HOME/.local/bin/rhema-broker\""));
+        assert!(script.contains("rhema_command=$(command -v \"$rhema_command\")"));
         assert!(script.contains("\"$broker\" --broker --socket"));
         assert!(script.contains("exit 42"));
         assert!(script.contains("--probe-socket"));
@@ -1270,9 +1349,145 @@ mod tests {
         assert!(script.contains(">>\"$log\" 2>&1 </dev/null &"));
         assert!(!script.contains("acp --listen"));
         assert!(script.contains("printf '%s\\n' \"$socket\""));
+        assert!(script.contains("printf 'RHEMA_DESKTOP_HOME=%s\\n' \"$HOME\""));
         assert!(script.contains("mkdir -p -m 700"));
         assert!(!script.contains("chmod"));
         assert!(!script.contains("dev@example.com"));
+    }
+
+    #[test]
+    fn the_launcher_home_and_socket_are_read_from_the_same_output() {
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf 'RHEMA_DESKTOP_HOME=%s\n%s\n' '/home/remote user' '/tmp/k6.sock'")
+            .output()
+            .unwrap();
+        assert_eq!(
+            launcher_home(&output).unwrap(),
+            PathBuf::from("/home/remote user")
+        );
+        assert_eq!(launcher_socket(output).unwrap(), "/tmp/k6.sock");
+    }
+
+    #[test]
+    fn the_launcher_searches_path_in_order_for_both_executables() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let first = temp.path().join("path first");
+        let second = temp.path().join("path second");
+        let local = home.join(".local/bin");
+        for directory in [&first, &second, &local] {
+            std::fs::create_dir_all(directory).unwrap();
+            write_broker_mock(&directory.join("rhema-broker"));
+            write_executable(&directory.join("rhema"), "#!/bin/sh\nexit 0\n");
+        }
+        link_launcher_utilities(&first);
+        let path = format!("{}:{}", first.display(), second.display());
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("selected-broker")).unwrap(),
+            format!("{}\n", first.join("rhema-broker").display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("selected-rhema")).unwrap(),
+            format!("{}\n", first.join("rhema").display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("launcher-path")).unwrap(),
+            format!("{path}\n")
+        );
+    }
+
+    #[test]
+    fn the_installed_broker_is_a_fallback_after_path() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        let local = home.join(".local/bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        write_broker_mock(&local.join("rhema-broker"));
+        write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
+        link_launcher_utilities(&path_dir);
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("selected-broker")).unwrap(),
+            format!("{}\n", local.join("rhema-broker").display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("selected-rhema")).unwrap(),
+            format!("{}\n", path_dir.join("rhema").display())
+        );
+    }
+
+    #[test]
+    fn a_missing_rhema_is_reported_before_the_broker_starts() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        write_broker_mock(&path_dir.join("rhema-broker"));
+        link_launcher_utilities(&path_dir);
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("remote rhema is not installed: rhema"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!home.join("selected-broker").exists());
     }
 
     #[test]
