@@ -2016,32 +2016,31 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
     let raw_input = into_value(update.raw_input.clone());
     let raw_output = into_value(update.raw_output.clone());
     let title = into_value(update.title.clone());
-    // The protocol's name is the tool identifier; its title is the
-    // human-readable command. Prefer the identifier so bash intents and
-    // elevated-command styling still work when the result arrives.
-    let display_name = name
-        .clone()
-        .or(title)
-        .filter(|name| !name.trim().is_empty());
+    let has_display = name.as_ref().is_some_and(|name| !name.trim().is_empty())
+        || title.as_ref().is_some_and(|title| !title.trim().is_empty());
     let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
     let is_error = matches!(status, ToolCallStatus::Failed);
 
     if shared.core().replay.is_some() {
-        replay_tool(shared, &id, name, status, content, raw_input, raw_output);
+        replay_tool(
+            shared, &id, name, title, status, content, raw_input, raw_output,
+        );
         return;
     }
     match status {
         ToolCallStatus::Pending => {
             shared.emit(UiEvent::ToolCallStart {
                 id,
-                name: display_name.unwrap_or_else(|| "tool".to_owned()),
+                name: name.unwrap_or_else(|| "tool".to_owned()),
+                title,
             });
         }
         ToolCallStatus::InProgress => {
-            if let Some(name) = display_name {
+            if has_display {
                 shared.emit(UiEvent::ToolCallName {
                     id: id.clone(),
-                    name,
+                    name: name.unwrap_or_default(),
+                    title,
                 });
             }
             for chunk in content {
@@ -2052,13 +2051,12 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
             }
         }
         _ if completed => {
-            // The row's display line lands first: the wire names a
-            // call in its completed update, the announce may have had
-            // no name at all (a permission subject carries none).
-            if let Some(name) = display_name {
+            // Names and titles land before the result closes the row.
+            if has_display {
                 shared.emit(UiEvent::ToolCallName {
                     id: id.clone(),
-                    name,
+                    name: name.unwrap_or_default(),
+                    title,
                 });
             }
             // The row's arguments land once, complete, before the
@@ -2088,6 +2086,7 @@ fn replay_tool(
     shared: &Shared,
     id: &str,
     name: Option<String>,
+    title: Option<String>,
     status: ToolCallStatus,
     content: Vec<String>,
     raw_input: Option<serde_json::Value>,
@@ -2106,7 +2105,11 @@ fn replay_tool(
         None => {
             rows.push(Row::Tool(ToolRow {
                 id: id.to_owned(),
-                name: name.clone().unwrap_or_else(|| "tool".to_owned()),
+                name: name
+                    .clone()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or_else(|| "tool".to_owned()),
+                title: title.clone().filter(|title| !title.trim().is_empty()),
                 args: String::new(),
                 output: String::new(),
                 exit: None,
@@ -2119,16 +2122,14 @@ fn replay_tool(
             row
         }
     };
-    if let Some(name) = name {
+    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
         row.name = name;
+    }
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        row.title = Some(title);
     }
     if let Some(args) = &raw_input {
         row.args = args.to_string();
-        if row.name == "tool"
-            && let Some(command) = args.get("command").and_then(serde_json::Value::as_str)
-        {
-            row.name = command.to_owned();
-        }
     }
     match status {
         ToolCallStatus::Completed | ToolCallStatus::Failed => {
@@ -2295,7 +2296,7 @@ mod tests {
         NewSessionResponse, PromptCapabilities, PromptImageCapabilities, PromptResponse,
         ReplayComplete, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
         SessionConfigSelectOption, SessionInfo, SessionStatus, SessionStatusCapabilities,
-        SessionStatusResponse, UserMessage,
+        SessionStatusResponse, ToolCallId, UserMessage,
     };
     use agent_client_protocol::{Agent, Channel};
 
@@ -2318,6 +2319,56 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn a_generic_tool_call_keeps_its_name_and_human_title_separate() {
+        let (shared, rx) = test_shared();
+        tool_update(
+            &shared,
+            ToolCallUpdate::new(ToolCallId::new("call"))
+                .name("tool")
+                .title("Ran a command 'cargo test'")
+                .status(ToolCallStatus::Pending),
+        );
+
+        let event = rx.try_recv().expect("the pending call opened a row");
+        match event {
+            UiEvent::ToolCallStart { id, name, title } => {
+                assert_eq!(id, "call");
+                assert_eq!(name, "tool");
+                assert_eq!(title.as_deref(), Some("Ran a command 'cargo test'"));
+            }
+            other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+        }
+    }
+
+    #[test]
+    fn a_late_title_arrives_without_a_tool_name() {
+        let (shared, rx) = test_shared();
+        tool_update(
+            &shared,
+            ToolCallUpdate::new(ToolCallId::new("call"))
+                .name("bash")
+                .status(ToolCallStatus::Pending),
+        );
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::ToolCallStart { .. })));
+
+        tool_update(
+            &shared,
+            ToolCallUpdate::new(ToolCallId::new("call"))
+                .title("Ran a command 'cargo test'")
+                .status(ToolCallStatus::Completed),
+        );
+        let event = rx.try_recv().expect("the completed title arrived");
+        match event {
+            UiEvent::ToolCallName { id, name, title } => {
+                assert_eq!(id, "call");
+                assert_eq!(name, "");
+                assert_eq!(title.as_deref(), Some("Ran a command 'cargo test'"));
+            }
+            other => panic!("expected ToolCallName, got {}", event_kind(&other)),
+        }
     }
 
     fn notice_with_rhema(fields: serde_json::Value) -> Notice {

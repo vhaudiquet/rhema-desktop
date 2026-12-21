@@ -606,20 +606,35 @@ fn user_row(
     images: &[crate::state::SentImage],
     index: usize,
 ) -> El {
-    let mut bubble = col().key(format!("user-{index}")).w_full().self_end();
+    let mut bubble = col()
+        .key(format!("user-{index}"))
+        .max_w(560.0)
+        .min_w(0.0)
+        .self_end()
+        .radius(14.0)
+        .fill(t.bubble);
     if !images.is_empty() {
-        let mut strip = row().key(format!("user-images-{index}")).gap(space::S2);
-        for (n, image) in images.iter().enumerate() {
-            let mut tile = el()
-                .key(format!("user-image-{index}-{n}"))
-                .size(132.0, 96.0)
-                .radius(radius::SM)
-                .fill(t.surface)
-                .border(1.0, t.border);
-            if let Some(preview) = s.previews.get(&image.b64) {
-                tile = tile.pixels_fit(preview, rune::SurfaceFit::Fit);
+        const IMAGES_PER_ROW: usize = 3;
+        let mut strip = col().key(format!("user-images-{index}")).gap(space::S2);
+        // Four tiles would exceed the bubble once gaps and padding are included.
+        for (row_index, chunk) in images.chunks(IMAGES_PER_ROW).enumerate() {
+            let mut image_row = row()
+                .key(format!("user-images-{index}-{row_index}"))
+                .gap(space::S2);
+            for (n, image) in chunk.iter().enumerate() {
+                let n = row_index * IMAGES_PER_ROW + n;
+                let mut tile = el()
+                    .key(format!("user-image-{index}-{n}"))
+                    .size(132.0, 96.0)
+                    .radius(radius::SM)
+                    .fill(t.surface)
+                    .border(1.0, t.border);
+                if let Some(preview) = s.previews.get(&image.b64) {
+                    tile = tile.pixels_fit(preview, rune::SurfaceFit::Fit);
+                }
+                image_row = image_row.child(tile);
             }
-            strip = strip.child(tile);
+            strip = strip.child(image_row);
         }
         bubble = bubble.child(strip.px(space::S3).pt(space::S2));
     }
@@ -632,9 +647,7 @@ fn user_row(
             .px(space::S3)
             .py(space::S2)
             .max_w(560.0)
-            .self_end()
-            .radius(14.0)
-            .fill(t.bubble),
+            .self_end(),
     )
 }
 
@@ -650,6 +663,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let command = is_bash
         .then(|| tool.pretty_args())
         .filter(|command| !command.trim().is_empty());
+    let title = tool.display_title();
     let (head_icon, mut head_label, label_mono, elevated) =
         match command.as_deref().and_then(crate::intents::summary) {
             Some((icon, sentence, more, elevated)) => {
@@ -660,6 +674,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                 (icon, label, false, elevated)
             }
             None => {
+                let label_mono = command.is_some() || title.is_none();
                 let label = command.unwrap_or_else(|| tool.label());
                 (
                     &icons::SQUARE_TERMINAL,
@@ -668,7 +683,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
                     } else {
                         label
                     },
-                    true,
+                    label_mono,
                     false,
                 )
             }

@@ -131,7 +131,7 @@ fn main() {
             let raw_command = "git -C /tmp/rune rev-parse HEAD; echo ===; curl -s https://crates.io/api/v1/crates/rhema-core | jq -r '.versions[0].version'".to_owned();
             s.rows = vec![
                 Row::Meta("resumed · 6 messages · 1 turn".into()),
-                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), args: raw_command.to_string(), output: String::new(), exit: Some(0), error: false, running: false }),
+                Row::Tool(crate::state::ToolRow { id: "t1".into(), name: "bash".into(), title: None, args: raw_command.to_string(), output: String::new(), exit: Some(0), error: false, running: false }),
                 Row::Assistant { text: "Empty workspace, so I'm building from scratch. Let me explore the sibling projects to understand what \"Rhema\" looks like and what frameworks are available.".into(), streaming: false },
             ];
         }),
@@ -244,6 +244,7 @@ fn main() {
                 Row::Tool(crate::state::ToolRow {
                     id: "tm".into(),
                     name: "bash".into(),
+                    title: None,
                     args: "{\"command\":\"cat > /tmp/notes.txt <<'EOF'\\nfirst line of notes\\nsecond line of notes\\nEOF\\nwc -l /tmp/notes.txt\"}".into(),
                     output: String::new(),
                     exit: Some(0),
@@ -256,7 +257,8 @@ fn main() {
                 6,
                 Row::Tool(crate::state::ToolRow {
                     id: "tf".into(),
-                    name: "bash".into(),
+                    name: "tool".into(),
+                    title: Some("Ran a command 'cargo build --release'".into()),
                     args: "{\"command\":\"cargo build --release\"}".into(),
                     output: "error: linker failed".into(),
                     exit: Some(101),
@@ -467,6 +469,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "t0".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"cat src/parser/retry.rs"}"#.into(),
             output: "fn enter(&mut self, attempt: u32) {\n    self.attempt = attempt;\n}\n\nfn retry(&mut self, f: impl Fn() -> bool) -> bool {\n    f() || (self.attempt < MAX && retry(self))\n}".into(),
             exit: Some(0),
@@ -476,6 +479,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "t1".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"cargo test -p parser -- --nocapture"}"#.into(),
             output: "running 12 tests\ntest parser::tests::greedy_match ... FAILED\n\nfailures: greedy_match asserted Some(3) == None".into(),
             exit: Some(0),
@@ -485,6 +489,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "te".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"sudo cp target/release/rhema-desktop /usr/local/bin/"}"#.into(),
             output: String::new(),
             exit: Some(0),
@@ -498,6 +503,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "t2".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"cargo test -p parser"}"#.into(),
             output: "running 12 tests\n...\ntest result: ok. 12 passed; 0 failed".into(),
             exit: Some(0),
@@ -507,6 +513,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "t3".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"printf 'ahoy\\n' > hello.txt && git add hello.txt"}"#.into(),
             output: "".into(),
             exit: Some(0),
@@ -516,6 +523,7 @@ fn demo_rows(s: &mut App) {
         Row::Tool(ToolRow {
             id: "t4".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"rg \"attempt\" -n src/parser/"}"#.into(),
             output: "src/parser/retry.rs:12:    self.attempt = attempt.max(self.attempt);\nsrc/parser/retry.rs:31:    self.attempt < MAX".into(),
             exit: Some(0),

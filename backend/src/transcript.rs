@@ -67,6 +67,7 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                             rows.push(Row::Tool(ToolRow {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
+                                title: None,
                                 args: call.args.to_string(),
                                 output: String::new(),
                                 exit: None,
@@ -236,10 +237,26 @@ mod tests {
     }
 
     #[test]
+    fn a_generic_tool_reads_as_its_acp_title() {
+        let tool = crate::state::ToolRow {
+            id: "t".into(),
+            name: "tool".into(),
+            title: Some("Ran a command 'cargo test'".into()),
+            args: String::new(),
+            output: String::new(),
+            exit: None,
+            error: false,
+            running: false,
+        };
+        assert_eq!(tool.label(), "Ran a command 'cargo test'");
+    }
+
+    #[test]
     fn bash_args_read_as_their_command() {
         let tool = crate::state::ToolRow {
             id: "t".into(),
             name: "bash".into(),
+            title: None,
             args: r#"{"command":"ls -la"}"#.into(),
             output: String::new(),
             exit: None,

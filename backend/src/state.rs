@@ -47,6 +47,9 @@ pub struct ToolRow {
     pub id: String,
     /// The tool's name (`bash`, `skills`, `zoom`).
     pub name: String,
+    /// The agent's human-readable description. Older brokers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The raw JSON arguments as they streamed in.
     pub args: String,
     /// The tool's human-facing output (tail kept, head dropped).
@@ -60,6 +63,13 @@ pub struct ToolRow {
 }
 
 impl ToolRow {
+    /// The agent's specific human-readable title, when it supplied one.
+    pub fn display_title(&self) -> Option<&str> {
+        self.title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty() && *title != "tool")
+    }
+
     /// The display form of the arguments: `bash` reads as its command,
     /// everything else as pretty JSON.
     pub fn pretty_args(&self) -> String {
@@ -75,17 +85,21 @@ impl ToolRow {
             .unwrap_or_else(|| self.args.clone())
     }
 
-    /// The call's one-line label: the command for `bash`, the tool name
-    /// otherwise.
+    /// The call's one-line label: the command for `bash`, then the
+    /// agent's title, then the tool name.
     pub fn label(&self) -> String {
-        if self.name == "bash" {
-            let cmd = self.pretty_args();
-            let first = cmd.lines().next().unwrap_or("").trim();
-            if cmd.lines().count() > 1 {
+        let command = (self.name == "bash")
+            .then(|| self.pretty_args())
+            .filter(|command| !command.trim().is_empty());
+        if let Some(command) = command {
+            let first = command.lines().next().unwrap_or("").trim();
+            if command.lines().count() > 1 {
                 format!("{first} …")
             } else {
                 first.to_owned()
             }
+        } else if let Some(title) = self.display_title() {
+            title.to_owned()
         } else {
             self.name.clone()
         }
@@ -560,12 +574,16 @@ pub enum UiEvent {
     ToolCallStart {
         id: String,
         name: String,
+        /// Old brokers omit this and ignore it when decoding new events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
-    /// A call's display line arrived after the call did (the ACP wire
-    /// names a call in its completed update, not its announce).
+    /// A call's name or title arrived after the call did.
     ToolCallName {
         id: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     ToolCallArgsDelta {
         id: String,

@@ -267,7 +267,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             }
         }
         UiEvent::TextDelta(text) => push_text_delta(&mut s.rows, &mut s.live, text),
-        UiEvent::ToolCallStart { id, name } => {
+        UiEvent::ToolCallStart { id, name, title } => {
             // A late announce can repeat a pending call. Upsert by id.
             let known = s
                 .rows
@@ -280,7 +280,12 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 }
                 s.rows.push(Row::Tool(ToolRow {
                     id: id.clone(),
-                    name: name.clone(),
+                    name: if name.trim().is_empty() {
+                        "tool".to_owned()
+                    } else {
+                        name.clone()
+                    },
+                    title: title.clone().filter(|title| !title.trim().is_empty()),
                     args: String::new(),
                     output: String::new(),
                     exit: None,
@@ -293,17 +298,23 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 if name != "tool" && !name.trim().is_empty() {
                     tool.name = name;
                 }
+                if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                    tool.title = Some(title);
+                }
                 tool.running = true;
             }
             if let Some(live) = s.live.as_mut() {
                 live.phase = LivePhase::Running;
             }
         }
-        UiEvent::ToolCallName { id, name } => {
-            if !name.trim().is_empty()
-                && let Some(tool) = state::tool_row_mut(&mut s.rows, &id)
-            {
-                tool.name = name;
+        UiEvent::ToolCallName { id, name, title } => {
+            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+                if !name.trim().is_empty() {
+                    tool.name = name;
+                }
+                if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                    tool.title = Some(title);
+                }
             }
         }
         UiEvent::ToolCallArgsDelta { id, delta } => {
@@ -614,6 +625,34 @@ mod tests {
             workspace: root.join("old-workspace"),
         };
         BackendState::new(cfg, Default::default())
+    }
+
+    #[test]
+    fn a_late_acp_title_does_not_replace_the_tool_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        apply_event(
+            &mut state,
+            UiEvent::ToolCallStart {
+                id: "call".into(),
+                name: "bash".into(),
+                title: None,
+            },
+        );
+        apply_event(
+            &mut state,
+            UiEvent::ToolCallName {
+                id: "call".into(),
+                name: String::new(),
+                title: Some("Ran a command 'cargo test'".into()),
+            },
+        );
+
+        let Some(Row::Tool(tool)) = state.rows.first() else {
+            panic!("expected a tool row");
+        };
+        assert_eq!(tool.name, "bash");
+        assert_eq!(tool.title.as_deref(), Some("Ran a command 'cargo test'"));
     }
 
     #[test]

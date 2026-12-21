@@ -1657,6 +1657,7 @@ impl EventSink for Sink {
             Event::ToolCallStart { id, name } => UiEvent::ToolCallStart {
                 id: id.to_owned(),
                 name: name.to_owned(),
+                title: None,
             },
             Event::ToolCallArgsDelta { id, delta } => UiEvent::ToolCallArgsDelta {
                 id: id.to_owned(),

@@ -813,6 +813,76 @@ mod tests {
     }
 
     #[test]
+    fn tool_title_fields_are_wire_compatible() {
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        struct LegacyToolRow {
+            id: String,
+            name: String,
+            args: String,
+            output: String,
+            exit: Option<i32>,
+            error: bool,
+            running: bool,
+        }
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        enum LegacyEvent {
+            ToolCallStart { id: String, name: String },
+            ToolCallName { id: String, name: String },
+        }
+
+        let row = crate::state::ToolRow {
+            id: "call".into(),
+            name: "tool".into(),
+            title: Some("Ran a command 'cargo test'".into()),
+            args: String::new(),
+            output: String::new(),
+            exit: None,
+            error: false,
+            running: false,
+        };
+        let legacy: LegacyToolRow =
+            serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap();
+        assert_eq!(legacy.name, "tool");
+        let row: crate::state::ToolRow = serde_json::from_value(serde_json::json!({
+            "id": "call",
+            "name": "bash",
+            "args": "{}",
+            "output": "",
+            "exit": null,
+            "error": false,
+            "running": false
+        }))
+        .unwrap();
+        assert_eq!(row.title, None);
+
+        let start = UiEvent::ToolCallStart {
+            id: "call".into(),
+            name: "tool".into(),
+            title: Some("Ran a command 'cargo test'".into()),
+        };
+        let legacy =
+            serde_json::from_value::<LegacyEvent>(serde_json::to_value(start).unwrap()).unwrap();
+        assert!(matches!(
+            legacy,
+            LegacyEvent::ToolCallStart { id, name } if id == "call" && name == "tool"
+        ));
+        let start: UiEvent = serde_json::from_value(serde_json::json!({
+            "ToolCallStart": {"id": "call", "name": "bash"}
+        }))
+        .unwrap();
+        assert!(matches!(start, UiEvent::ToolCallStart { title: None, .. }));
+
+        let name = UiEvent::ToolCallName {
+            id: "call".into(),
+            name: String::new(),
+            title: Some("Ran a command 'cargo test'".into()),
+        };
+        serde_json::from_value::<LegacyEvent>(serde_json::to_value(name).unwrap()).unwrap();
+    }
+
+    #[test]
     fn wire_reads_stop_at_the_configured_limit() {
         let mut reader = BufReader::new(Cursor::new(vec![b'x'; 128]));
         let Err(error) = read_wire_limited(&mut reader, 32) else {
