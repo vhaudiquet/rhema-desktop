@@ -40,7 +40,7 @@ pub fn interpretations(command: &str) -> Option<Vec<Interpretation>> {
             .iter()
             .map(|intent| Interpretation {
                 icon: icon_for(intent.kind.clone()),
-                label: intent.describe(),
+                label: label_for(intent),
                 elevated: intent.elevated,
             })
             .collect(),
@@ -58,6 +58,38 @@ pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
     let more = all.len() - 1;
     let elevated = all.iter().any(|intent| intent.elevated);
     Some((first.icon, first.label.clone(), more, elevated))
+}
+
+/// The sentence for one intent. Commit messages keep only their first
+/// non-empty line, so a subject followed by body paragraphs does not
+/// turn the tool row into a wall of text.
+fn label_for(intent: &bash_intent_filter::Intent) -> String {
+    let IntentKind::Git(GitIntent::Commit {
+        message: Some(message),
+        amend,
+        all,
+    }) = &intent.kind
+    else {
+        return intent.describe();
+    };
+    let Some(subject) = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.split(" / ").next())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    else {
+        return intent.describe();
+    };
+    let base = if *amend {
+        "Amended last commit"
+    } else if *all {
+        "Committed all changes"
+    } else {
+        "Committed changes"
+    };
+    format!("{base}: {subject}")
 }
 
 /// The icon for one intent's kind.
@@ -247,6 +279,25 @@ mod tests {
         assert_eq!(all[0].label, "Write file hello.txt");
         assert!(std::ptr::eq(all[0].icon, &icons::FILE_PLUS));
         assert!(std::ptr::eq(all[1].icon, &icons::GIT_BRANCH));
+    }
+
+    #[test]
+    fn a_commit_shows_only_its_short_message() {
+        let all = interpretations(
+            "git commit -m 'Show every shell command interpretation as its own line' -m 'Render all modeled effects of a bash command as separate rows.'",
+        )
+        .expect("parses");
+        assert_eq!(
+            all[0].label,
+            "Committed changes: Show every shell command interpretation as its own line"
+        );
+    }
+
+    #[test]
+    fn a_multiline_commit_shows_only_its_subject() {
+        let all =
+            interpretations("git commit -m 'Short subject\n\nLong body line'").expect("parses");
+        assert_eq!(all[0].label, "Committed changes: Short subject");
     }
 
     #[test]
