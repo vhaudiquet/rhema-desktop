@@ -48,6 +48,9 @@ lucide!(DOWNLOAD, "download");
 lucide!(VARIABLE, "variable");
 lucide!(CODE, "code");
 lucide!(GIT_BRANCH, "git-branch");
+lucide!(GAUGE, "gauge");
+lucide!(BRAIN, "brain");
+lucide!(WALLET, "wallet");
 
 lucide!(PLAY, "play");
 lucide!(CHEVRON_RIGHT, "chevron-right");

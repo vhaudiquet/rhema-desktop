@@ -16,6 +16,7 @@ use crate::state::{App, CatalogState, LiveJob, LiveSubagent, Row, SettingsSectio
 pub(crate) const TITLEBAR_H: f32 = 44.0;
 const SIDEBAR_W: f32 = 264.0;
 const HAIR: f32 = 1.0;
+const STATUS_H: f32 = 30.0;
 
 /// The frame the app renders.
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -45,7 +46,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let body = row()
         .key("body")
         .grow(1.0)
-        .h_full()
         .min_h(0.0)
         .children(s.sidebar_open.then(|| sidebar(s, &t)))
         .child(main_column);
@@ -59,7 +59,8 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // The macOS full-screen menu bar covers this much of the top
         // when it reveals itself.
         .mt(insets.top)
-        .child(body);
+        .child(body)
+        .child(status_bar(s, &t));
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
@@ -79,7 +80,7 @@ fn logo() -> rune::Pixels {
 }
 
 /// The chrome's mono style: JetBrains Mono at 13, for tool rows,
-/// captions, and the model chip. The kit's own mono is 12 and stays
+/// captions, and the status bar. The kit's own mono is 12 and stays
 /// that way inside kit controls.
 pub fn mono_ui() -> TextStyle {
     TextStyle::new(13.0, 500.0).mono()
@@ -264,7 +265,8 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .scroll(ScrollSpec::default())
         .grow(1.0)
         .min_h(0.0)
-        .px(space::S2);
+        .px(space::S2)
+        .pb(space::S2);
     for (group_index, group) in workspace_groups(&sessions).iter().enumerate() {
         let workspace = group.workspace.as_deref();
         let active_workspace = group.sessions.iter().any(|&index| sessions[index].active)
@@ -304,38 +306,6 @@ fn sidebar(s: &App, t: &Theme) -> El {
         );
     }
 
-    let profile = match s.active_environment() {
-        Some(environment) => format!("{} · {}", environment.name, environment.host),
-        None => s.cfg.profile_name.clone(),
-    };
-    let footer = row()
-        .key("sidebar-footer")
-        .w_full()
-        .h(40.0)
-        .px(space::S3)
-        .gap(space::S2)
-        .center_y()
-        .fill(t.surface)
-        .child(
-            icon(
-                if s.active_environment().is_some() {
-                    &icons::GLOBE
-                } else {
-                    &icons::SPARKLES
-                },
-                13.0,
-            )
-            .color(t.accent_text),
-        )
-        .child(
-            text(profile)
-                .font(type_::LABEL)
-                .color(t.text2)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-
     col()
         .key("sidebar")
         .w(SIDEBAR_W)
@@ -343,8 +313,6 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .pt(TITLEBAR_H + HAIR)
         .fill(t.surface)
         .child(list)
-        .child(el().key("hairline-sidebar").w_full().h(HAIR).fill(t.border))
-        .child(footer)
 }
 
 /// One workspace's saved sessions, in the order they arrived from the
@@ -1380,20 +1348,12 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             .color(if cancelling { t.text2 } else { t.on_accent }),
         );
 
-    let foot = row()
-        .key("composer-foot")
-        .w_full()
-        .pt(2.0)
-        .child(spacer())
-        .child(model_chip(s, t));
-
     col()
         .key("composer")
         .w_full()
         .px(16.0)
         .pt(space::S3)
         .pb(space::S2)
-        .gap(2.0)
         .child(
             col()
                 .key("composer-box")
@@ -1424,7 +1384,6 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                         .child(send_button.pb(1.0)),
                 ),
         )
-        .child(foot)
 }
 
 /// One picked image waiting in the composer: its thumbnail with a
@@ -1499,35 +1458,6 @@ fn attach_bytes(s: &mut App, name: &str, bytes: &[u8]) {
         b64,
         preview,
     });
-}
-
-fn model_chip(s: &App, t: &Theme) -> El {
-    let model = s.model_qualified().unwrap_or_else(|| "no model".to_owned());
-    let effort = effort_letter(s.thinking);
-    row()
-        .key("model-chip")
-        .h(24.0)
-        .px(space::S2)
-        .gap(6.0)
-        .center_y()
-        .radius(radius::SM)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .on_press(|s: &mut App| {
-            if s.backend.is_some() {
-                s.picker.open = !s.picker.open;
-                if s.picker.open
-                    && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
-                {
-                    s.catalog = CatalogState::Fetching;
-                    s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
-                }
-            } else {
-                s.settings_open = true;
-            }
-        })
-        .child(text(model).font(mono_ui()).color(t.text2))
-        .child(text(effort).font(mono_ui()).color(t.accent_text))
 }
 
 fn submit(s: &mut App) {
@@ -1634,6 +1564,295 @@ pub(crate) fn hydrate_previews(s: &mut App) {
 
 // --- Status bar ----------------------------------------------------------
 
+/// The full-width bar under the window: the active environment, the model
+/// picker, the thinking effort, and the session telemetry.
+fn status_bar(s: &App, t: &Theme) -> El {
+    let left = row()
+        .key("status-left")
+        .h_full()
+        .shrink_by(20.0)
+        .min_w(0.0)
+        .gap(space::S1)
+        .center_y()
+        .child(status_profile(s, t))
+        .child(status_model(s, t))
+        .children(status_effort(s, t));
+
+    let mut right = row().key("status-right").h_full().gap(space::S1).center_y();
+    if s.backend.is_some() {
+        if let Some(context) = status_context(s, t) {
+            right = right.child(context);
+        }
+        right = right.child(status_cost(s, t));
+        if let Some(allowance) = status_allowance(s, t) {
+            right = right.child(allowance);
+        }
+    }
+    let (state, color) = status_state(s, t);
+    right =
+        right.child(status_item("status-state").child(text(state).font(mono_ui()).color(color)));
+
+    row()
+        .key("status-bar")
+        .w_full()
+        .h(STATUS_H)
+        .px(space::S3)
+        .gap(space::S2)
+        .center_y()
+        .fill(t.surface)
+        .border_sides([HAIR, 0.0, 0.0, 0.0], t.border)
+        .child(left)
+        .child(spacer())
+        .child(right)
+}
+
+/// One status bar item: full bar height, a click target that highlights on
+/// hover when the caller gives it a press handler.
+fn status_item(key: &'static str) -> El {
+    row().key(key).h_full().px(space::S2).gap(6.0).center_y()
+}
+
+/// The active profile or remote environment, at the leading edge.
+fn status_profile(s: &App, t: &Theme) -> El {
+    let connecting = s.environment_connecting;
+    let (glyph, label) = match s.active_environment() {
+        Some(environment) => (
+            icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
+            if connecting {
+                format!("{} · connecting…", environment.name)
+            } else {
+                format!("{} · {}", environment.name, environment.host)
+            },
+        ),
+        None => (
+            &icons::SPARKLES,
+            if s.cfg.profile_name.is_empty() {
+                "local".to_owned()
+            } else {
+                s.cfg.profile_name.clone()
+            },
+        ),
+    };
+    status_item("status-profile")
+        .role("button")
+        .label("Environment settings".to_owned())
+        .help("Environment settings")
+        .max_w(260.0)
+        .shrink_by(2.0)
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(|s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = SettingsSection::Environments;
+        })
+        .child(icon(glyph, 13.0).color(if connecting { t.warn } else { t.accent_text }))
+        .child(
+            text(label)
+                .font(mono_ui())
+                .color(if connecting { t.warn } else { t.text2 })
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+/// The model picker item: provider mark, model name, and a chevron.
+/// Clicking it opens the catalog popover above the bar.
+fn status_model(s: &App, t: &Theme) -> El {
+    let connected = s.backend.is_some();
+    let has_model = s
+        .backend
+        .as_ref()
+        .and_then(|backend| backend.model.as_deref())
+        .is_some_and(|model| !model.is_empty());
+    let qualified = s.model_qualified().unwrap_or_else(|| "no model".to_owned());
+    status_item("status-model")
+        .role("button")
+        .label("Switch model".to_owned())
+        .help(format!("Model: {qualified}"))
+        .shrink()
+        .min_w(0.0)
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(|s: &mut App| {
+            if s.backend.is_some() {
+                s.picker.open = !s.picker.open;
+                if s.picker.open
+                    && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
+                {
+                    s.catalog = CatalogState::Fetching;
+                    s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
+                }
+            } else {
+                s.settings_open = true;
+                s.settings.section = SettingsSection::Providers;
+            }
+        })
+        .child(icon(active_provider_icon(s), 13.0).color(if connected { t.text2 } else { t.error }))
+        .child(
+            text(status_model_label(s))
+                .font(mono_ui())
+                .color(if has_model { t.text2 } else { t.error })
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 11.0).color(if connected { t.text3 } else { t.error }))
+}
+
+/// The thinking effort, shown only when the level changes the request.
+fn status_effort(s: &App, t: &Theme) -> Option<El> {
+    let word = effort_word(s.thinking)?;
+    Some(
+        status_item("status-effort")
+            .help(format!("Thinking effort: {word}"))
+            .child(icon(&icons::BRAIN, 13.0).color(t.text3))
+            .child(text(word).font(mono_ui()).color(t.text3)),
+    )
+}
+
+/// The provider mark for the model the active backend serves.
+fn active_provider_icon(s: &App) -> &'static rune::Icon {
+    let Some(backend) = s.backend.as_ref() else {
+        return &icons::BOT;
+    };
+    if backend.kind != "acp" && !backend.kind.is_empty() {
+        return crate::state::provider_icon(&backend.kind);
+    }
+    let Some(instance) = backend.instance.as_deref() else {
+        return &icons::BOT;
+    };
+    if let Some(rows) = s.provider_rows.as_ref()
+        && let Some(row) = rows.iter().find(|row| row.name == instance)
+    {
+        return crate::state::provider_icon(&row.kind);
+    }
+    crate::state::provider_icon(instance)
+}
+
+/// The model name the status bar spells: the catalog's display name when
+/// it is loaded for the active model, otherwise the bare model id.
+fn status_model_label(s: &App) -> String {
+    let Some(backend) = s.backend.as_ref() else {
+        return "no model".to_owned();
+    };
+    let Some(model) = backend.model.as_deref().filter(|model| !model.is_empty()) else {
+        return "no model".to_owned();
+    };
+    if let CatalogState::Ready(rows) = &s.catalog {
+        let qualified = s.model_qualified();
+        if let Some(row) = rows
+            .iter()
+            .find(|row| Some(row.qualified()) == qualified)
+            .or_else(|| rows.iter().find(|row| row.selected))
+            && !row.card.display_name.trim().is_empty()
+        {
+            return row.card.display_name.clone();
+        }
+    }
+    model.rsplit('/').next().unwrap_or(model).to_owned()
+}
+
+/// The context gauge, when a usage figure or a window is known.
+fn status_context(s: &App, t: &Theme) -> Option<El> {
+    let used = s
+        .last_usage
+        .map(|usage| u64::from(usage.input_tokens) + u64::from(usage.output_tokens));
+    let (label, fraction) = context_status(used, s.context_window)?;
+    let color = if fraction >= 0.85 { t.warn } else { t.text3 };
+    Some(
+        status_item("status-context")
+            .help(format!("Context window: {label}"))
+            .child(icon(&icons::GAUGE, 13.0).color(color))
+            .child(text(label).font(mono_ui()).color(color)),
+    )
+}
+
+/// The context gauge's label and fill fraction: `14.2k/1.0M (1.4%)`.
+fn context_status(used: Option<u64>, limit: Option<u64>) -> Option<(String, f32)> {
+    if used.is_none() && limit.is_none() {
+        return None;
+    }
+    let used = used.unwrap_or(0);
+    let mut label = format_tokens(Some(used));
+    let mut fraction = 0.0;
+    if let Some(limit) = limit {
+        label.push_str(&format!("/{}", format_tokens(Some(limit))));
+        if limit > 0 {
+            fraction = (used as f64 / limit as f64).clamp(0.0, 1.0) as f32;
+            label.push_str(&format!(" ({:.1}%)", fraction * 100.0));
+        }
+    }
+    Some((label, fraction))
+}
+
+/// The session's accumulated cost.
+fn status_cost(s: &App, t: &Theme) -> El {
+    status_item("status-cost")
+        .help("Session cost")
+        .child(text(cost_text(s.cost)).font(mono_ui()).color(t.text3))
+}
+
+/// The active instance's remaining allowance, when the environment reports
+/// one for the profile's active instance.
+fn status_allowance(s: &App, t: &Theme) -> Option<El> {
+    let instance = s.backend.as_ref()?.instance.as_deref()?;
+    let allowance = s.provider_allowances.get(instance)?;
+    let mut badge = allowance.amount.clone();
+    if !allowance.kind.is_empty() {
+        badge.push(' ');
+        badge.push_str(&allowance.kind);
+    }
+    Some(
+        status_item("status-allowance")
+            .help(format!("{instance} allowance: {badge}"))
+            .shrink()
+            .child(icon(&icons::WALLET, 13.0).color(t.text3))
+            .child(
+                text(badge)
+                    .font(mono_ui())
+                    .color(t.text3)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+    )
+}
+
+/// The agent's live state: connection problems, the running phase with
+/// queued prompts, or the steady connected/local reading.
+fn status_state(s: &App, t: &Theme) -> (String, Color) {
+    if s.environment_connecting {
+        return ("connecting…".to_owned(), t.warn);
+    }
+    if s.backend.is_none() {
+        if s.active_environment().is_some() {
+            return ("disconnected".to_owned(), t.error);
+        }
+        return ("no provider".to_owned(), t.error);
+    }
+    if s.turn_pending() {
+        let (mut label, color) = if let Some(live) = s.live.as_ref() {
+            match live.phase {
+                crate::state::LivePhase::Retrying { .. } => ("retrying".to_owned(), t.error),
+                crate::state::LivePhase::Running => ("running".to_owned(), t.info),
+                crate::state::LivePhase::Thinking => ("thinking".to_owned(), t.running),
+            }
+        } else if s.running || s.awaiting_turn {
+            ("running".to_owned(), t.info)
+        } else {
+            ("queued".to_owned(), t.info)
+        };
+        if !s.queued.is_empty() {
+            label.push_str(&format!(" · {} queued", s.queued.len()));
+        }
+        return (label, color);
+    }
+    if s.active_environment().is_some() {
+        return ("connected".to_owned(), t.ok);
+    }
+    ("local".to_owned(), t.text3)
+}
+
 fn spacer() -> El {
     el().grow(1.0).min_w(0.0)
 }
@@ -1651,13 +1870,15 @@ fn folder_label(prefix: &str, parents: &[String], folder: &str) -> String {
     out
 }
 
-fn effort_letter(effort: rhema_core::request::ThinkingEffort) -> &'static str {
+fn effort_word(effort: rhema_core::request::ThinkingEffort) -> Option<&'static str> {
     use rhema_core::request::ThinkingEffort as E;
     match effort {
-        E::Default => "",
-        E::Minimal | E::Low => "L",
-        E::Medium => "M",
-        E::High | E::Max => "H",
+        E::Default => None,
+        E::Minimal => Some("minimal"),
+        E::Low => Some("low"),
+        E::Medium => Some("medium"),
+        E::High => Some("high"),
+        E::Max => Some("max"),
     }
 }
 
@@ -1929,5 +2150,28 @@ mod tests {
         );
         assert_eq!(unsaved[0].sessions, 0);
         assert_eq!(unsaved[0].label, "prjs/krane");
+    }
+
+    #[test]
+    fn context_gauge_formats_the_used_window_and_percent() {
+        assert_eq!(context_status(None, None), None);
+        assert_eq!(context_status(Some(0), None), Some(("0".to_owned(), 0.0)));
+        let (label, fraction) = context_status(Some(15_000), Some(1_000_000)).unwrap();
+        assert_eq!(label, "15k/1.0M (1.5%)");
+        assert!((fraction - 0.015).abs() < 1e-6);
+        let (label, fraction) = context_status(Some(900), Some(1_000)).unwrap();
+        assert_eq!(label, "900/1000 (90.0%)");
+        assert!(fraction >= 0.85);
+    }
+
+    #[test]
+    fn effort_words_show_only_when_the_level_changes() {
+        use rhema_core::request::ThinkingEffort as E;
+        assert_eq!(effort_word(E::Default), None);
+        assert_eq!(effort_word(E::Minimal), Some("minimal"));
+        assert_eq!(effort_word(E::Low), Some("low"));
+        assert_eq!(effort_word(E::Medium), Some("medium"));
+        assert_eq!(effort_word(E::High), Some("high"));
+        assert_eq!(effort_word(E::Max), Some("max"));
     }
 }

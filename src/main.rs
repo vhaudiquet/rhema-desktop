@@ -607,6 +607,13 @@ fn demo_rows(s: &mut App) {
         model: Some("glm-5.3-flash".into()),
         vision: Some(true),
     });
+    s.provider_allowances.insert(
+        "personal".into(),
+        state::ProviderAllowance {
+            amount: "$12.34".into(),
+            kind: String::new(),
+        },
+    );
     s.rows = vec![
         Row::Meta("resumed \u{b7} 12 messages \u{b7} 3 turns".into()),
         Row::User {

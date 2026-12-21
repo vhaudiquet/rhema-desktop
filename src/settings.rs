@@ -2483,7 +2483,7 @@ fn about_pane(s: &App, t: &Theme) -> El {
 }
 
 // The model popover lives beside the dialog: one keyhole into the
-// catalog from the composer's chip.
+// catalog from the status bar's model item.
 pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if !s.picker.open {
         return;
@@ -2534,7 +2534,8 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.picker.filter);
     rune_kit::Popover::new("model-picker")
-        .anchor_key("model-chip")
+        .anchor_key("status-model")
+        .placement(rune_kit::Placement::TopStart)
         .open(true)
         .width(420.0)
         .child(
