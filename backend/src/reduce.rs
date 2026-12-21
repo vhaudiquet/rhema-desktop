@@ -145,6 +145,7 @@ pub fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
 pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.cfg.workspace = snapshot.workspace;
     s.provider_rows = snapshot.providers;
+    s.provider_allowances = snapshot.provider_allowances;
     s.backend = snapshot.backend;
     s.catalog = snapshot.catalog;
     s.mcp.snapshot = snapshot.mcp_snapshot;
@@ -395,6 +396,9 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         UiEvent::CatalogFailed(err) => {
             s.catalog = CatalogState::Failed(err);
         }
+        UiEvent::ProviderAllowances(allowances) => {
+            s.provider_allowances = allowances;
+        }
         UiEvent::McpSupport(supported) => {
             s.mcp.supported = Some(supported);
             if !supported {
@@ -467,6 +471,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         }
         UiEvent::Booted(cfg) => {
             let cfg = *cfg;
+            s.provider_allowances.clear();
             s.thinking = cfg.profile().thinking_effort();
             s.workspace_home = Some(cfg.home.home.clone());
             s.cfg = cfg;
@@ -488,6 +493,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             s.prefs.active_environment = active;
             s.cfg.workspace = workspace;
             s.provider_rows = None;
+            s.provider_allowances.clear();
             // The old connection's transcript must not remain visible under
             // the new workspace while its replacement is being resolved.
             s.backend = None;

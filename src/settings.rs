@@ -238,14 +238,14 @@ fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 fn instance_row(
-    _s: &App,
+    s: &App,
     t: &Theme,
     k: &Kit,
     instance: &crate::state::InstanceRow,
     index: usize,
 ) -> El {
     let name_remove = instance.name.clone();
-    row()
+    let mut row = row()
         .key(format!("instance-{index}"))
         .w_full()
         .padding(space::S3)
@@ -266,7 +266,7 @@ fn instance_row(
                 )
                 .child(
                     text(if instance.has_key {
-                        format!("{} · key stored", instance.kind)
+                        instance.kind.clone()
                     } else {
                         format!("{} · no key", instance.kind)
                     })
@@ -274,23 +274,36 @@ fn instance_row(
                     .color(if instance.has_key { t.text3 } else { t.error }),
                 ),
         )
-        .child(rune::el().grow(1.0).min_w(0.0))
-        .child(
-            Button::new("Remove")
-                .variant(ButtonVariant::Ghost)
-                .on_press(move |s: &mut App| {
-                    if s.cmds
-                        .send(crate::state::Cmd::RemoveProvider(name_remove.clone()))
-                        .is_err()
-                    {
-                        s.notices.push(crate::state::Notice {
-                            text: "The agent connection is closed.".to_owned(),
-                            kind: crate::state::NoticeKind::Error,
-                        });
-                    }
-                })
-                .build(k),
-        )
+        .child(rune::el().grow(1.0).min_w(0.0));
+    if let Some(allowance) = s.provider_allowances.get(&instance.name) {
+        let mut badge = format!("¤ {}", allowance.amount);
+        if !allowance.kind.is_empty() {
+            badge.push(' ');
+            badge.push_str(&allowance.kind);
+        }
+        row = row.child(
+            text(badge)
+                .key(format!("instance-usage-{index}"))
+                .font(crate::view::mono_ui())
+                .color(t.text3),
+        );
+    }
+    row.child(
+        Button::new("Remove")
+            .variant(ButtonVariant::Ghost)
+            .on_press(move |s: &mut App| {
+                if s.cmds
+                    .send(crate::state::Cmd::RemoveProvider(name_remove.clone()))
+                    .is_err()
+                {
+                    s.notices.push(crate::state::Notice {
+                        text: "The agent connection is closed.".to_owned(),
+                        kind: crate::state::NoticeKind::Error,
+                    });
+                }
+            })
+            .build(k),
+    )
 }
 
 /// The add dialog, a window over the settings sheet: its catalog step

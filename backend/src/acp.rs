@@ -4266,6 +4266,7 @@ mod tests {
             UiEvent::Catalog(_) => "Catalog",
             UiEvent::ModelChanged(_) => "ModelChanged",
             UiEvent::CatalogFailed(_) => "CatalogFailed",
+            UiEvent::ProviderAllowances(_) => "ProviderAllowances",
             UiEvent::McpSupport(_) => "McpSupport",
             UiEvent::Mcp { .. } => "Mcp",
             UiEvent::McpFailed { .. } => "McpFailed",

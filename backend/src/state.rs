@@ -1,5 +1,6 @@
 //! Backend-owned conversation state and the desktop broker wire types.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -189,6 +190,20 @@ pub struct InstanceRow {
     pub has_key: bool,
 }
 
+/// What a provider instance reports left on its plan or balance, shaped
+/// by the adapter for a status line. Instances whose kind has no
+/// allowance endpoint report nothing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProviderAllowance {
+    /// What the account may still spend, unit included: `"$4.12"`,
+    /// `"238/300"`.
+    pub amount: String,
+    /// The unit, one word (`"premium"` for metered requests). Empty when
+    /// the amount speaks for itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
 /// A saved session row in the sidebar.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionRow {
@@ -313,6 +328,10 @@ pub struct BackendState {
     /// Provider rows from the attached remote broker. None means the local
     /// config should be read, or an older broker did not supply these rows.
     pub provider_rows: Option<Vec<InstanceRow>>,
+    /// Per-instance remaining allowance, keyed by instance name. The
+    /// worker fetches it for the active environment; an instance absent
+    /// here either has no allowance endpoint or has not reported yet.
+    pub provider_allowances: BTreeMap<String, ProviderAllowance>,
     pub prefs: crate::config::Prefs,
     pub environment_connecting: bool,
 }
@@ -344,6 +363,7 @@ impl BackendState {
             sessions: Vec::new(),
             loading_session: false,
             provider_rows: None,
+            provider_allowances: BTreeMap::new(),
             prefs,
             environment_connecting: false,
         }
@@ -373,6 +393,7 @@ impl BackendSnapshot {
             checkpoint: state.checkpoint.clone(),
             sessions: state.sessions.clone(),
             providers: Some(state.cfg.instance_rows()),
+            provider_allowances: state.provider_allowances.clone(),
             restore_model: true,
         }
     }
@@ -434,6 +455,10 @@ pub struct BackendSnapshot {
     /// The environment's own provider instances. Older brokers omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<Vec<InstanceRow>>,
+    /// Per-instance remaining allowance from the environment's broker.
+    /// Older brokers omit this.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_allowances: BTreeMap<String, ProviderAllowance>,
     /// Whether the window should apply its saved model after this snapshot.
     /// Provider-only refreshes set this to false; old brokers default to true.
     #[serde(default = "default_restore_model")]
@@ -682,6 +707,8 @@ pub enum UiEvent {
     ModelChanged(String),
     /// The catalog fetch failed.
     CatalogFailed(String),
+    /// Per-instance remaining allowance for the active environment.
+    ProviderAllowances(BTreeMap<String, ProviderAllowance>),
     /// Whether the live agent exposes the Rhema MCP settings method.
     McpSupport(bool),
     /// The live session's MCP settings and the action that produced them.

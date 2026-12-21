@@ -32,6 +32,11 @@ serde = { version = "1", features = ["derive"] }
 rhema-core = "0.6.3"
 rhema-config = "0.6.3"
 rhema-provider = "0.6.3"
+rhema-provider-anthropic = "0.6.3"
+rhema-provider-copilot = "0.6.3"
+rhema-provider-mistral = "0.6.3"
+rhema-provider-openai-compatible = "0.6.3"
+rhema-provider-openrouter = "0.6.3"
 rhema-host-agent = { version = "0.6.3", optional = true }
 rhema-provider-registry = { version = "0.6.3", optional = true }
 rhema-session-store-file = { version = "0.6.3", optional = true }

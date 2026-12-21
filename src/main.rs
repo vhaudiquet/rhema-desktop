@@ -492,6 +492,13 @@ fn remote_settings_scene(s: &mut App) {
             has_key: true,
         },
     ]);
+    s.provider_allowances.insert(
+        "personal".to_owned(),
+        crate::state::ProviderAllowance {
+            amount: "$12.34".to_owned(),
+            kind: String::new(),
+        },
+    );
 }
 
 /// A catalog over two instances, for the picker scene's snapshot.

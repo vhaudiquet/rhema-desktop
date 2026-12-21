@@ -12,5 +12,6 @@ pub mod remote;
 pub mod state;
 #[cfg(feature = "embedded")]
 pub mod transcript;
+pub mod usage;
 #[cfg(feature = "embedded")]
 pub mod wire;

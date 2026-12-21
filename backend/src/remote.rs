@@ -1870,6 +1870,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             checkpoint: None,
             sessions: Vec::new(),
             providers: None,
+            provider_allowances: Default::default(),
             restore_model: true,
         }
     }

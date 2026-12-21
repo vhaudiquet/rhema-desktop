@@ -4,8 +4,8 @@
 //! blocks on the worker and the worker never touches the UI's state.
 
 use std::path::PathBuf;
-#[cfg(feature = "embedded")]
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
 
 #[cfg(feature = "embedded")]
@@ -64,6 +64,9 @@ pub struct Worker {
     /// Monotonic id for ACP candidates; the UI accepts only the latest
     /// published generation.
     generation: u64,
+    /// Bumped for each allowance fetch and environment change; a task
+    /// whose epoch is stale drops its result.
+    usage_epoch: Arc<AtomicU64>,
     /// A saved session restored by a newly started headless broker.
     resume_on_start: Option<String>,
     // The embedded backend's state: present only when the binary
@@ -155,6 +158,7 @@ pub fn start(
             LocalBackend::Embedded
         },
         generation: 0,
+        usage_epoch: Arc::new(AtomicU64::new(0)),
         resume_on_start,
         prefs,
         local_workspace,
@@ -186,6 +190,7 @@ pub fn start(
         waker: waker.clone(),
         acp: None,
         generation: 0,
+        usage_epoch: Arc::new(AtomicU64::new(0)),
         resume_on_start,
         prefs,
         local_workspace,
@@ -500,6 +505,7 @@ impl Worker {
                     let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
                 }
             }
+            self.refresh_provider_allowance(rt.handle());
             self.refresh_sessions();
             wake(&self.waker);
             self.command_loop(&rt);
@@ -821,6 +827,7 @@ impl Worker {
         candidate: AcpCandidate,
         announce_environment: bool,
         connecting: bool,
+        handle: &tokio::runtime::Handle,
     ) {
         let AcpCandidate {
             acp,
@@ -854,6 +861,11 @@ impl Worker {
             self.save_prefs();
         }
         self.broker_socket_path = socket_path;
+        let local_environment = active.is_none();
+        if !local_environment {
+            self.usage_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let _ = self.events.send(UiEvent::BackendGeneration(generation));
         if announce_environment {
             let _ = self.events.send(UiEvent::EnvironmentChanged {
@@ -875,6 +887,9 @@ impl Worker {
             // Activation flushes the candidate's snapshot or handshake first.
             let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
         }
+        if announce_environment && local_environment {
+            self.refresh_provider_allowance(handle);
+        }
         wake(&self.waker);
     }
 
@@ -886,7 +901,7 @@ impl Worker {
     ) -> std::result::Result<(), anyhow::Error> {
         let target = self.prefs.active_environment.clone();
         let candidate = self.start_candidate(handle, target)?;
-        self.publish_candidate(candidate, true, false);
+        self.publish_candidate(candidate, true, false, handle);
         Ok(())
     }
 
@@ -894,7 +909,7 @@ impl Worker {
     fn select_environment(&mut self, handle: &tokio::runtime::Handle, target: Option<String>) {
         #[cfg(feature = "embedded")]
         if target.is_none() && self.local_backend == LocalBackend::Embedded {
-            self.select_embedded_local();
+            self.select_embedded_local(handle);
             return;
         }
         #[cfg(feature = "embedded")]
@@ -916,13 +931,13 @@ impl Worker {
                 // The old connection remained live during the candidate
                 // handshake. Capture its latest id once more before replacing it.
                 self.flush_environment_metadata();
-                self.publish_candidate(candidate, true, true);
+                self.publish_candidate(candidate, true, true, handle);
             }
             Err(err) => {
                 #[cfg(feature = "embedded")]
                 if target.is_none() && returning_from_remote {
                     self.local_backend = LocalBackend::Embedded;
-                    self.select_embedded_local();
+                    self.select_embedded_local(handle);
                     // SessionLoaded replaces the transcript. Publish the
                     // fallback reason afterwards so the reset cannot erase it.
                     let _ = self.events.send(UiEvent::Notice(
@@ -1031,7 +1046,7 @@ impl Worker {
 
     /// Restores the embedded local backend recorded for This machine.
     #[cfg(feature = "embedded")]
-    fn select_embedded_local(&mut self) {
+    fn select_embedded_local(&mut self, handle: &tokio::runtime::Handle) {
         if !self.remote_selected() && self.busy_running() {
             let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
             let _ = self.events.send(UiEvent::Notice(
@@ -1062,6 +1077,7 @@ impl Worker {
             workspace: self.local_workspace.clone(),
             workspace_home: Some(self.cfg.home.home.clone()),
         });
+        self.refresh_provider_allowance(handle);
         match self.reset_embedded_local() {
             Ok(info) => {
                 let _ = self.events.send(UiEvent::BackendReady(info));
@@ -1329,6 +1345,32 @@ impl Worker {
             .events
             .send(UiEvent::Booted(Box::new(self.cfg.clone())));
         self.rebuild_local(rt);
+        self.refresh_provider_allowance(rt.handle());
+    }
+
+    /// Fetches every instance's remaining allowance in the background
+    /// and publishes the map under the current connection generation.
+    fn refresh_provider_allowance(&mut self, handle: &tokio::runtime::Handle) {
+        let profile = self.cfg.profile();
+        let secrets = self.cfg.home.secret_store();
+        let targets = crate::usage::targets(&profile, Some(secrets.as_ref()));
+        let epoch = self
+            .usage_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let shared_epoch = self.usage_epoch.clone();
+        let generation = self.generation;
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        handle.spawn(async move {
+            let allowances = crate::usage::fetch_all(targets).await;
+            if shared_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch {
+                return;
+            }
+            let event = UiEvent::ProviderAllowances(allowances);
+            let _ = events.send(UiEvent::ScopedBackendEvent(generation, Box::new(event)));
+            wake(&waker);
+        });
     }
 
     fn rebuild_local(&mut self, rt: &tokio::runtime::Runtime) {
@@ -1369,7 +1411,7 @@ impl Worker {
             return;
         }
         match self.start_candidate(rt.handle(), None) {
-            Ok(candidate) => self.publish_candidate(candidate, false, false),
+            Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
             Err(err) => {
                 let _ = self.events.send(UiEvent::Notice(
                     format!("ACP agent restart failed ({err:#}); keeping the current session"),
@@ -2212,6 +2254,7 @@ mod tests {
                     acp: None,
                     local_backend,
                     generation: 4,
+                    usage_epoch: Arc::new(AtomicU64::new(0)),
                     resume_on_start: None,
                     home,
                     checkpoint: None,
