@@ -788,6 +788,9 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
 /// Drains the worker's event feed before every frame's input routes.
 fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.markdown_images.poll() {
+        changed = true;
+    }
     if s.image_zoom.poll(elapsed, tx) {
         changed = true;
     }

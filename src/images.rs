@@ -58,12 +58,19 @@ struct Entries {
     /// Remote URLs whose fetch failed; they stay broken instead of
     /// spawning a new request on every frame.
     failed: HashSet<String>,
+    /// Bumped when a fetch completes or fails, so `poll` can tell the
+    /// window to redraw.
+    generation: u64,
+    /// The generation `poll` last reported.
+    seen_generation: u64,
 }
 
 struct Entry {
     /// The file stamp the picture was read at, `None` for data URLs.
     stamp: Option<Stamp>,
     image: Image,
+    /// Whether the picture finished decoding or failed.
+    settled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,11 +101,13 @@ impl MarkdownImages {
                     return Some(entry.image.clone());
                 }
                 let image = cache.load(bytes);
+                let settled = settled(&image);
                 entries.insert(
                     key,
                     Entry {
                         stamp: None,
                         image: image.clone(),
+                        settled,
                     },
                 );
                 Some(image)
@@ -121,11 +130,13 @@ impl MarkdownImages {
                 }
                 let bytes = std::fs::read(&path).ok()?;
                 let image = cache.load(bytes);
+                let settled = settled(&image);
                 entries.insert(
                     key,
                     Entry {
                         stamp: Some(stamp),
                         image: image.clone(),
+                        settled,
                     },
                 );
                 Some(image)
@@ -134,20 +145,46 @@ impl MarkdownImages {
         }
     }
 
-    /// True while a remote URL's first fetch is still in flight.
+    /// True while a remote URL's first fetch is still in flight or its
+    /// picture has not finished decoding.
     pub fn is_loading(&self, workspace: &Path, src: &str) -> bool {
         let Some(Source::Remote(url)) = parse_source(workspace, src) else {
             return false;
         };
-        self.entries.lock().unwrap().loading.contains(&url)
+        let entries = self.entries.lock().unwrap();
+        entries.loading.contains(&url)
+            || entries
+                .map
+                .get(&remote_key(&url))
+                .is_some_and(|entry| !entry.settled)
     }
 
-    /// True when a remote URL's fetch failed and stays broken.
+    /// True when a remote URL's fetch or decode failed and stays broken.
     pub fn is_failed(&self, workspace: &Path, src: &str) -> bool {
         let Some(Source::Remote(url)) = parse_source(workspace, src) else {
             return false;
         };
-        self.entries.lock().unwrap().failed.contains(&url)
+        let entries = self.entries.lock().unwrap();
+        entries.failed.contains(&url)
+            || entries
+                .map
+                .get(&remote_key(&url))
+                .is_some_and(|entry| entry.image.error().is_some())
+    }
+
+    /// True when a fetch finished or a picture decoded since the last
+    /// call, so the window should redraw.
+    pub fn poll(&self) -> bool {
+        let mut entries = self.entries.lock().unwrap();
+        let mut changed = entries.generation != entries.seen_generation;
+        entries.seen_generation = entries.generation;
+        for entry in entries.map.values_mut() {
+            if !entry.settled && settled(&entry.image) {
+                entry.settled = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The cached picture for a remote URL, starting a background fetch
@@ -168,6 +205,9 @@ impl MarkdownImages {
         let Some(runtime) = http_runtime() else {
             state.loading.remove(&url);
             state.failed.insert(url);
+            state.generation += 1;
+            drop(state);
+            wake(&self.waker);
             return None;
         };
         let entries = self.entries.clone();
@@ -181,10 +221,20 @@ impl MarkdownImages {
             state.loading.remove(&fetch_url);
             match image {
                 Ok(image) => {
-                    state.insert(remote_key(&fetch_url), Entry { stamp: None, image });
+                    let settled = settled(&image);
+                    state.insert(
+                        remote_key(&fetch_url),
+                        Entry {
+                            stamp: None,
+                            image,
+                            settled,
+                        },
+                    );
+                    state.generation += 1;
                 }
                 Err(_) => {
                     state.failed.insert(fetch_url);
+                    state.generation += 1;
                 }
             }
             drop(state);
@@ -254,6 +304,11 @@ async fn fetch_remote(url: &str) -> Result<Vec<u8>, String> {
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Whether the picture finished decoding or failed.
+fn settled(image: &Image) -> bool {
+    image.is_ready() || image.error().is_some()
 }
 
 fn remote_key(url: &str) -> String {
@@ -536,10 +591,13 @@ mod tests {
         );
         rx.recv_timeout(Duration::from_secs(5))
             .expect("the fetch wakes the window");
+        assert!(images.poll(), "the finished fetch asks for a redraw");
         let image = images
             .image(&cache, Path::new("/"), &url)
             .expect("the fetched image is cached");
         assert!(image.wait().is_ok(), "the fetched png decodes");
+        let _ = images.poll();
+        assert!(!images.poll(), "nothing changes once the image settles");
         server.join().unwrap();
     }
 
