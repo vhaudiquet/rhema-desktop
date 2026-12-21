@@ -1886,23 +1886,23 @@ fn status_allowance(s: &App, t: &Theme) -> Option<El> {
 /// the running phase with queued prompts. Idle states show nothing.
 fn status_state(s: &App, t: &Theme) -> Option<El> {
     let (label, color, spinning) = if s.environment_connecting {
-        ("connecting…".to_owned(), t.warn, true)
+        ("Connecting…".to_owned(), t.warn, true)
     } else if s.backend.is_none() {
         if s.active_environment().is_none() {
             return None;
         }
-        ("disconnected".to_owned(), t.error, false)
+        ("Disconnected".to_owned(), t.error, false)
     } else if s.turn_pending() {
         let (mut label, color) = if let Some(live) = s.live.as_ref() {
             match live.phase {
-                crate::state::LivePhase::Retrying { .. } => ("retrying".to_owned(), t.error),
-                crate::state::LivePhase::Running => ("running".to_owned(), t.info),
-                crate::state::LivePhase::Thinking => ("thinking".to_owned(), t.running),
+                crate::state::LivePhase::Retrying { .. } => ("Retrying".to_owned(), t.error),
+                crate::state::LivePhase::Running => ("Running".to_owned(), t.info),
+                crate::state::LivePhase::Thinking => ("Thinking".to_owned(), t.running),
             }
         } else if s.running || s.awaiting_turn {
-            ("running".to_owned(), t.info)
+            ("Running".to_owned(), t.info)
         } else {
-            ("queued".to_owned(), t.info)
+            ("Queued".to_owned(), t.info)
         };
         if !s.queued.is_empty() {
             label.push_str(&format!(" · {} queued", s.queued.len()));
