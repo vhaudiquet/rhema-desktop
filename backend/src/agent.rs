@@ -1009,12 +1009,16 @@ impl Worker {
             || self.prefs.window_size != incoming.window_size
             || self.prefs.content_font != incoming.content_font
             || self.prefs.content_size != incoming.content_size
-            || self.prefs.environment_models != incoming.environment_models;
+            || self.prefs.environment_models != incoming.environment_models
+            || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.window_size = incoming.window_size;
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;
+        self.prefs.chatgpt_host_id = incoming
+            .chatgpt_host_id
+            .or(self.prefs.chatgpt_host_id.take());
         for (scope, model) in incoming.environment_models {
             self.prefs.environment_models.insert(scope, model);
         }
@@ -2274,6 +2278,28 @@ mod tests {
                     .get(&config::model_scope(Some("other")))
                     .map(String::as_str),
                 Some("other/new")
+            );
+        }
+
+        #[test]
+        fn chatgpt_host_id_persists_through_stale_prefs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, _events) = worker(dir.path(), None, LocalBackend::Embedded);
+            worker.prefs_changed(config::Prefs {
+                chatgpt_host_id: Some("urn:uuid:host".to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(
+                worker.prefs.chatgpt_host_id.as_deref(),
+                Some("urn:uuid:host")
+            );
+
+            // Another window's stale clone lands without the id and must not
+            // erase the value the host already recorded.
+            worker.prefs_changed(config::Prefs::default());
+            assert_eq!(
+                worker.prefs.chatgpt_host_id.as_deref(),
+                Some("urn:uuid:host")
             );
         }
 

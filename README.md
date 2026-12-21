@@ -35,8 +35,10 @@ rendered) instead of a terminal grid.
   secret store. The "+" button in the settings sheet opens a dialog
   that lists every provider kind with its icon, filters by name and by
   access kind (subscription, api, local), and asks for what the pick
-  needs; saving rebuilds the backend without a restart. Twelve kinds
-  are supported, from Anthropic and OpenAI to a local llama.cpp server.
+  needs; ChatGPT and GitHub Copilot sign in through the browser
+  instead of asking for a key, and saving rebuilds the backend
+  without a restart. Twelve kinds are supported, from Anthropic and
+  OpenAI to a local llama.cpp server.
 - **Models** come from the active environment's live session selects
   across every provider instance. Click a row to switch. The desktop
   saves the qualified choice per environment and reapplies it when that

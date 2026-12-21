@@ -23,9 +23,12 @@ rune-text = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019ba
 rhema-desktop-backend = { path = "backend" }
 rhema-core = "0.6.3"
 rhema-provider = "0.6.3"
+rhema-provider-chatgpt = "0.6.3"
+rhema-provider-copilot = "0.6.3"
 rhema-host-agent = { version = "0.6.3", optional = true }
 base64 = "0.22"
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 
 [features]
 default = []

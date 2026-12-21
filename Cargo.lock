@@ -4505,10 +4505,13 @@ dependencies = [
  "rhema-desktop-backend",
  "rhema-host-agent",
  "rhema-provider",
+ "rhema-provider-chatgpt",
+ "rhema-provider-copilot",
  "rune",
  "rune-kit",
  "rune-text",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

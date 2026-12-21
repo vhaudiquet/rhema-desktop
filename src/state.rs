@@ -10,6 +10,7 @@ use rune_kit::NumberFieldState;
 
 use rhema_desktop_backend::config::Appearance;
 pub use rhema_desktop_backend::state::*;
+use rhema_provider::{LoginInstruction, LoginUpdate};
 
 /// One image attached to the next submit, picked in the composer.
 #[derive(Debug, Clone)]
@@ -124,6 +125,28 @@ impl AddProvider {
             base_url: TextEdit::default(),
             error: None,
         }
+    }
+}
+
+/// A provider sign-in flow running in the background. Its updates are
+/// drained once per frame so the UI never blocks on the browser.
+pub struct ProviderLogin {
+    pub kind: String,
+    pub name: String,
+    pub instruction: Option<LoginInstruction>,
+    pub waiting: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub updates: Receiver<LoginUpdate>,
+    pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    pub opened: bool,
+}
+
+impl ProviderLogin {
+    /// Stops a running flow. Dropping the sender wakes the flow task
+    /// through its cancel receiver, which drops the flow future.
+    pub fn cancel(&mut self) {
+        self.cancel.take();
     }
 }
 
@@ -284,6 +307,12 @@ pub struct ProviderEntry {
     pub icon: &'static rune::Icon,
 }
 
+/// Kinds whose sign-in runs in the user's browser instead of asking
+/// for a pasted API key.
+pub fn provider_uses_login(kind: &str) -> bool {
+    matches!(kind, "chatgpt" | "copilot")
+}
+
 /// Kinds whose instance can point at a custom route.
 pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "zai", "mistral", "mistral-vibe", "llama-cpp"];
 
@@ -400,6 +429,8 @@ pub struct App {
     pub composer: TextEdit,
     pub settings_open: bool,
     pub settings: SettingsUi,
+    /// The background provider sign-in, when one is running or failed.
+    pub login: Option<ProviderLogin>,
     pub picker: ModelPicker,
     pub window_title: Option<String>,
     pub focused_once: bool,
@@ -451,5 +482,14 @@ mod settings_section_tests {
             provider_icon("unknown-kind"),
             &crate::icons::BOT
         ));
+    }
+
+    #[test]
+    fn only_chatgpt_and_copilot_use_browser_login() {
+        assert!(provider_uses_login("chatgpt"));
+        assert!(provider_uses_login("copilot"));
+        for kind in ["zai", "mistral-vibe", "opencode", "anthropic", "openai"] {
+            assert!(!provider_uses_login(kind), "{kind} keeps its key form");
+        }
     }
 }

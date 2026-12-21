@@ -436,6 +436,9 @@ pub struct Prefs {
     /// its own key, which cannot collide with an environment name.
     #[serde(default)]
     pub environment_models: BTreeMap<String, String>,
+    /// Stable `ext_agent_host_id` sent on every ChatGPT sign-in.
+    #[serde(default)]
+    pub chatgpt_host_id: Option<String>,
 }
 
 const LOCAL_MODEL_SCOPE: &str = "local";

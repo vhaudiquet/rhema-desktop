@@ -2,13 +2,17 @@
 //! screen carried to a floating panel with its own sidebar. Sections:
 //! Environments, Providers, Models, MCP, Appearance, About.
 
+use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
-use crate::state::{App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, SettingsSection};
+use crate::state::{
+    App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, ProviderEntry, ProviderLogin,
+    SettingsSection, provider_uses_login,
+};
 
 /// Builds the settings dialog into `layer`.
 pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -306,7 +310,10 @@ pub fn add_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .width(520.0)
         .height(520.0)
         .body_padded(false)
-        .on_close(|s: &mut App| s.settings.add = None)
+        .on_close(|s: &mut App| {
+            cancel_provider_login(s);
+            s.settings.add = None;
+        })
         .child(body)
         .build(k, layer);
 }
@@ -334,6 +341,7 @@ fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvide
                 .radius(radius::SM)
                 .hover(t.elevated)
                 .on_press(move |s: &mut App| {
+                    cancel_provider_login(s);
                     if let Some(add) = s.settings.add.as_mut() {
                         add.picking = false;
                         add.kind = index;
@@ -428,11 +436,16 @@ fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvide
 }
 
 /// The form step: name, key, and a base URL for the kinds that take
-/// one. The kind is fixed by the pick.
-fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -> El {
+/// one. The kind is fixed by the pick. ChatGPT and Copilot replace the
+/// key field with the browser sign-in flow.
+fn provider_form(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -> El {
     let entry = PROVIDER_CATALOG
         .get(add.kind)
         .expect("the form only opens on a catalog pick");
+    if let Some(login) = s.login.as_ref().filter(|login| login.kind == entry.kind) {
+        return provider_login_form(t, k, entry, login);
+    }
+    let login_provider = provider_uses_login(entry.kind);
     let takes_base_url = KIND_TAKES_BASE_URL.contains(&entry.kind);
     let mut form = col()
         .key("provider-form")
@@ -464,7 +477,17 @@ fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) 
         })
         .w_full(),
     );
-    if entry.kind != "llama-cpp" {
+    if login_provider {
+        form = form.child(
+            text(format!(
+                "{} signs in through your browser, so no API key is needed.",
+                entry.label
+            ))
+            .font(type_::LABEL)
+            .color(t.text3)
+            .wrap(),
+        );
+    } else if entry.kind != "llama-cpp" {
         form = form.child(
             field("API key", &add.key, "sk-…", t, |s| {
                 &mut s
@@ -499,6 +522,17 @@ fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) 
     if let Some(error) = &add.error {
         form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
     }
+    let submit = if login_provider {
+        Button::new("Sign in")
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut App| start_provider_login(s))
+            .build(k)
+    } else {
+        Button::new("Save")
+            .variant(ButtonVariant::Submit)
+            .on_press(|s: &mut App| save_provider(s))
+            .build(k)
+    };
     form = form.child(
         row()
             .w_full()
@@ -516,14 +550,419 @@ fn provider_form(_s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) 
                     .build(k),
             )
             .child(rune::el().grow(1.0).min_w(0.0))
-            .child(
-                Button::new("Save")
-                    .variant(ButtonVariant::Submit)
-                    .on_press(|s: &mut App| save_provider(s))
-                    .build(k),
-            ),
+            .child(submit),
     );
     form
+}
+
+/// The browser sign-in stage: the flow's instruction, device code when
+/// it has one, the Open browser and Copy link actions, and progress.
+fn provider_login_form(t: &Theme, k: &Kit, entry: &ProviderEntry, login: &ProviderLogin) -> El {
+    let mut form = col()
+        .key("provider-login")
+        .w_full()
+        .h_full()
+        .px(space::S3)
+        .py(space::S3)
+        .gap(space::S3)
+        .child(
+            row()
+                .key("provider-login-heading")
+                .w_full()
+                .gap(space::S2)
+                .center_y()
+                .child(icon(entry.icon, 18.0).color(t.text2))
+                .child(
+                    text(format!("Sign in to {}", entry.label))
+                        .font(type_::TITLE)
+                        .color(t.text),
+                ),
+        )
+        .child(
+            text(format!("Instance: {}", login.name))
+                .key("provider-login-instance")
+                .font(type_::LABEL)
+                .color(t.text3),
+        );
+    if let Some(instruction) = &login.instruction {
+        form = form.child(
+            text(instruction.text.clone())
+                .key("provider-login-instruction")
+                .font(type_::LABEL)
+                .color(t.text2)
+                .wrap(),
+        );
+        if let Some(code) = &instruction.code {
+            form = form.child(
+                col()
+                    .key("provider-login-code")
+                    .w_full()
+                    .padding(space::S3)
+                    .gap(2.0)
+                    .radius(radius::MD)
+                    .fill(t.elevated)
+                    .border(1.0, t.border)
+                    .child(text("Code".to_owned()).font(type_::LABEL).color(t.text3))
+                    .child(
+                        text(code.clone())
+                            .font(crate::view::mono_ui())
+                            .color(t.accent_text),
+                    ),
+            );
+        }
+        if let Some(url) = &instruction.url {
+            form = form.child(
+                row()
+                    .key("provider-login-link")
+                    .w_full()
+                    .gap(space::S2)
+                    .center_y()
+                    .child(
+                        text(display_host(url).to_owned())
+                            .font(type_::LABEL)
+                            .color(t.text2)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new("Open browser")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut App, tx: &mut Tx| open_login_url(s, tx))
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Copy link")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|s: &mut App, tx: &mut Tx| {
+                                if let Some(url) = login_url(s) {
+                                    tx.copy(url);
+                                    if let Some(login) = s.login.as_mut() {
+                                        login.notice = Some("Link copied.".to_owned());
+                                    }
+                                }
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+    } else if login.error.is_none() {
+        form = form.child(
+            text("Starting sign in…".to_owned())
+                .key("provider-login-starting")
+                .font(type_::LABEL)
+                .color(t.text3),
+        );
+    }
+    if let Some(waiting) = &login.waiting {
+        form = form.child(
+            text(waiting.clone())
+                .key("provider-login-waiting")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        );
+    }
+    if let Some(error) = &login.error {
+        form = form.child(
+            text(error.clone())
+                .key("provider-login-error")
+                .font(type_::LABEL)
+                .color(t.error)
+                .wrap(),
+        );
+    }
+    if let Some(notice) = &login.notice {
+        form = form.child(
+            text(notice.clone())
+                .key("provider-login-notice")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        );
+    }
+    form = form.child(rune::el().key("provider-login-spacer").grow(1.0));
+    let mut actions = row()
+        .key("provider-login-actions")
+        .w_full()
+        .gap(space::S2)
+        .child(
+            Button::new("Back")
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut App| cancel_provider_login(s))
+                .build(k),
+        )
+        .child(rune::el().grow(1.0).min_w(0.0));
+    if login.error.is_some() {
+        actions = actions.child(
+            Button::new("Try again")
+                .variant(ButtonVariant::Submit)
+                .on_press(|s: &mut App| start_provider_login(s))
+                .build(k),
+        );
+    }
+    form.child(actions)
+}
+
+fn display_host(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+fn login_url(s: &App) -> Option<String> {
+    s.login.as_ref()?.instruction.as_ref()?.url.clone()
+}
+
+fn open_login_url(s: &mut App, tx: &mut Tx) {
+    let Some(url) = login_url(s) else {
+        return;
+    };
+    if let Err(err) = tx.open_url(&url)
+        && let Some(login) = s.login.as_mut()
+    {
+        login.notice = Some(format!("Could not open the browser: {err}"));
+    }
+}
+
+/// Starts the picked provider's browser sign-in on a worker thread.
+/// Its updates land in `App::login`, drained once per frame.
+fn start_provider_login(s: &mut App) {
+    let (kind, name) = {
+        let Some(add) = s.settings.add.as_ref() else {
+            return;
+        };
+        let kind = PROVIDER_CATALOG
+            .get(add.kind)
+            .map(|entry| entry.kind.to_owned())
+            .unwrap_or_default();
+        let name = add.name.text.trim().to_owned();
+        (kind, name)
+    };
+    if !provider_uses_login(&kind) {
+        return;
+    }
+    if name.is_empty() {
+        if let Some(add) = s.settings.add.as_mut() {
+            add.error = Some("Give the instance a name.".to_owned());
+        }
+        return;
+    }
+    if s.turn_pending() {
+        if let Some(add) = s.settings.add.as_mut() {
+            add.error = Some("Wait for the current turn before changing providers.".to_owned());
+        }
+        return;
+    }
+    if s.active_environment().is_some() && s.provider_rows.is_none() {
+        if let Some(add) = s.settings.add.as_mut() {
+            add.error = Some("Update the remote broker to manage its providers here.".to_owned());
+        }
+        return;
+    }
+    cancel_provider_login(s);
+    let (tx, updates) = std::sync::mpsc::channel();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let waker = s.waker.clone();
+    let host_id = s.prefs.chatgpt_host_id.clone();
+    let flow_kind = kind.clone();
+    let spawned = std::thread::Builder::new()
+        .name("rhema-provider-login".to_owned())
+        .spawn(move || run_provider_login(flow_kind, host_id, tx, cancel_rx, waker));
+    match spawned {
+        Ok(_) => {
+            s.login = Some(ProviderLogin {
+                kind,
+                name,
+                instruction: None,
+                waiting: None,
+                error: None,
+                notice: None,
+                updates,
+                cancel: Some(cancel_tx),
+                opened: false,
+            });
+            if let Some(add) = s.settings.add.as_mut() {
+                add.error = None;
+            }
+        }
+        Err(err) => {
+            if let Some(add) = s.settings.add.as_mut() {
+                add.error = Some(format!("Cannot start sign in: {err}"));
+            }
+        }
+    }
+}
+
+fn run_provider_login(
+    kind: String,
+    host_id: Option<String>,
+    tx: std::sync::mpsc::Sender<LoginUpdate>,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+    waker: rhema_desktop_backend::state::Waker,
+) {
+    struct ChannelSink {
+        tx: std::sync::mpsc::Sender<LoginUpdate>,
+        waker: rhema_desktop_backend::state::Waker,
+        terminal: bool,
+    }
+    impl LoginSink for ChannelSink {
+        fn update(&mut self, update: LoginUpdate) {
+            if matches!(update, LoginUpdate::Completed(_) | LoginUpdate::Failed(_)) {
+                self.terminal = true;
+            }
+            let _ = self.tx.send(update);
+            rhema_desktop_backend::state::wake(&self.waker);
+        }
+    }
+    let flow: Box<dyn InteractiveLogin> = match kind.as_str() {
+        "chatgpt" => {
+            let mut login = rhema_provider_chatgpt::ChatGptLogin::new().with_open_browser(false);
+            if let Some(host_id) = host_id {
+                login = login.with_ext_agent_host_id(host_id);
+            }
+            Box::new(login)
+        }
+        "copilot" => Box::new(rhema_provider_copilot::CopilotLogin::new()),
+        other => {
+            let _ = tx.send(LoginUpdate::Failed(format!(
+                "{other} has no browser sign-in"
+            )));
+            rhema_desktop_backend::state::wake(&waker);
+            return;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            let _ = tx.send(LoginUpdate::Failed(format!(
+                "cannot start the sign-in runtime: {err}"
+            )));
+            rhema_desktop_backend::state::wake(&waker);
+            return;
+        }
+    };
+    let mut sink = ChannelSink {
+        tx,
+        waker,
+        terminal: false,
+    };
+    let mut cancel = cancel;
+    let cancelled = runtime.block_on(async {
+        tokio::select! {
+            _ = &mut cancel => true,
+            _ = flow.run(&mut sink) => false,
+        }
+    });
+    if !cancelled && !sink.terminal {
+        sink.update(LoginUpdate::Failed(
+            "the sign-in ended without returning a credential".to_owned(),
+        ));
+    }
+}
+
+/// Drains background sign-in updates into the window. Runs once per
+/// frame; opening the browser is queued on the supplied `Tx`.
+pub fn poll_login(s: &mut App, tx: &mut Tx) -> bool {
+    let updates: Vec<LoginUpdate> = {
+        let Some(login) = s.login.as_ref() else {
+            return false;
+        };
+        let mut updates = Vec::new();
+        while let Ok(update) = login.updates.try_recv() {
+            updates.push(update);
+        }
+        updates
+    };
+    if updates.is_empty() {
+        return false;
+    }
+    for update in updates {
+        apply_login_update(s, update, tx);
+    }
+    true
+}
+
+fn apply_login_update(s: &mut App, update: LoginUpdate, tx: &mut Tx) {
+    match update {
+        LoginUpdate::Instruct(instruction) => {
+            let url = instruction.url.clone();
+            let should_open = if let Some(login) = s.login.as_mut() {
+                login.instruction = Some(instruction);
+                login.waiting = None;
+                login.notice = None;
+                if !login.opened && url.is_some() {
+                    login.opened = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_open
+                && let Some(url) = url
+                && let Err(err) = tx.open_url(&url)
+                && let Some(login) = s.login.as_mut()
+            {
+                login.notice = Some(format!("Could not open the browser: {err}"));
+            }
+        }
+        LoginUpdate::Waiting(text) => {
+            if let Some(login) = s.login.as_mut() {
+                login.waiting = Some(text);
+                login.notice = None;
+            }
+        }
+        LoginUpdate::Failed(message) => {
+            if let Some(login) = s.login.as_mut() {
+                login.error = Some(message);
+                login.waiting = None;
+                login.cancel = None;
+            }
+        }
+        LoginUpdate::Completed(credential) => finish_provider_login(s, credential),
+    }
+}
+
+fn finish_provider_login(s: &mut App, credential: String) {
+    let Some(mut login) = s.login.take() else {
+        return;
+    };
+    login.cancel.take();
+    if login.kind == "chatgpt"
+        && s.prefs.chatgpt_host_id.is_none()
+        && let Some(host_id) =
+            rhema_provider_chatgpt::ChatGptCredential::parse(&credential).ext_agent_host_id
+    {
+        s.prefs.chatgpt_host_id = Some(host_id);
+        crate::save_ui_prefs(s);
+    }
+    if s.active_environment().is_some() && s.provider_rows.is_none() {
+        if let Some(add) = s.settings.add.as_mut() {
+            add.error = Some("Update the remote broker to manage its providers here.".to_owned());
+        }
+        return;
+    }
+    let command = crate::state::Cmd::AddProvider {
+        name: login.name,
+        kind: login.kind,
+        key: credential,
+        base_url: String::new(),
+    };
+    if s.cmds.send(command).is_ok() {
+        s.settings.add = None;
+    } else if let Some(add) = s.settings.add.as_mut() {
+        add.error = Some("The agent connection is closed.".to_owned());
+    }
+}
+
+fn cancel_provider_login(s: &mut App) {
+    if let Some(mut login) = s.login.take() {
+        login.cancel();
+    }
 }
 
 fn field(
@@ -557,6 +996,10 @@ fn save_provider(s: &mut App) {
         if let Some(add) = s.settings.add.as_mut() {
             add.error = Some("Give the instance a name.".to_owned());
         }
+        return;
+    }
+    if provider_uses_login(&kind) {
+        start_provider_login(s);
         return;
     }
     let needs_key = kind != "llama-cpp";

@@ -431,6 +431,7 @@ fn initial_state(
             size_field: rune_kit::NumberFieldState::new(Some(f64::from(content_size))),
             ..Default::default()
         },
+        login: None,
         picker: state::ModelPicker::default(),
         pending: Vec::new(),
         images: None,
@@ -697,6 +698,9 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
             UiEvent::ScopedBackendEvent(_, _) => {}
             event => apply_event(s, event),
         }
+        changed = true;
+    }
+    if crate::settings::poll_login(s, tx) {
         changed = true;
     }
     // The composer takes focus once, so the window opens ready to type.
