@@ -42,7 +42,9 @@ pub struct RemoteEnvironment {
     /// An optional identity file passed to `ssh -i`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<PathBuf>,
-    /// The absolute workspace path on the remote machine.
+    /// An optional absolute default workspace for new sessions. Empty uses
+    /// the remote home. Listing and resume use each session's own workspace.
+    #[serde(default)]
     pub workspace: PathBuf,
     /// The standalone `rhema-broker` executable on the remote machine.
     #[serde(
@@ -106,8 +108,8 @@ impl RemoteEnvironment {
         if self.port == Some(0) {
             bail!("The SSH port must be between 1 and 65535.");
         }
-        if !self.workspace.is_absolute() {
-            bail!("The remote workspace must be an absolute path.");
+        if !self.workspace.as_os_str().is_empty() && !self.workspace.is_absolute() {
+            bail!("The default remote workspace must be an absolute path.");
         }
         if self.broker_path.trim().is_empty() {
             bail!("Enter the remote rhema-broker executable path.");
@@ -155,7 +157,11 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
     let broker = shell_quote(&environment.broker_path);
     let rhema = shell_quote(&environment.rhema_path);
     let acp_args = shell_quote("acp --protocol v2");
-    let workspace = shell_quote(&environment.workspace.to_string_lossy());
+    let workspace = if environment.workspace.as_os_str().is_empty() {
+        "\"$HOME\"".to_owned()
+    } else {
+        shell_quote(&environment.workspace.to_string_lossy())
+    };
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
     let log_name = shell_quote(&format!("{}.log", environment.name));
     let resume = environment
@@ -1375,6 +1381,19 @@ mod tests {
     }
 
     #[test]
+    fn a_host_only_environment_uses_the_remote_home() {
+        let env: RemoteEnvironment = serde_json::from_value(serde_json::json!({
+            "name": "box-1",
+            "host": "dev@example.com"
+        }))
+        .unwrap();
+        assert!(env.workspace.as_os_str().is_empty());
+        env.validate().unwrap();
+        let script = launcher_script(&env);
+        assert!(script.contains("--workspace \"$HOME\""));
+    }
+
+    #[test]
     fn a_new_broker_receives_the_saved_session_id() {
         let mut env = environment();
         env.session_id = Some("session '42".to_owned());
@@ -1580,6 +1599,7 @@ mod tests {
             title: "Saved".into(),
             saved_ms: 90_000,
             active: true,
+            workspace: Some(PathBuf::from("/work/project")),
         }];
 
         rebase_snapshot(&mut snapshot, 5_000);

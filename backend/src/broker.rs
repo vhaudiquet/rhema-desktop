@@ -743,6 +743,76 @@ mod tests {
     }
 
     #[test]
+    fn session_workspace_fields_are_wire_compatible() {
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        enum LegacyEvent {
+            SessionLoaded {
+                rows: serde_json::Value,
+                checkpoint: serde_json::Value,
+                cost: serde_json::Value,
+                usage: serde_json::Value,
+                model: serde_json::Value,
+                thinking: serde_json::Value,
+            },
+        }
+        #[allow(dead_code)]
+        #[derive(serde::Deserialize)]
+        struct LegacyRow {
+            path: PathBuf,
+            title: String,
+            saved_ms: u64,
+            active: bool,
+        }
+
+        let current = UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: None,
+            cost: 0.0,
+            usage: None,
+            model: None,
+            thinking: rhema_core::request::ThinkingEffort::Medium,
+            workspace: Some(PathBuf::from("/work/other")),
+        };
+        let encoded = serde_json::to_value(current).unwrap();
+        serde_json::from_value::<LegacyEvent>(encoded).unwrap();
+
+        let legacy = serde_json::json!({"SessionLoaded": {
+            "rows": [],
+            "checkpoint": null,
+            "cost": 0.0,
+            "usage": null,
+            "model": null,
+            "thinking": "medium"
+        }});
+        let decoded: UiEvent = serde_json::from_value(legacy).unwrap();
+        assert!(matches!(
+            decoded,
+            UiEvent::SessionLoaded {
+                workspace: None,
+                ..
+            }
+        ));
+
+        let row = crate::state::SessionRow {
+            path: PathBuf::from("session-1"),
+            title: "Saved".to_owned(),
+            saved_ms: 1,
+            active: false,
+            workspace: Some(PathBuf::from("/work/other")),
+        };
+        serde_json::from_value::<LegacyRow>(serde_json::to_value(row).unwrap()).unwrap();
+        let legacy_row: crate::state::SessionRow = serde_json::from_value(serde_json::json!({
+            "path": "session-1",
+            "title": "Saved",
+            "saved_ms": 1,
+            "active": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_row.workspace, None);
+    }
+
+    #[test]
     fn wire_reads_stop_at_the_configured_limit() {
         let mut reader = BufReader::new(Cursor::new(vec![b'x'; 128]));
         let Err(error) = read_wire_limited(&mut reader, 32) else {

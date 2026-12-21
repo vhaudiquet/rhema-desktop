@@ -614,11 +614,7 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
             k,
             format!("environment-{index}"),
             name.clone(),
-            format!(
-                "{} · {}",
-                environment.host,
-                environment.workspace.to_string_lossy()
-            ),
+            environment.host.clone(),
             Some(name.clone()),
             s.prefs.active_environment.as_deref() == Some(name.as_str()),
             true,
@@ -770,9 +766,9 @@ fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             |add| &mut add.port,
         ))
         .child(environment_field(
-            "Remote workspace",
+            "Default workspace for new sessions (optional)",
             &add.workspace,
-            "/home/user/project",
+            "Empty uses the remote home",
             t,
             |add| &mut add.workspace,
         ))
@@ -876,9 +872,6 @@ fn save_environment(s: &mut App) {
         if host.is_empty() {
             return Err("Enter an SSH destination.".to_owned());
         }
-        if workspace.is_empty() {
-            return Err("Enter the remote workspace.".to_owned());
-        }
         if broker_path.is_empty() {
             return Err("Enter the remote rhema-broker executable path.".to_owned());
         }
@@ -905,13 +898,7 @@ fn save_environment(s: &mut App) {
             ..crate::remote::RemoteEnvironment::empty()
         };
         environment.validate().map_err(|error| error.to_string())?;
-        if s.prefs
-            .environments
-            .iter()
-            .any(|existing| existing.name == environment.name)
-        {
-            return Err("An environment with that name already exists.".to_owned());
-        }
+        validate_environment_uniqueness(s, &environment)?;
         Ok(environment)
     })();
     match result {
@@ -935,6 +922,27 @@ fn save_environment(s: &mut App) {
             }
         }
     }
+}
+
+fn validate_environment_uniqueness(
+    s: &App,
+    environment: &crate::remote::RemoteEnvironment,
+) -> Result<(), String> {
+    if s.prefs
+        .environments
+        .iter()
+        .any(|existing| existing.name == environment.name)
+    {
+        return Err("An environment with that name already exists.".to_owned());
+    }
+    if s.prefs
+        .environments
+        .iter()
+        .any(|existing| existing.host == environment.host && existing.port == environment.port)
+    {
+        return Err("An environment for that SSH host and port already exists.".to_owned());
+    }
+    Ok(())
 }
 
 // --- Models --------------------------------------------------------------

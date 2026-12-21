@@ -182,6 +182,11 @@ pub struct SessionRow {
     pub title: String,
     pub saved_ms: u64,
     pub active: bool,
+    /// The session's own working directory. ACP sessions from every
+    /// workspace share one sidebar, so the row needs this to resume and
+    /// to tell same-named projects apart. Older brokers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// One image a sent prompt carries as inline provider data.
@@ -663,6 +668,9 @@ pub enum UiEvent {
         usage: Option<Usage>,
         model: Option<String>,
         thinking: ThinkingEffort,
+        /// The loaded session's working directory. Older brokers omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<PathBuf>,
     },
     /// The saved-session list.
     Sessions(Vec<SessionRow>),

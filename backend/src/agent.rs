@@ -236,6 +236,17 @@ fn duplicate_environment_name(environments: &[RemoteEnvironment]) -> Option<&str
     })
 }
 
+fn duplicate_environment_destination(environments: &[RemoteEnvironment]) -> Option<&str> {
+    let mut destinations = std::collections::HashSet::new();
+    environments.iter().find_map(|environment| {
+        if destinations.insert((environment.host.as_str(), environment.port)) {
+            None
+        } else {
+            Some(environment.name.as_str())
+        }
+    })
+}
+
 #[cfg(feature = "embedded")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalBackend {
@@ -973,6 +984,16 @@ impl Worker {
             wake(&self.waker);
             return;
         }
+        if let Some(name) = duplicate_environment_destination(&environments) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!(
+                    "environment SSH destinations must be unique; {name:?} repeats a host and port"
+                ),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
         // Capture live metadata before merging records from the UI.
         self.flush_environment_metadata();
         self.prefs.environments = merge_environments(&self.prefs.environments, environments);
@@ -1114,6 +1135,7 @@ impl Worker {
             usage: None,
             model,
             thinking: self.thinking,
+            workspace: Some(self.cfg.workspace.clone()),
         });
         let info = resolved?;
         self.build_agent(None)?;
@@ -1513,6 +1535,7 @@ impl Worker {
                     title: file.title.unwrap_or_else(|| "Saved session".into()),
                     saved_ms: file.saved_ms,
                     active: active_here,
+                    workspace: file.workspace,
                 }
             })
             .collect();
@@ -1531,6 +1554,10 @@ impl Worker {
             Ok(session) => {
                 let cost = session.cost_usd;
                 let usage = last_usage_of(&session);
+                let previous_workspace = self.cfg.workspace.clone();
+                if let Some(workspace) = config::session_workspace(&path) {
+                    self.cfg.workspace = workspace;
+                }
                 self.checkpoint = Some(path.clone());
                 match self.build_agent(Some(session)) {
                     Ok(()) => {
@@ -1544,11 +1571,13 @@ impl Worker {
                             usage,
                             model: (!self.model.is_empty()).then(|| self.model.clone()),
                             thinking: self.thinking,
+                            workspace: Some(self.cfg.workspace.clone()),
                         });
                         self.refresh_sessions();
                     }
                     Err(err) => {
                         self.checkpoint = None;
+                        self.cfg.workspace = previous_workspace;
                         let _ = self.events.send(UiEvent::Notice(
                             format!("resume failed: {err:#}"),
                             crate::state::NoticeKind::Error,
@@ -1590,6 +1619,7 @@ impl Worker {
             usage: None,
             model: (!self.model.is_empty()).then(|| self.model.clone()),
             thinking: self.thinking,
+            workspace: Some(self.cfg.workspace.clone()),
         });
         self.refresh_sessions();
     }
@@ -1758,6 +1788,21 @@ mod tests {
             duplicate_environment_name(&environments[..2]),
             None,
             "distinct names are valid"
+        );
+    }
+
+    #[test]
+    fn duplicate_environment_destinations_are_rejected() {
+        let mut other = environment("other");
+        assert_eq!(
+            duplicate_environment_destination(&[environment("box"), other.clone()]),
+            Some("other")
+        );
+        other.port = Some(2222);
+        assert_eq!(
+            duplicate_environment_destination(&[environment("box"), other]),
+            None,
+            "a different SSH port is a different destination"
         );
     }
 

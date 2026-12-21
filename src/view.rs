@@ -332,6 +332,10 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
     let active = session.active;
     let title = session.title.clone();
     let when = ago_text(session.saved_ms);
+    let metadata = session.workspace.as_ref().map_or_else(
+        || when.clone(),
+        |workspace| format!("{when} · {}", workspace.to_string_lossy()),
+    );
     let bg = if active {
         t.elevated
     } else {
@@ -363,7 +367,7 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
                 } else {
                     t.text
                 }))
-                .child(text(when).font(mono_ui()).color(t.text3)),
+                .child(text(metadata).font(mono_ui()).color(t.text3).truncate()),
         )
 }
 

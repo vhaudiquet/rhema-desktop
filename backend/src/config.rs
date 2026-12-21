@@ -249,6 +249,16 @@ pub struct SavedSessionFile {
     pub workspace: Option<PathBuf>,
 }
 
+/// Decodes the workspace directory that owns a saved session file.
+#[cfg(feature = "embedded")]
+pub(crate) fn session_workspace(path: &Path) -> Option<PathBuf> {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .and_then(rhema_session_store_file::decode_workspace)
+        .filter(|workspace| workspace.is_absolute())
+}
+
 /// Lists the saved sessions, newest first. The store scopes files
 /// under per-workspace directories (`FileStore::scoped`), so both
 /// levels are read; the file format is the engine's `Session` JSON and
@@ -280,11 +290,15 @@ pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
                 .map(|age| age.as_millis() as u64)
                 .unwrap_or(0);
             let title = read_title(&path);
+            #[cfg(feature = "embedded")]
+            let workspace = session_workspace(&path);
+            #[cfg(not(feature = "embedded"))]
+            let workspace = None;
             out.push(SavedSessionFile {
                 path,
                 saved_ms,
                 title,
-                workspace: None,
+                workspace,
             });
         }
     }

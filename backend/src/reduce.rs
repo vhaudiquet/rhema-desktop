@@ -530,7 +530,11 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             usage,
             model,
             thinking,
+            workspace,
         } => {
+            if let Some(workspace) = workspace {
+                s.cfg.workspace = workspace;
+            }
             s.rows = rows;
             s.activity = state::LiveActivity::default();
             s.mcp.snapshot = None;
@@ -610,6 +614,40 @@ mod tests {
             workspace: root.join("old-workspace"),
         };
         BackendState::new(cfg, Default::default())
+    }
+
+    #[test]
+    fn a_loaded_session_moves_the_workspace_without_clearing_it_on_legacy_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let loaded = dir.path().join("loaded-workspace");
+        apply_event(
+            &mut state,
+            UiEvent::SessionLoaded {
+                rows: Vec::new(),
+                checkpoint: None,
+                cost: 0.0,
+                usage: None,
+                model: None,
+                thinking: rhema_core::request::ThinkingEffort::Medium,
+                workspace: Some(loaded.clone()),
+            },
+        );
+        assert_eq!(state.cfg.workspace, loaded);
+
+        apply_event(
+            &mut state,
+            UiEvent::SessionLoaded {
+                rows: Vec::new(),
+                checkpoint: None,
+                cost: 0.0,
+                usage: None,
+                model: None,
+                thinking: rhema_core::request::ThinkingEffort::Medium,
+                workspace: None,
+            },
+        );
+        assert_eq!(state.cfg.workspace, loaded);
     }
 
     #[test]

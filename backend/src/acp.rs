@@ -38,17 +38,17 @@ use std::time::Duration;
 use agent_client_protocol::schema::{MaybeUndefined, ProtocolVersion};
 use agent_client_protocol::v2::ConnectionTo;
 use agent_client_protocol::v2::schema::{
-    AbsolutePath, AuthStatusRequest, CancelSessionNotification, CancelledPermissionOutcome,
-    ContentBlock, ImageContent, Implementation, InitializeRequest, InitializeResponse,
-    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice,
-    NoticeSeverity, PermissionOptionKind, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, RequestPermissionSubject,
-    ResumeSessionRequest, ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionConfigValueId, SessionId,
-    SessionStatusRequest, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StateUpdate, StopReason, TextContent, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate, UpdateSessionNotification,
+    AuthStatusRequest, CancelSessionNotification, CancelledPermissionOutcome, ContentBlock,
+    ImageContent, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice, NoticeSeverity,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
+    ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
+    SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionInfo, SessionStatusRequest,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
+    StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    UpdateSessionNotification,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Client, ConnectTo, Error as AcpError, ErrorCode as AcpErrorCode,
@@ -122,6 +122,11 @@ enum Cmd {
 #[derive(Default)]
 struct Core {
     session_id: Option<String>,
+    /// The loaded session's directory. New sessions use this after a
+    /// resume, before falling back to the connection's original default.
+    current_workspace: Option<PathBuf>,
+    /// Every listed session's own directory, keyed by its opaque id.
+    session_workspaces: std::collections::HashMap<String, PathBuf>,
     /// The model select's current value, `instance/model`.
     model: Option<String>,
     /// The session's config selects; the picker reads the model one.
@@ -195,6 +200,31 @@ struct Shared {
 impl Shared {
     fn core(&self) -> std::sync::MutexGuard<'_, Core> {
         self.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The loaded session's directory, or the connection's default before
+    /// the first resume. New conversations stay in the current project.
+    fn workspace(&self) -> PathBuf {
+        let core = self.core();
+        core.current_workspace
+            .clone()
+            .unwrap_or_else(|| self.workspace.clone())
+    }
+
+    fn set_workspace(&self, workspace: PathBuf) {
+        self.core().current_workspace = Some(workspace);
+    }
+
+    fn session_workspace(&self, id: &str) -> Option<PathBuf> {
+        self.core().session_workspaces.get(id).cloned()
+    }
+
+    fn remember_session_workspaces(&self, infos: &[SessionInfo]) {
+        let mut core = self.core();
+        for info in infos {
+            core.session_workspaces
+                .insert(id_string(&info.session_id), info.cwd.0.clone());
+        }
     }
 
     fn emit(&self, event: UiEvent) {
@@ -680,7 +710,7 @@ async fn handshake(
         return Ok(());
     }
     let session: NewSessionResponse = cx
-        .send_request(NewSessionRequest::new(shared.workspace.clone()))
+        .send_request(NewSessionRequest::new(shared.workspace()))
         .block_task()
         .await
         .map_err(|err| format!("session/new: {err}"))?;
@@ -709,6 +739,7 @@ async fn handshake(
         usage: None,
         model: loaded.1,
         thinking: loaded.2,
+        workspace: Some(shared.workspace()),
     });
     emit_backend(shared);
     emit_catalog_rows(shared);
@@ -1105,7 +1136,7 @@ fn prompt_failed(shared: &Shared, prompt: String, error: String) {
 /// store and lists in the sidebar.
 async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
     let session: NewSessionResponse = match cx
-        .send_request(NewSessionRequest::new(shared.workspace.clone()))
+        .send_request(NewSessionRequest::new(shared.workspace()))
         .block_task()
         .await
     {
@@ -1139,6 +1170,7 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         usage: None,
         model: model_bare(shared),
         thinking: effort_of(shared),
+        workspace: Some(shared.workspace()),
     });
     emit_backend(shared);
     emit_catalog_rows(shared);
@@ -1164,6 +1196,7 @@ async fn resume_session_request(
     shared: &Shared,
     id: String,
 ) -> std::result::Result<ResumedSession, String> {
+    let workspace = resume_workspace(cx, shared, &id).await?;
     {
         let mut core = shared.core();
         core.replay = Some(Vec::new());
@@ -1178,10 +1211,7 @@ async fn resume_session_request(
     shared.accepted.store(0, Ordering::Relaxed);
     shared.busy.store(false, Ordering::Relaxed);
     let response: Result<ResumeSessionResponse, _> = cx
-        .send_request(ResumeSessionRequest::new(
-            id.as_str(),
-            shared.workspace.clone(),
-        ))
+        .send_request(ResumeSessionRequest::new(id.as_str(), workspace.clone()))
         .block_task()
         .await;
     let response = match response {
@@ -1195,6 +1225,7 @@ async fn resume_session_request(
             return Err(err.to_string());
         }
     };
+    shared.set_workspace(workspace);
     let (rows, cost, running, automatic, accepted) = {
         let mut core = shared.core();
         let rows = core.replay.take().unwrap_or_default();
@@ -1245,6 +1276,7 @@ fn emit_resumed_session(shared: &Shared, resumed: ResumedSession, mcp_supported:
         usage: None,
         model,
         thinking,
+        workspace: Some(shared.workspace()),
     });
     shared.accepted.store(resumed.accepted, Ordering::Relaxed);
     shared
@@ -1332,46 +1364,72 @@ async fn switch_model(
     }
 }
 
-/// The saved sessions, the sidebar's rows. The "path" carries the
-/// session id, opaque in this mode; `resume` sends it back.
-async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
+/// Fetches every saved session, without a working-directory filter.
+/// Pagination keeps the same unfiltered request on every page.
+async fn fetch_sessions(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+) -> std::result::Result<Vec<SessionInfo>, String> {
     let mut infos = Vec::new();
     let mut cursor = None;
     loop {
         let mut request = ListSessionsRequest::new();
-        request.cwd = Some(AbsolutePath::new(shared.workspace.clone()));
         request.cursor = cursor.clone();
-        let response: ListSessionsResponse = match cx.send_request(request).block_task().await {
-            Ok(response) => response,
-            Err(err) => {
-                shared.emit(UiEvent::Notice(
-                    format!("session/list failed: {err}"),
-                    NoticeKind::Error,
-                ));
-                return;
-            }
-        };
+        let response: ListSessionsResponse = cx
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(|err| format!("session/list: {err}"))?;
         infos.extend(response.sessions);
         match response.next_cursor {
             Some(next) => {
                 if cursor.as_ref() == Some(&next) {
-                    shared.emit(UiEvent::Notice(
-                        "session/list returned a repeated cursor".to_owned(),
-                        NoticeKind::Error,
-                    ));
-                    return;
+                    return Err("session/list returned a repeated cursor".to_owned());
                 }
                 cursor = Some(next);
             }
             None => break,
         }
     }
+    Ok(infos)
+}
+
+/// Resolves the exact directory ACP requires for a resume. A fresh broker
+/// has not listed the sidebar yet, so an initial resume fetches the host-wide
+/// list on demand instead of guessing the environment's default workspace.
+async fn resume_workspace(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    id: &str,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(workspace) = shared.session_workspace(id) {
+        return Ok(workspace);
+    }
+    let infos = fetch_sessions(cx).await?;
+    shared.remember_session_workspaces(&infos);
+    shared.session_workspace(id).ok_or_else(|| {
+        format!("session/list did not return the saved session {id}; cannot guess its workspace")
+    })
+}
+
+/// The saved sessions from every workspace, the sidebar's rows. The "path"
+/// carries the session id, opaque in this mode; `resume` sends it back and
+/// uses the directory remembered from this listing.
+async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
+    let infos = match fetch_sessions(cx).await {
+        Ok(infos) => infos,
+        Err(err) => {
+            shared.emit(UiEvent::Notice(err, NoticeKind::Error));
+            return;
+        }
+    };
+    shared.remember_session_workspaces(&infos);
 
     let active = session(shared);
     let rows: Vec<SessionRow> = infos
         .into_iter()
         .map(|info| {
             let id = id_string(&info.session_id);
+            let workspace = info.cwd.0.clone();
             SessionRow {
                 path: PathBuf::from(&id),
                 title: info.title.unwrap_or_else(|| "Saved session".to_owned()),
@@ -1381,6 +1439,7 @@ async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
                     .and_then(rfc3339_to_ms)
                     .unwrap_or(0),
                 active: active.as_deref() == Some(id.as_str()),
+                workspace: Some(workspace),
             }
         })
         .collect();
@@ -2231,7 +2290,7 @@ mod tests {
 
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v2::schema::{
-        AgentAuthCapabilities, AgentCapabilities, AuthState, AuthStatusCapabilities,
+        AbsolutePath, AgentAuthCapabilities, AgentCapabilities, AuthState, AuthStatusCapabilities,
         AuthStatusResponse, ContentChunk, IdleStateUpdate, ListSessionsResponse, MessageId,
         NewSessionResponse, PromptCapabilities, PromptImageCapabilities, PromptResponse,
         ReplayComplete, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
@@ -2420,6 +2479,7 @@ mod tests {
             usage: None,
             model: None,
             thinking: ThinkingEffort::Medium,
+            workspace: None,
         });
         assert!(rx.try_recv().is_err(), "the session event must buffer");
 
@@ -3206,6 +3266,10 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |request: ListSessionsRequest, responder, _cx| {
+                        assert!(
+                            request.cwd.is_none(),
+                            "the sidebar must span every workspace"
+                        );
                         let response = if request.cursor.is_none() {
                             ListSessionsResponse::new(vec![
                                 SessionInfo::new(
@@ -3219,7 +3283,7 @@ mod tests {
                             ListSessionsResponse::new(vec![
                                 SessionInfo::new(
                                     SessionId::new("mock-2"),
-                                    AbsolutePath::new(std::path::PathBuf::from("/ws")),
+                                    AbsolutePath::new(std::path::PathBuf::from("/other")),
                                 )
                                 .title("Older session"),
                             ])
@@ -3268,7 +3332,8 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    async move |_request: ResumeSessionRequest, responder, cx| {
+                    async move |request: ResumeSessionRequest, responder, cx| {
+                        assert_eq!(request.cwd, AbsolutePath::new("/ws"));
                         let session = SessionId::new("mock-1");
                         let message_id = MessageId::new("replay");
                         for (user, text) in &replay {
@@ -3506,6 +3571,7 @@ mod tests {
         .expect("the saved session resumes");
 
         assert_eq!(acp.session_id().as_deref(), Some("mock-1"));
+        assert_eq!(acp.shared.workspace(), PathBuf::from("/ws"));
         let mut seen = Vec::new();
         assert!(
             wait_for(&rx, &mut seen, |seen| {
@@ -3554,6 +3620,17 @@ mod tests {
                             ProtocolVersion::V2,
                             Implementation::new("resume-failure", "0.0.0"),
                         ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: ListSessionsRequest, responder, _cx| {
+                        let _ =
+                            responder.respond(ListSessionsResponse::new(vec![SessionInfo::new(
+                                SessionId::new("missing"),
+                                AbsolutePath::new("/ws"),
+                            )]));
                         Ok(())
                     },
                     agent_client_protocol::on_receive_request!(),
@@ -3630,6 +3707,8 @@ mod tests {
             })
             .expect("the sidebar listed");
         assert_eq!(listed.len(), 2, "the client followed the list cursor");
+        assert_eq!(listed[0].workspace.as_deref(), Some(Path::new("/ws")));
+        assert_eq!(listed[1].workspace.as_deref(), Some(Path::new("/other")));
 
         // One turn: the stream brackets the turn, the text lands.
         acp.submit("hi".to_owned(), Vec::new());

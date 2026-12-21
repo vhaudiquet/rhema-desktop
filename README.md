@@ -65,9 +65,9 @@ rendered) instead of a terminal grid.
   whole-pixel size from 10 to 28, both live.
 - **Remote environments** attach over SSH to a persistent, standalone
   broker. The broker owns the remote `rhema acp` subprocess and keeps
-  the conversation state between window attachments. Settings stores
-  the host, workspace, executable paths, and learned session without
-  storing SSH secrets. Closing the window detaches only its SSH forward;
+  the conversation state between window attachments. Settings stores the host,
+  an optional default workspace, executable paths, and the learned session
+  without storing SSH secrets. Closing the window detaches only its SSH forward;
   the remote turn and its jobs keep running.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
   of the titlebar (Rune's chrome insets); the full-screen menu bar
@@ -104,11 +104,18 @@ one:
 
 ## Remote environments
 
-Open **Settings**, then **Environments**, and add a name, SSH host, remote
-workspace, and the remote `rhema-broker` and `rhema` executable paths.
-The host uses OpenSSH syntax such as `user@example.com`. Port and
-identity file are optional. SSH keys and agent forwarding stay in
-OpenSSH's own configuration and stores.
+Open **Settings**, then **Environments**, and add a name, SSH host, and the
+remote `rhema-broker` and `rhema` executable paths. A default workspace for
+new sessions is optional. The host uses OpenSSH syntax such as
+`user@example.com`. Port and identity file are optional. SSH keys and agent
+forwarding stay in OpenSSH's own configuration and stores.
+
+The environment belongs to the SSH host and port, not to one project. Duplicate
+destinations are rejected. Its sidebar lists sessions from every workspace and
+shows each session's working directory. Resume sends that directory back to
+ACP. After a resume, a new conversation starts in the same workspace. Before
+the first resume, it uses the environment's default workspace or the remote
+home when that field is empty.
 
 Build the server binary without the desktop or Rune:
 
