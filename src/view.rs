@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Markdown, ScrollBar, Spinner, root};
+use rune_kit::{Loader, Markdown, ScrollBar, Spinner, root};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -1872,9 +1872,10 @@ fn status_state(s: &App, t: &Theme) -> Option<El> {
         .help(format!("Agent state: {label}"));
     if spinning {
         item = item.child(
-            Spinner::new()
+            Loader::new()
                 .size(12.0)
                 .color(color)
+                .essential(true)
                 .build(&palette::kit(*t)),
         );
     }
