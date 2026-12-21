@@ -198,6 +198,12 @@ fn main() {
                 streaming: false,
             }];
         }),
+        ("markdown-remote", |s: &mut App| {
+            s.rows = vec![Row::Assistant {
+                text: "Here is a remote picture:\n\n![Remote picture](https://httpbin.org/image/png)\n\nIt loads over HTTPS and opens in the preview on click.".into(),
+                streaming: false,
+            }];
+        }),
         ("tiny-resume", |s: &mut App| {
             // The resumed tail's first rows, verbatim: a long user
             // prompt, two tool calls, one prose paragraph.
@@ -437,6 +443,7 @@ fn initial_state(
     let appearance = prefs.appearance.unwrap_or(palette::Appearance::Dark);
     let content_size = prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT);
     let backend_state = state::BackendState::new(cfg, prefs);
+    let markdown_images = crate::images::MarkdownImages::new(waker.clone());
     App {
         backend_state,
         events,
@@ -458,7 +465,7 @@ fn initial_state(
         drafts: std::collections::HashMap::new(),
         images: None,
         previews: std::collections::HashMap::new(),
-        markdown_images: crate::images::MarkdownImages::default(),
+        markdown_images,
         image_zoom: rune_kit::ImageZoom::new(),
         viewing: None,
         window_title: None,

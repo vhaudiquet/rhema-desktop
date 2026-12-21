@@ -10,10 +10,10 @@ rendered) instead of a terminal grid.
   highlighted code blocks (long lines wrap), prompts sit in chat
   bubbles, and a spinner strip shows the thinking phase with the
   reasoning tail. Markdown images (`![alt](path)`) resolve from the
-  session's workspace and draw inline; click one to open it in a
-  full-window preview that zooms, pans and closes on Escape. Images
-  attached to prompts enlarge the same way. Text sent during a turn
-  steers the active generation;
+  session's workspace or an `http(s)` URL and draw inline; click one to
+  open it in a full-window preview that zooms, pans and closes on
+  Escape. Images attached to prompts enlarge the same way. Text sent
+  during a turn steers the active generation;
   commands and image prompts keep their arrival order. Esc cancels the
   running turn. Resumed sessions keep their full history; the transcript
   builds and lays out only the rows around the viewport, so scrolling
