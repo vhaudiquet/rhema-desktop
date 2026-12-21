@@ -53,6 +53,7 @@ lucide!(BRAIN, "brain");
 lucide!(WALLET, "wallet");
 
 lucide!(PLAY, "play");
+lucide!(CHEVRON_LEFT, "chevron-left");
 lucide!(CHEVRON_RIGHT, "chevron-right");
 lucide!(CHEVRON_DOWN, "chevron-down");
 

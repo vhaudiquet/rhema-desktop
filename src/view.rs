@@ -173,6 +173,40 @@ fn markdown(s: &App, text: &str) -> Markdown {
     })
 }
 
+/// Assistant markdown, turning runs of image-only paragraphs into a
+/// paginated gallery.
+fn assistant_content(s: &App, t: &Theme, k: &rune_kit::Kit, text: &str, prefix: &str) -> El {
+    let segments = crate::gallery::segments(text);
+    if let [crate::gallery::Segment::Markdown(markdown_text)] = segments.as_slice() {
+        return markdown(s, markdown_text)
+            .build(&content_kit(s, k))
+            .min_w(0.0);
+    }
+    let mut content = col()
+        .key(prefix.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .gap(space::S3);
+    for (index, segment) in segments.into_iter().enumerate() {
+        match segment {
+            crate::gallery::Segment::Markdown(markdown_text) => {
+                content = content.child(
+                    markdown(s, &markdown_text)
+                        .key(format!("{prefix}-md-{index}"))
+                        .build(&content_kit(s, k))
+                        .min_w(0.0),
+                );
+            }
+            crate::gallery::Segment::Gallery(items) => {
+                let session = s.active_session.as_deref().unwrap_or("");
+                let key = format!("{session}:{prefix}-gallery-{index}");
+                content = content.child(crate::gallery::view(s, t, &items, &key));
+            }
+        }
+    }
+    content
+}
+
 /// The full-window preview of a clicked markdown image, over the app's
 /// scrim.
 fn image_preview(s: &App, cx: &mut Cx<App>, k: &rune_kit::Kit, layer: &mut Vec<El>) {
@@ -836,7 +870,13 @@ fn transcript_row(s: &App, t: &Theme, k: &rune_kit::Kit, index: usize, live_show
         return col()
             .key("live-assistant")
             .w_full()
-            .child(markdown(s, live.text.as_str()).build(&content_kit(s, k)));
+            .child(assistant_content(
+                s,
+                t,
+                k,
+                live.text.as_str(),
+                "live-content",
+            ));
     }
     let queued_index = after_rows - usize::from(live_shown);
     let Some(queued) = s.queued.get(queued_index) else {
@@ -860,11 +900,13 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .key(format!("assistant-{index}"))
             .w_full()
             .min_w(0.0)
-            .child(
-                markdown(s, text.as_str())
-                    .build(&content_kit(s, k))
-                    .min_w(0.0),
-            ),
+            .child(assistant_content(
+                s,
+                t,
+                k,
+                text.as_str(),
+                &format!("assistant-{index}-content"),
+            )),
         Row::Tool(tool) => tool_row(t, tool, index),
         Row::Meta(note) => text(note.clone())
             .key(format!("meta-{index}"))

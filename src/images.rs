@@ -134,6 +134,22 @@ impl MarkdownImages {
         }
     }
 
+    /// True while a remote URL's first fetch is still in flight.
+    pub fn is_loading(&self, workspace: &Path, src: &str) -> bool {
+        let Some(Source::Remote(url)) = parse_source(workspace, src) else {
+            return false;
+        };
+        self.entries.lock().unwrap().loading.contains(&url)
+    }
+
+    /// True when a remote URL's fetch failed and stays broken.
+    pub fn is_failed(&self, workspace: &Path, src: &str) -> bool {
+        let Some(Source::Remote(url)) = parse_source(workspace, src) else {
+            return false;
+        };
+        self.entries.lock().unwrap().failed.contains(&url)
+    }
+
     /// The cached picture for a remote URL, starting a background fetch
     /// the first time the URL is seen.
     fn remote(&self, cache: &Arc<ImageCache>, url: String) -> Option<Image> {

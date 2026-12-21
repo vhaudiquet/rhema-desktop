@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod gallery;
 mod icons;
 mod images;
 mod intents;
@@ -200,6 +201,25 @@ fn main() {
         ("markdown-remote", |s: &mut App| {
             s.rows = vec![Row::Assistant {
                 text: "Here is a remote picture:\n\n![Remote picture](https://httpbin.org/image/png)\n\nIt loads over HTTPS and opens in the preview on click.".into(),
+                streaming: false,
+            }];
+        }),
+        ("markdown-gallery", |s: &mut App| {
+            s.cfg.workspace = env!("CARGO_MANIFEST_DIR").into();
+            let mut text = String::new();
+            for n in 0..10 {
+                let path = if n % 2 == 0 {
+                    "assets/logo.png"
+                } else {
+                    "assets/demo-screenshot.png"
+                };
+                let alt = format!("picture {}", n + 1);
+                text.push_str(&format!(
+                    "![{alt}]({path}) [{alt}](https://example.com/{n})\n\n"
+                ));
+            }
+            s.rows = vec![Row::Assistant {
+                text,
                 streaming: false,
             }];
         }),
