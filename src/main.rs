@@ -465,6 +465,7 @@ fn initial_state(
         images: None,
         previews: std::collections::HashMap::new(),
         markdown_images,
+        gallery_pages: std::collections::HashMap::new(),
         image_zoom: rune_kit::ImageZoom::new(),
         viewing: None,
         window_title: None,
