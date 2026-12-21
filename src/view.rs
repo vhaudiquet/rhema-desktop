@@ -135,17 +135,33 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         Some(environment) => row()
             .key("workspace-title")
             .max_w(420.0)
-            .gap(space::S2)
+            .gap(space::S6)
             .center_y()
             .child(
                 icon(
                     icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
                     14.0,
                 )
+                .key("environment-title-icon")
                 .color(t.text2),
             )
             .child(
-                text(format!("{} · {}", environment.name, folder))
+                text(environment.name.clone())
+                    .key("environment-title-name")
+                    .font(mono_ui())
+                    .color(t.text2)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                text("·")
+                    .key("environment-title-separator")
+                    .font(mono_ui())
+                    .color(t.text3),
+            )
+            .child(
+                text(folder)
+                    .key("environment-title-folder")
                     .font(mono_ui())
                     .color(t.text2)
                     .min_w(0.0)
@@ -163,7 +179,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .key("titlebar")
         .w_full()
         .h(TITLEBAR_H)
-        .pl(leading_controls.max(space::S3))
+        .pl(leading_controls + space::S6)
         .pr(space::S2)
         .gap(space::S2)
         .center_y()
@@ -591,6 +607,18 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
     }
 }
 
+const ATTACHMENT_MAX_WIDTH: f32 = 132.0;
+const ATTACHMENT_MAX_HEIGHT: f32 = 96.0;
+
+fn attachment_tile_size(pixel_size: (u32, u32)) -> (f32, f32) {
+    let (width, height) = pixel_size;
+    if width == 0 || height == 0 {
+        return (ATTACHMENT_MAX_WIDTH, ATTACHMENT_MAX_HEIGHT);
+    }
+    let scale = (ATTACHMENT_MAX_WIDTH / width as f32).min(ATTACHMENT_MAX_HEIGHT / height as f32);
+    (width as f32 * scale, height as f32 * scale)
+}
+
 fn user_row(
     s: &App,
     t: &Theme,
@@ -616,14 +644,17 @@ fn user_row(
                 .gap(space::S2);
             for (n, image) in chunk.iter().enumerate() {
                 let n = row_index * IMAGES_PER_ROW + n;
+                let preview = s.previews.get(&image.b64);
+                let (width, height) =
+                    attachment_tile_size(preview.map(rune::Pixels::size).unwrap_or((0, 0)));
                 let mut tile = el()
                     .key(format!("user-image-{index}-{n}"))
-                    .size(132.0, 96.0)
+                    .size(width, height)
                     .radius(radius::SM)
                     .fill(t.surface)
                     .border(1.0, t.border);
-                if let Some(preview) = s.previews.get(&image.b64) {
-                    tile = tile.pixels_fit(preview, rune::SurfaceFit::Fit);
+                if let Some(preview) = preview {
+                    tile = tile.pixels(preview);
                 }
                 image_row = image_row.child(tile);
             }
@@ -1418,6 +1449,26 @@ pub fn footer_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_tiles_keep_their_image_aspect_ratio() {
+        let assert_ratio = |pixels: (u32, u32), expected: (f32, f32)| {
+            let actual = attachment_tile_size(pixels);
+            assert!(
+                (actual.0 - expected.0).abs() < 0.001,
+                "{pixels:?}: {actual:?}"
+            );
+            assert!(
+                (actual.1 - expected.1).abs() < 0.001,
+                "{pixels:?}: {actual:?}"
+            );
+            assert!((actual.0 / actual.1 - pixels.0 as f32 / pixels.1 as f32).abs() < 0.001);
+        };
+        assert_ratio((400, 100), (132.0, 33.0));
+        assert_ratio((100, 400), (24.0, 96.0));
+        assert_ratio((320, 200), (132.0, 82.5));
+        assert_eq!(attachment_tile_size((0, 0)), (132.0, 96.0));
+    }
 
     #[test]
     fn the_window_title_uses_the_rhema_code_folder_rule() {
