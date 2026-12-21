@@ -144,6 +144,7 @@ pub fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
 
 pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.cfg.workspace = snapshot.workspace;
+    s.provider_rows = snapshot.providers;
     s.backend = snapshot.backend;
     s.catalog = snapshot.catalog;
     s.mcp.snapshot = snapshot.mcp_snapshot;
@@ -422,6 +423,10 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         }
         UiEvent::ModelChanged(qualified) => {
             let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
+            s.prefs.environment_models.insert(
+                crate::config::model_scope(s.prefs.active_environment.as_deref()),
+                qualified.clone(),
+            );
             if let Some(backend) = s.backend.as_mut() {
                 set_qualified_model(backend, &qualified);
             }
@@ -468,6 +473,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         }
         UiEvent::EnvironmentsChanged(environments) => {
             s.prefs.environments = environments;
+            crate::config::retain_model_scopes(&mut s.prefs);
         }
         UiEvent::EnvironmentConnecting(connecting) => {
             s.environment_connecting = connecting;
@@ -481,6 +487,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 workspace_home.or_else(|| active.is_none().then(|| s.cfg.home.home.clone()));
             s.prefs.active_environment = active;
             s.cfg.workspace = workspace;
+            s.provider_rows = None;
             // The old connection's transcript must not remain visible under
             // the new workspace while its replacement is being resolved.
             s.backend = None;
@@ -724,6 +731,35 @@ mod tests {
     }
 
     #[test]
+    fn model_choices_follow_the_active_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        state.backend = Some(state::BackendInfo {
+            kind: "acp".into(),
+            instance: Some("one".into()),
+            model: Some("old".into()),
+            vision: None,
+        });
+
+        apply_event(&mut state, UiEvent::ModelChanged("one/new".into()));
+        assert_eq!(crate::config::scoped_model(&state.prefs), Some("one/new"));
+        assert_eq!(state.saved_model_switch(), None);
+
+        state.prefs.active_environment = Some("box".into());
+        apply_event(&mut state, UiEvent::ModelChanged("two/remote".into()));
+        assert_eq!(
+            crate::config::scoped_model(&state.prefs),
+            Some("two/remote")
+        );
+        assert_eq!(state.saved_model_switch(), None);
+
+        state.prefs.active_environment = None;
+        assert_eq!(crate::config::scoped_model(&state.prefs), Some("one/new"));
+        state.backend.as_mut().unwrap().model = Some("old".into());
+        assert_eq!(state.saved_model_switch().as_deref(), Some("one/new"));
+    }
+
+    #[test]
     fn environment_change_clears_the_old_backend_before_its_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
@@ -748,6 +784,11 @@ mod tests {
             text: "old notice".into(),
             kind: NoticeKind::Info,
         });
+        state.provider_rows = Some(vec![state::InstanceRow {
+            name: "old-provider".into(),
+            kind: "openai".into(),
+            has_key: true,
+        }]);
         state.environment_connecting = true;
 
         apply_event(
@@ -766,6 +807,7 @@ mod tests {
         assert!(!state.awaiting_turn);
         assert!(state.queued.is_empty());
         assert!(state.notices.is_empty());
+        assert!(state.provider_rows.is_none());
         assert!(state.environment_connecting);
         assert_eq!(state.cfg.workspace, dir.path().join("new-workspace"));
 

@@ -182,7 +182,7 @@ pub struct LiveSubagent {
 }
 
 /// One provider instance row in the settings' Providers page.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstanceRow {
     pub name: String,
     pub kind: String,
@@ -310,6 +310,9 @@ pub struct BackendState {
     pub checkpoint: Option<PathBuf>,
     pub sessions: Vec<SessionRow>,
     pub loading_session: bool,
+    /// Provider rows from the attached remote broker. None means the local
+    /// config should be read, or an older broker did not supply these rows.
+    pub provider_rows: Option<Vec<InstanceRow>>,
     pub prefs: crate::config::Prefs,
     pub environment_connecting: bool,
 }
@@ -340,6 +343,7 @@ impl BackendState {
             checkpoint: None,
             sessions: Vec::new(),
             loading_session: false,
+            provider_rows: None,
             prefs,
             environment_connecting: false,
         }
@@ -368,6 +372,8 @@ impl BackendSnapshot {
             context_window: state.context_window,
             checkpoint: state.checkpoint.clone(),
             sessions: state.sessions.clone(),
+            providers: Some(state.cfg.instance_rows()),
+            restore_model: true,
         }
     }
 }
@@ -425,6 +431,17 @@ pub struct BackendSnapshot {
     pub context_window: Option<u64>,
     pub checkpoint: Option<PathBuf>,
     pub sessions: Vec<SessionRow>,
+    /// The environment's own provider instances. Older brokers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub providers: Option<Vec<InstanceRow>>,
+    /// Whether the window should apply its saved model after this snapshot.
+    /// Provider-only refreshes set this to false; old brokers default to true.
+    #[serde(default = "default_restore_model")]
+    pub restore_model: bool,
+}
+
+fn default_restore_model() -> bool {
+    true
 }
 
 impl BackendState {
@@ -432,6 +449,14 @@ impl BackendState {
     /// instance the backend serves over the model id.
     pub fn model_qualified(&self) -> Option<String> {
         self.backend.as_ref().and_then(BackendInfo::qualified_model)
+    }
+
+    /// The saved model for this environment when the active backend has not
+    /// adopted it yet. Attach and session snapshots use this to restore the
+    /// environment's choice without changing another environment's model.
+    pub fn saved_model_switch(&self) -> Option<String> {
+        let saved = crate::config::scoped_model(&self.prefs)?;
+        (self.model_qualified().as_deref() != Some(saved)).then(|| saved.to_owned())
     }
 
     /// Whether the foreground turn or an accepted prompt still owns the
@@ -520,6 +545,15 @@ pub enum Cmd {
     NewSession,
     /// Switch the model (no restart, next turn).
     SetModel(String),
+    /// Add a provider to the active environment's own rhema profile.
+    AddProvider {
+        name: String,
+        kind: String,
+        key: String,
+        base_url: String,
+    },
+    /// Remove a provider from the active environment's own rhema profile.
+    RemoveProvider(String),
     /// The catalog fetch.
     FetchCatalog,
     /// Read or change the live session's MCP settings.
@@ -538,8 +572,9 @@ pub enum Cmd {
     },
     /// Clear a saved remote session and attach to a fresh one when selected.
     ResetEnvironmentSession(String),
-    /// UI-owned appearance and font fields. The worker merges these into its
-    /// newer environment metadata and remains the only prefs writer.
+    /// UI-owned appearance, font, and scoped model fields. The worker merges
+    /// these into its newer environment metadata and remains the only prefs
+    /// writer.
     PrefsChanged(Box<crate::config::Prefs>),
 }
 

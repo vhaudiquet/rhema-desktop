@@ -28,16 +28,18 @@ rendered) instead of a terminal grid.
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar lists
   every saved session; click to resume.
-- **Providers** come from the shared config
-  (`~/.config/rhema/config.yaml`) and its encrypted secret store. The
-  "+" button in the settings sheet opens a dialog that lists every
-  provider kind with its icon, filters by name and by access kind
-  (subscription, api, local), and asks for what the pick needs; saving
-  rebuilds the backend without a restart. Twelve kinds are supported,
-  from Anthropic and OpenAI to a local llama.cpp server.
-- **Models** come from the live session's selects across every
-  provider instance. Click a row to switch; pricing, context window,
-  and the vision verdict follow the agent's model metadata.
+- **Providers** come from the active environment's shared config
+  (`~/.config/rhema/config.yaml` on that machine) and its encrypted
+  secret store. The "+" button in the settings sheet opens a dialog
+  that lists every provider kind with its icon, filters by name and by
+  access kind (subscription, api, local), and asks for what the pick
+  needs; saving rebuilds the backend without a restart. Twelve kinds
+  are supported, from Anthropic and OpenAI to a local llama.cpp server.
+- **Models** come from the active environment's live session selects
+  across every provider instance. Click a row to switch. The desktop
+  saves the qualified choice per environment and reapplies it when that
+  environment attaches or loads a session. Pricing, context window, and
+  the vision verdict follow the agent's model metadata.
 - **MCP** settings live in the same store as the terminal. The
   settings sheet lists stdio and HTTP servers, adds and removes them,
   and mutes them without exposing environment or header values.
@@ -127,6 +129,10 @@ shows each session's working directory. Resume sends that directory back to
 ACP. After a resume, a new conversation starts in the same workspace. Before
 the first resume, it uses the environment's default workspace or the remote
 home when that field is empty.
+
+Environments is the first settings section. Providers and Models follow the
+selected environment. Provider edits run through that environment's broker;
+an older broker keeps the Providers page read-only until it is updated.
 
 Build the server binary without the desktop or Rune:
 

@@ -229,6 +229,17 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Models;
             s.catalog = CatalogState::Ready(fake_catalog());
         }),
+        ("settings-remote-providers", |s: &mut App| {
+            remote_settings_scene(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Providers;
+        }),
+        ("settings-remote-models", |s: &mut App| {
+            remote_settings_scene(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Models;
+            s.catalog = CatalogState::Ready(fake_catalog());
+        }),
         ("picker", |s: &mut App| {
             demo_rows(s);
             s.picker.open = true;
@@ -417,6 +428,33 @@ fn demo_images() -> Vec<crate::state::SentImage> {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(DEMO_PNG);
     vec![crate::state::SentImage::pending(b64)]
+}
+
+fn remote_settings_scene(s: &mut App) {
+    demo_rows(s);
+    let environment = crate::remote::RemoteEnvironment {
+        name: "k6".to_owned(),
+        icon: "square-terminal".to_owned(),
+        host: "dev@example.com".to_owned(),
+        workspace: "/home/dev/prjs/rhema".into(),
+        ..crate::remote::RemoteEnvironment::empty()
+    };
+    s.prefs.active_environment = Some(environment.name.clone());
+    s.prefs.environments = vec![environment.clone()];
+    s.cfg.workspace = environment.workspace.clone();
+    s.workspace_home = Some("/home/dev".into());
+    s.provider_rows = Some(vec![
+        crate::state::InstanceRow {
+            name: "personal".to_owned(),
+            kind: "mistral".to_owned(),
+            has_key: true,
+        },
+        crate::state::InstanceRow {
+            name: "work".to_owned(),
+            kind: "openai".to_owned(),
+            has_key: true,
+        },
+    ]);
 }
 
 /// A catalog over two instances, for the picker scene's snapshot.
@@ -666,6 +704,12 @@ pub(crate) fn record_submission(
 fn apply_event(s: &mut App, event: UiEvent) {
     let mut hydrate = false;
     let mut refresh_mcp = false;
+    let model_changed = matches!(&event, UiEvent::ModelChanged(_));
+    let restore_scoped_model = match &event {
+        UiEvent::BackendReady(_) => true,
+        UiEvent::BackendSnapshot(snapshot) => snapshot.restore_model,
+        _ => false,
+    };
     let preserve_catalog = match &event {
         UiEvent::PromptSubmitted { .. }
         | UiEvent::BackendSnapshot(_)
@@ -724,6 +768,12 @@ fn apply_event(s: &mut App, event: UiEvent) {
         event,
         preserve_catalog,
     );
+    if model_changed {
+        save_ui_prefs(s);
+    }
+    if restore_scoped_model && let Some(model) = s.saved_model_switch() {
+        let _ = s.cmds.send(Cmd::SetModel(model));
+    }
     if hydrate {
         crate::view::hydrate_previews(s);
     }
@@ -739,7 +789,7 @@ use rhema_desktop_backend::reduce::{
 };
 
 /// Sends UI-owned preference fields to the worker, which merges them with
-/// its live environment metadata and performs the only prefs file write.
+/// its live environment metadata and scoped models, then writes the prefs file.
 pub(crate) fn save_ui_prefs(s: &mut App) {
     let _ = s.cmds.send(Cmd::PrefsChanged(Box::new(s.prefs.clone())));
 }

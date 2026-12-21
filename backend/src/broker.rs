@@ -349,6 +349,8 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::Resume(_)
             | Cmd::NewSession
             | Cmd::SetModel(_)
+            | Cmd::AddProvider { .. }
+            | Cmd::RemoveProvider(_)
             | Cmd::FetchCatalog
             | Cmd::Mcp(_)
     )
@@ -411,7 +413,18 @@ fn broadcast(clients: &mut HashMap<u64, Client>, event: UiEvent) {
 }
 
 fn broadcast_except(clients: &mut HashMap<u64, Client>, event: UiEvent, except: Option<u64>) {
-    let message = WireMessage::Event(event);
+    broadcast_message_except(clients, WireMessage::Event(event), except);
+}
+
+fn broadcast_message(clients: &mut HashMap<u64, Client>, message: WireMessage) {
+    broadcast_message_except(clients, message, None);
+}
+
+fn broadcast_message_except(
+    clients: &mut HashMap<u64, Client>,
+    message: WireMessage,
+    except: Option<u64>,
+) {
     let mut dead = Vec::new();
     for (id, client) in clients.iter() {
         if Some(*id) == except {
@@ -514,11 +527,19 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                 crate::reduce::apply_event(&mut app, event.clone());
                 let current = current_event(app.backend_generation, &event);
                 let ready = matches!(current, Some(UiEvent::BackendReady(_)));
+                let rebooted = matches!(current, Some(UiEvent::Booted(_)));
                 let failed = match current {
                     Some(UiEvent::BackendFailed(message)) => Some(message.clone()),
                     _ => None,
                 };
-                if let Some(event) = outgoing_event(&app, event) {
+                if rebooted {
+                    // Booted is local to the worker. A fresh snapshot carries
+                    // its provider rows to attached windows without exposing
+                    // the worker's config document or secret store.
+                    let mut snapshot = BackendSnapshot::from_state(&app);
+                    snapshot.restore_model = false;
+                    broadcast_message(&mut clients, WireMessage::Snapshot(Box::new(snapshot)));
+                } else if let Some(event) = outgoing_event(&app, event) {
                     broadcast(&mut clients, event);
                 }
                 if ready && !accept_started {
@@ -646,9 +667,16 @@ mod tests {
     }
 
     #[test]
-    fn broker_accepts_only_session_commands() {
+    fn broker_accepts_session_and_active_environment_settings() {
         assert!(remote_command(&Cmd::Cancel));
         assert!(remote_command(&Cmd::FetchCatalog));
+        assert!(remote_command(&Cmd::AddProvider {
+            name: "work".to_owned(),
+            kind: "openai".to_owned(),
+            key: "secret".to_owned(),
+            base_url: String::new(),
+        }));
+        assert!(remote_command(&Cmd::RemoveProvider("work".to_owned())));
         assert!(!remote_command(&Cmd::SelectEnvironment(None)));
         assert!(!remote_command(&Cmd::RebuildBackend));
         assert!(!remote_command(&Cmd::PrefsChanged(Box::default())));

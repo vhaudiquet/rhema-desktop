@@ -392,6 +392,13 @@ impl Connection {
             Self::Remote(connection) => connection.shutdown(),
         }
     }
+
+    fn send_remote(&self, command: Cmd) -> bool {
+        match self {
+            Self::Acp(_) => false,
+            Self::Remote(connection) => connection.send(command),
+        }
+    }
 }
 
 struct AcpCandidate {
@@ -551,6 +558,19 @@ impl Worker {
         // Environment commands precede the embedded fallback. In particular,
         // a failed remote boot with no ACP handle can still be retried.
         match cmd {
+            Cmd::AddProvider {
+                name,
+                kind,
+                key,
+                base_url,
+            } => {
+                self.add_provider(rt, name, kind, key, base_url);
+                return;
+            }
+            Cmd::RemoveProvider(name) => {
+                self.remove_provider(rt, name);
+                return;
+            }
             Cmd::SelectEnvironment(target) => {
                 self.select_environment(rt.handle(), target);
                 return;
@@ -608,18 +628,9 @@ impl Worker {
                         action: command.action(),
                     });
                 }
-                Cmd::RebuildBackend => {
-                    self.queued.clear();
-                    let _ = self.events.send(UiEvent::BackendGeneration(0));
-                    match self.resolve_backend() {
-                        Ok(info) => {
-                            let _ = self.events.send(UiEvent::BackendReady(info));
-                        }
-                        Err(err) => {
-                            let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
-                        }
-                    }
-                    self.refresh_sessions();
+                Cmd::RebuildBackend => self.rebuild_local(rt),
+                Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
+                    unreachable!("provider commands are handled before embedded dispatch")
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
@@ -654,6 +665,9 @@ impl Worker {
                         error: Some("the ACP agent is not connected".to_owned()),
                         cost: 0.0,
                     });
+                }
+                Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
+                    unreachable!("provider commands are handled before ACP dispatch")
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
@@ -690,6 +704,9 @@ impl Worker {
             Cmd::FetchCatalog => acp.catalog(),
             Cmd::Mcp(command) => acp.mcp(command),
             Cmd::RebuildBackend => self.restart_acp(rt),
+            Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
+                unreachable!("provider commands are handled before ACP dispatch")
+            }
             Cmd::SelectEnvironment(_)
             | Cmd::EnvironmentsChanged(_)
             | Cmd::EditEnvironment { .. }
@@ -984,18 +1001,24 @@ impl Worker {
 
     /// Applies only UI-owned fields. Environment selection and learned
     /// session/socket metadata belong to the worker and never come from a
-    /// potentially stale settings clone.
+    /// potentially stale settings clone. Model entries merge by scope so a
+    /// stale window cannot erase another environment's saved choice.
     fn prefs_changed(&mut self, incoming: config::Prefs) {
         let changed = self.prefs.appearance != incoming.appearance
             || self.prefs.sidebar_open != incoming.sidebar_open
             || self.prefs.window_size != incoming.window_size
             || self.prefs.content_font != incoming.content_font
-            || self.prefs.content_size != incoming.content_size;
+            || self.prefs.content_size != incoming.content_size
+            || self.prefs.environment_models != incoming.environment_models;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.window_size = incoming.window_size;
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;
+        for (scope, model) in incoming.environment_models {
+            self.prefs.environment_models.insert(scope, model);
+        }
+        config::retain_model_scopes(&mut self.prefs);
         if changed {
             self.prefs_dirty = true;
             self.save_prefs();
@@ -1074,6 +1097,7 @@ impl Worker {
                 return;
             }
         };
+        config::rename_model_scope(&mut self.prefs, &original_name, &edit.environment.name);
         self.prefs.environments = edit.environments;
         self.prefs_dirty = true;
         if was_active && edit.reconnect {
@@ -1144,6 +1168,7 @@ impl Worker {
         // Capture live metadata before merging records from the UI.
         self.flush_environment_metadata();
         self.prefs.environments = merge_environments(&self.prefs.environments, environments);
+        config::retain_model_scopes(&mut self.prefs);
         self.prefs_dirty = true;
         self.save_prefs();
         let _ = self.events.send(UiEvent::EnvironmentsChanged(
@@ -1217,9 +1242,114 @@ impl Worker {
         }
     }
 
-    /// Rebuilds only a local backend. Remote providers belong to the remote
-    /// rhema, so a local provider CRUD command must not spawn a local agent
-    /// with a remote workspace or reboot the remote attachment.
+    fn add_provider(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        name: String,
+        kind: String,
+        key: String,
+        base_url: String,
+    ) {
+        if !self.provider_change_allowed() {
+            return;
+        }
+        if self.remote_selected() {
+            self.forward_provider(Cmd::AddProvider {
+                name,
+                kind,
+                key,
+                base_url,
+            });
+            return;
+        }
+        if let Err(err) = self.cfg.add_instance(&name, &kind, &key, &base_url) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot save the provider: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        self.provider_saved(rt);
+    }
+
+    fn remove_provider(&mut self, rt: &tokio::runtime::Runtime, name: String) {
+        if !self.provider_change_allowed() {
+            return;
+        }
+        if self.remote_selected() {
+            self.forward_provider(Cmd::RemoveProvider(name));
+            return;
+        }
+        if let Err(err) = self.cfg.remove_instance(&name) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot remove the provider: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        self.provider_saved(rt);
+    }
+
+    fn provider_change_allowed(&self) -> bool {
+        if !self.busy_running() {
+            return true;
+        }
+        let _ = self.events.send(UiEvent::Notice(
+            "wait for the current turn before changing providers".to_owned(),
+            crate::state::NoticeKind::Error,
+        ));
+        wake(&self.waker);
+        false
+    }
+
+    fn forward_provider(&self, command: Cmd) {
+        let sent = self
+            .acp
+            .as_ref()
+            .is_some_and(|connection| connection.send_remote(command));
+        if !sent {
+            let _ = self.events.send(UiEvent::Notice(
+                "the active environment's broker is not connected".to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+        }
+    }
+
+    fn provider_saved(&mut self, rt: &tokio::runtime::Runtime) {
+        // Booted stays on the local worker channel. A headless broker turns
+        // it into a fresh snapshot for attached windows.
+        let _ = self
+            .events
+            .send(UiEvent::Booted(Box::new(self.cfg.clone())));
+        self.rebuild_local(rt);
+    }
+
+    fn rebuild_local(&mut self, rt: &tokio::runtime::Runtime) {
+        #[cfg(feature = "embedded")]
+        if self.embedded_local_active() {
+            self.queued.clear();
+            let _ = self.events.send(UiEvent::BackendGeneration(0));
+            match self.resolve_backend() {
+                Ok(info) => {
+                    let _ = self.events.send(UiEvent::BackendReady(info));
+                }
+                Err(err) => {
+                    let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                }
+            }
+            self.refresh_sessions();
+            wake(&self.waker);
+            return;
+        }
+        self.restart_acp(rt);
+    }
+
+    /// Rebuilds only a local backend. Remote provider commands are forwarded
+    /// before dispatch, so this legacy rebuild must not reboot a remote
+    /// attachment.
     fn restart_acp(&mut self, rt: &tokio::runtime::Runtime) {
         self.flush_environment_metadata();
         if self.remote_selected() {
@@ -1580,16 +1710,20 @@ impl Worker {
         let built = self
             .resolve_provider()
             .and_then(|info| self.build_agent(session).map(|()| info));
-        let switched = built.is_ok();
-        let _ = self.events.send(match built {
-            Ok(info) => UiEvent::BackendReady(info),
-            Err(err) => UiEvent::Notice(
-                format!("cannot switch to {qualified}: {err:#}"),
-                crate::state::NoticeKind::Error,
-            ),
-        });
-        if switched {
-            let _ = self.events.send(UiEvent::ModelChanged(qualified));
+        match built {
+            Ok(info) => {
+                // ACP publishes ModelChanged before BackendReady. Keep the
+                // same order so the UI records the new scoped choice before
+                // it decides whether an older saved choice needs restoring.
+                let _ = self.events.send(UiEvent::ModelChanged(qualified));
+                let _ = self.events.send(UiEvent::BackendReady(info));
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot switch to {qualified}: {err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
         }
         wake(&self.waker);
     }
@@ -2095,6 +2229,101 @@ mod tests {
                 },
                 event_rx,
             )
+        }
+
+        #[test]
+        fn model_preferences_merge_without_erasing_other_scopes() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, _events) = worker(dir.path(), None, LocalBackend::Embedded);
+            worker.prefs.environments =
+                vec![super::environment("box"), super::environment("other")];
+            worker
+                .prefs
+                .environment_models
+                .insert(config::model_scope(Some("box")), "box/model".to_owned());
+            let incoming = config::Prefs {
+                environment_models: std::collections::BTreeMap::from([
+                    (config::model_scope(None), "local/new".to_owned()),
+                    (config::model_scope(Some("other")), "other/new".to_owned()),
+                ]),
+                ..Default::default()
+            };
+
+            worker.prefs_changed(incoming);
+
+            assert_eq!(
+                worker
+                    .prefs
+                    .environment_models
+                    .get(&config::model_scope(None))
+                    .map(String::as_str),
+                Some("local/new")
+            );
+            assert_eq!(
+                worker
+                    .prefs
+                    .environment_models
+                    .get(&config::model_scope(Some("box")))
+                    .map(String::as_str),
+                Some("box/model")
+            );
+            assert_eq!(
+                worker
+                    .prefs
+                    .environment_models
+                    .get(&config::model_scope(Some("other")))
+                    .map(String::as_str),
+                Some("other/new")
+            );
+        }
+
+        #[test]
+        fn environment_renames_move_and_removals_delete_saved_models() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, _events) = worker(dir.path(), None, LocalBackend::Embedded);
+            worker.prefs.environments = vec![super::environment("box")];
+            worker
+                .prefs
+                .environment_models
+                .insert(config::model_scope(None), "local/model".to_owned());
+            worker
+                .prefs
+                .environment_models
+                .insert(config::model_scope(Some("box")), "box/model".to_owned());
+            let mut renamed = super::environment("box");
+            renamed.name = "new-box".to_owned();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            worker.environment_edited(rt.handle(), "box".to_owned(), renamed);
+
+            assert!(
+                !worker
+                    .prefs
+                    .environment_models
+                    .contains_key(&config::model_scope(Some("box")))
+            );
+            assert_eq!(
+                worker
+                    .prefs
+                    .environment_models
+                    .get(&config::model_scope(Some("new-box")))
+                    .map(String::as_str),
+                Some("box/model")
+            );
+
+            worker.environments_changed(rt.handle(), Vec::new());
+            assert_eq!(worker.prefs.environment_models.len(), 1);
+            assert_eq!(
+                worker
+                    .prefs
+                    .environment_models
+                    .get(&config::model_scope(None))
+                    .map(String::as_str),
+                Some("local/model")
+            );
         }
 
         #[test]

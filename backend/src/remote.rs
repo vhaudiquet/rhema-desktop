@@ -1020,7 +1020,7 @@ impl RemoteConnection {
         })
     }
 
-    fn send(&self, command: crate::state::Cmd) -> bool {
+    pub(crate) fn send(&self, command: crate::state::Cmd) -> bool {
         if self.closed.load(Ordering::Acquire) || self.shared.failed.load(Ordering::Acquire) {
             return false;
         }
@@ -1758,7 +1758,35 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             context_window: None,
             checkpoint: None,
             sessions: Vec::new(),
+            providers: None,
+            restore_model: true,
         }
+    }
+
+    #[test]
+    fn provider_rows_round_trip_and_old_snapshots_remain_read_only() {
+        let mut current = snapshot();
+        current.restore_model = false;
+        current.providers = Some(vec![crate::state::InstanceRow {
+            name: "work".into(),
+            kind: "openai".into(),
+            has_key: true,
+        }]);
+        let encoded = serde_json::to_value(&current).unwrap();
+        let decoded: BackendSnapshot = serde_json::from_value(encoded.clone()).unwrap();
+        assert!(!decoded.restore_model);
+        let rows = decoded.providers.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "work");
+        assert!(rows[0].has_key);
+
+        let mut old = encoded;
+        let object = old.as_object_mut().unwrap();
+        object.remove("providers");
+        object.remove("restore_model");
+        let decoded: BackendSnapshot = serde_json::from_value(old).unwrap();
+        assert!(decoded.providers.is_none());
+        assert!(decoded.restore_model);
     }
 
     #[test]

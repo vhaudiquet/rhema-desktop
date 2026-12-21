@@ -49,7 +49,7 @@ pub struct SettingsUi {
 impl Default for SettingsUi {
     fn default() -> Self {
         Self {
-            section: SettingsSection::Providers,
+            section: SettingsSection::Environments,
             add: None,
             mcp_add: None,
             environment_add: None,
@@ -67,9 +67,9 @@ impl Default for SettingsUi {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
+    Environments,
     Providers,
     Models,
-    Environments,
     Mcp,
     Appearance,
     About,
@@ -77,9 +77,9 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
+        SettingsSection::Environments,
         SettingsSection::Providers,
         SettingsSection::Models,
-        SettingsSection::Environments,
         SettingsSection::Mcp,
         SettingsSection::Appearance,
         SettingsSection::About,
@@ -411,5 +411,20 @@ impl Deref for App {
 impl DerefMut for App {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.backend_state
+    }
+}
+
+#[cfg(test)]
+mod settings_section_tests {
+    use super::*;
+
+    #[test]
+    fn environments_are_the_first_and_default_settings_section() {
+        assert_eq!(SettingsSection::default(), SettingsSection::Environments);
+        assert_eq!(
+            SettingsSection::ALL.first(),
+            Some(&SettingsSection::Environments)
+        );
+        assert_eq!(SettingsUi::default().section, SettingsSection::Environments);
     }
 }

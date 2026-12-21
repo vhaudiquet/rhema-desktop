@@ -2,6 +2,7 @@
 //! workspace runs under, provider instance CRUD, the saved-session
 //! cache, and the desktop's own tiny preference file.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -431,6 +432,29 @@ pub struct Prefs {
     /// None selects this machine. A name selects a saved environment.
     #[serde(default)]
     pub active_environment: Option<String>,
+    /// Qualified model choices by environment scope. The local machine has
+    /// its own key, which cannot collide with an environment name.
+    #[serde(default)]
+    pub environment_models: BTreeMap<String, String>,
+}
+
+const LOCAL_MODEL_SCOPE: &str = "local";
+
+/// The preference-map key for an environment. Prefixes keep the local key
+/// distinct from every valid environment name.
+pub fn model_scope(active_environment: Option<&str>) -> String {
+    match active_environment {
+        Some(name) => format!("environment:{name}"),
+        None => LOCAL_MODEL_SCOPE.to_owned(),
+    }
+}
+
+/// The model saved for the currently selected environment.
+pub fn scoped_model(prefs: &Prefs) -> Option<&str> {
+    prefs
+        .environment_models
+        .get(&model_scope(prefs.active_environment.as_deref()))
+        .map(String::as_str)
 }
 
 /// Reads the prefs file; missing or unreadable is default.
@@ -443,9 +467,35 @@ pub fn load_prefs(home: &Home) -> Prefs {
         .unwrap_or_default()
 }
 
+/// Moves a saved model when its environment is renamed.
+pub fn rename_model_scope(prefs: &mut Prefs, original_name: &str, new_name: &str) {
+    if original_name == new_name {
+        return;
+    }
+    let old_scope = model_scope(Some(original_name));
+    let new_scope = model_scope(Some(new_name));
+    if let Some(model) = prefs.environment_models.remove(&old_scope) {
+        prefs.environment_models.insert(new_scope, model);
+    }
+}
+
+/// Drops saved models whose environments no longer exist.
+pub fn retain_model_scopes(prefs: &mut Prefs) {
+    prefs.environment_models.retain(|scope, _| {
+        scope == LOCAL_MODEL_SCOPE
+            || scope.strip_prefix("environment:").is_some_and(|name| {
+                prefs
+                    .environments
+                    .iter()
+                    .any(|environment| environment.name == name)
+            })
+    });
+}
+
 /// A removed or hand-edited environment must not leave the worker trying
 /// to attach to a target the UI cannot display.
 fn sanitize_prefs(mut prefs: Prefs) -> Prefs {
+    retain_model_scopes(&mut prefs);
     if prefs.active_environment.as_ref().is_some_and(|active| {
         !prefs
             .environments
@@ -514,6 +564,31 @@ mod prefs_tests {
             ..Prefs::default()
         };
         assert_eq!(sanitize_prefs(prefs).active_environment, None);
+    }
+
+    #[test]
+    fn model_choices_are_scoped_and_removed_with_their_environment() {
+        let local = model_scope(None);
+        let remote = model_scope(Some("box-1"));
+        let removed = model_scope(Some("removed"));
+        let prefs = Prefs {
+            environments: vec![environment("box-1")],
+            active_environment: Some("box-1".to_owned()),
+            environment_models: BTreeMap::from([
+                (local.clone(), "local/model".to_owned()),
+                (remote.clone(), "remote/model".to_owned()),
+                (removed, "removed/model".to_owned()),
+            ]),
+            ..Prefs::default()
+        };
+
+        let sanitized = sanitize_prefs(prefs);
+        assert_eq!(scoped_model(&sanitized), Some("remote/model"));
+        assert_eq!(
+            sanitized.environment_models.get(&local).map(String::as_str),
+            Some("local/model")
+        );
+        assert_eq!(sanitized.environment_models.len(), 2);
     }
 
     #[test]

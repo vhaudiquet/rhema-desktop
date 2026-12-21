@@ -1,6 +1,6 @@
 //! The settings sheet: a window in the window, the TUI's settings
 //! screen carried to a floating panel with its own sidebar. Sections:
-//! Providers, Models, Environments, MCP, Appearance, About.
+//! Environments, Providers, Models, MCP, Appearance, About.
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
@@ -106,6 +106,14 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
             if section == SettingsSection::Mcp {
                 send_mcp(s, crate::mcp::Command::List);
             }
+            if section == SettingsSection::Models
+                && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
+            {
+                s.catalog = CatalogState::Fetching;
+                if s.cmds.send(crate::state::Cmd::FetchCatalog).is_err() {
+                    s.catalog = CatalogState::Failed("The agent connection is closed.".to_owned());
+                }
+            }
         })
         .child(text(section.label()).font(type_::LABEL).color(if active {
             t.accent_text
@@ -164,52 +172,58 @@ fn page_header(title: &str, hint: &str, t: &Theme) -> El {
 
 // --- Providers -----------------------------------------------------------
 
-fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    if let Some(environment) = s.active_environment() {
-        return col()
-            .key("providers-pane")
-            .w_full()
-            .gap(space::S3)
-            .child(page_header(
-                "Providers",
-                "Providers belong to the remote rhema profile.",
-                t,
-            ))
-            .child(
-                text(format!(
-                    "Manage provider instances in the rhema config on {}. Models and MCP settings remain available here.",
-                    environment.host
-                ))
-                .font(type_::LABEL)
-                .color(t.text3)
-                .wrap(),
-            );
-    }
-    let mut pane = col().key("providers-pane").w_full().gap(space::S3).child(
-        row()
-            .key("providers-header")
-            .w_full()
-            .center_y()
-            .child(page_header("Providers", "The instances this profile talks to.", t).grow(1.0))
-            .child(
-                el().key("add-provider")
-                    .role("button")
-                    .label("Add provider")
-                    .size(28.0, 28.0)
-                    .center()
-                    .radius(radius::SM)
-                    .hover(t.elevated)
-                    .on_press(|s: &mut App| {
-                        s.settings.add = Some(crate::state::AddProvider::open())
-                    })
-                    .child(icon(&icons::PLUS, 15.0).color(t.text2)),
-            ),
-    );
+fn environment_scope(s: &App) -> &str {
+    s.active_environment()
+        .map(|environment| environment.name.as_str())
+        .unwrap_or("This machine")
+}
 
-    for (index, instance) in s.cfg.instance_rows().iter().enumerate() {
+fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let local = s.active_environment().is_none();
+    let supported = local || s.provider_rows.is_some();
+    let scope = environment_scope(s);
+    let hint = format!("Provider instances for {scope}.");
+    let mut header = row()
+        .key("providers-header")
+        .w_full()
+        .center_y()
+        .child(page_header("Providers", &hint, t).grow(1.0));
+    if supported {
+        header = header.child(
+            el().key("add-provider")
+                .role("button")
+                .label("Add provider")
+                .size(28.0, 28.0)
+                .center()
+                .radius(radius::SM)
+                .hover(t.elevated)
+                .on_press(|s: &mut App| s.settings.add = Some(crate::state::AddProvider::open()))
+                .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+        );
+    }
+    let mut pane = col()
+        .key("providers-pane")
+        .w_full()
+        .gap(space::S3)
+        .child(header);
+    if !supported {
+        let message = if s.backend.is_none() {
+            "Connect to this environment to load its provider settings."
+        } else {
+            "This broker predates environment-scoped provider settings. Update the remote rhema-desktop broker to manage providers here."
+        };
+        return pane.child(text(message).font(type_::LABEL).color(t.text3).wrap());
+    }
+
+    let rows = if local {
+        s.cfg.instance_rows()
+    } else {
+        s.provider_rows.clone().unwrap_or_default()
+    };
+    for (index, instance) in rows.iter().enumerate() {
         pane = pane.child(instance_row(s, t, k, instance, index));
     }
-    if s.cfg.instance_rows().is_empty() {
+    if rows.is_empty() {
         pane = pane.child(
             text("No provider is connected yet. Add one with the plus button.")
                 .font(type_::LABEL)
@@ -226,7 +240,6 @@ fn instance_row(
     instance: &crate::state::InstanceRow,
     index: usize,
 ) -> El {
-    let name = instance.name.clone();
     let name_remove = instance.name.clone();
     row()
         .key(format!("instance-{index}"))
@@ -261,9 +274,14 @@ fn instance_row(
             Button::new("Remove")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut App| {
-                    let _ = &name;
-                    if s.cfg.remove_instance(&name_remove).is_ok() {
-                        s.cmds.send(crate::state::Cmd::RebuildBackend).ok();
+                    if s.cmds
+                        .send(crate::state::Cmd::RemoveProvider(name_remove.clone()))
+                        .is_err()
+                    {
+                        s.notices.push(crate::state::Notice {
+                            text: "The agent connection is closed.".to_owned(),
+                            kind: crate::state::NoticeKind::Error,
+                        });
                     }
                 })
                 .build(k),
@@ -547,11 +565,22 @@ fn save_provider(s: &mut App) {
         }
         return;
     }
-    if s.cfg.add_instance(&name, &kind, &key, &base_url).is_ok() {
+    if s.active_environment().is_some() && s.provider_rows.is_none() {
+        if let Some(add) = s.settings.add.as_mut() {
+            add.error = Some("Update the remote broker to manage its providers here.".to_owned());
+        }
+        return;
+    }
+    let command = crate::state::Cmd::AddProvider {
+        name,
+        kind,
+        key,
+        base_url,
+    };
+    if s.cmds.send(command).is_ok() {
         s.settings.add = None;
-        s.cmds.send(crate::state::Cmd::RebuildBackend).ok();
     } else if let Some(add) = s.settings.add.as_mut() {
-        add.error = Some("Saving failed; is the config writable?".to_owned());
+        add.error = Some("The agent connection is closed.".to_owned());
     }
 }
 
@@ -759,6 +788,7 @@ fn remove_environment(s: &mut App, name: &str) {
     let mut updated = s.prefs.environments.clone();
     updated.retain(|environment| environment.name.as_str() != name);
     s.prefs.environments = updated.clone();
+    rhema_desktop_backend::config::retain_model_scopes(&mut s.prefs);
     s.settings.environment_error = None;
     if s.cmds
         .send(crate::state::Cmd::EnvironmentsChanged(updated))
@@ -988,6 +1018,9 @@ fn save_environment(s: &mut App) {
     })();
     match result {
         Ok((original_name, environment)) => {
+            let rename = original_name
+                .as_ref()
+                .map(|original_name| (original_name.clone(), environment.name.clone()));
             let command = if let Some(original_name) = original_name {
                 crate::state::Cmd::EditEnvironment {
                     original_name,
@@ -1002,6 +1035,13 @@ fn save_environment(s: &mut App) {
                     add.error = Some("The agent connection is closed.".to_owned());
                 }
             } else {
+                if let Some((original_name, new_name)) = rename {
+                    rhema_desktop_backend::config::rename_model_scope(
+                        &mut s.prefs,
+                        &original_name,
+                        &new_name,
+                    );
+                }
                 s.settings.environment_add = None;
             }
         }
@@ -1036,11 +1076,15 @@ fn validate_environment_uniqueness(
 // --- Models --------------------------------------------------------------
 
 fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let hint = format!(
+        "Models for {}. The choice is saved for this environment.",
+        environment_scope(s)
+    );
     let mut pane = col()
         .key("models-pane")
         .w_full()
         .gap(space::S2)
-        .child(page_header("Models", "What the session's turns run on.", t))
+        .child(page_header("Models", &hint, t))
         .child(
             row()
                 .w_full()
