@@ -36,6 +36,7 @@ rhema-provider-anthropic = "0.6.3"
 rhema-provider-copilot = "0.6.3"
 rhema-provider-mistral = "0.6.3"
 rhema-provider-openai-compatible = "0.6.3"
+rhema-provider-opencode = "0.6.3"
 rhema-provider-openrouter = "0.6.3"
 rhema-host-agent = { version = "0.6.3", optional = true }
 rhema-provider-registry = { version = "0.6.3", optional = true }

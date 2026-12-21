@@ -13,6 +13,7 @@ use rhema_provider_anthropic::AnthropicProvider;
 use rhema_provider_copilot::CopilotProvider;
 use rhema_provider_mistral::MistralProvider;
 use rhema_provider_openai_compatible::{DEEPSEEK_BASE_URL, OpenAiCompatibleProvider};
+use rhema_provider_opencode::OpenCodeProvider;
 use rhema_provider_openrouter::OpenRouterProvider;
 
 use crate::state::ProviderAllowance;
@@ -28,12 +29,12 @@ pub struct UsageTarget {
 }
 
 /// Whether `kind` has an account endpoint to ask. API-key OpenAI,
-/// Anthropic, Google, ChatGPT, OpenCode, and llama.cpp servers report no
-/// plan or balance.
+/// Anthropic, Google, ChatGPT, and llama.cpp servers report no plan or
+/// balance. OpenCode reports usage only on its Go route.
 pub fn supports_allowance(kind: &str) -> bool {
     matches!(
         kind,
-        "openrouter" | "copilot" | "deepseek" | "zai" | "mistral" | "mistral-vibe"
+        "openrouter" | "copilot" | "deepseek" | "zai" | "mistral" | "mistral-vibe" | "opencode"
     )
 }
 
@@ -89,6 +90,13 @@ pub async fn fetch_one(target: &UsageTarget) -> Option<Allowance> {
         }
         "zai" => {
             let mut provider = AnthropicProvider::zai(target.key.clone());
+            if let Some(base_url) = target.base_url.as_deref() {
+                provider = provider.with_base_url(base_url);
+            }
+            provider.allowance().await.ok().flatten()
+        }
+        "opencode" => {
+            let mut provider = OpenCodeProvider::new(target.key.clone());
             if let Some(base_url) = target.base_url.as_deref() {
                 provider = provider.with_base_url(base_url);
             }
@@ -190,6 +198,7 @@ mod tests {
         );
         assert!(supports_allowance("openrouter"));
         assert!(supports_allowance("zai"));
+        assert!(supports_allowance("opencode"));
         assert!(!supports_allowance("anthropic"));
         assert!(!supports_allowance("llama-cpp"));
     }

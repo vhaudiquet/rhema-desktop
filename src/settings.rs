@@ -276,7 +276,7 @@ fn instance_row(
         )
         .child(rune::el().grow(1.0).min_w(0.0));
     if let Some(allowance) = s.provider_allowances.get(&instance.name) {
-        let mut badge = format!("¤ {}", allowance.amount);
+        let mut badge = allowance.amount.clone();
         if !allowance.kind.is_empty() {
             badge.push(' ');
             badge.push_str(&allowance.kind);

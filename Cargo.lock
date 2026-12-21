@@ -4533,6 +4533,7 @@ dependencies = [
  "rhema-provider-copilot",
  "rhema-provider-mistral",
  "rhema-provider-openai-compatible",
+ "rhema-provider-opencode",
  "rhema-provider-openrouter",
  "rhema-provider-registry",
  "rhema-session-store",
