@@ -237,34 +237,156 @@ fn source_url(raw: &str) -> Option<String> {
     (!url.is_empty()).then(|| url.to_owned())
 }
 
-const PER_ROW: usize = 3;
-const PER_PAGE: usize = PER_ROW * 2;
-const TILE_MAX_WIDTH: f32 = 160.0;
-const TILE_MAX_HEIGHT: f32 = 120.0;
+const SMALL_MAX_SIDE: f32 = 96.0;
+const BIG_MAX_WIDTH: f32 = 560.0;
+const BIG_MAX_HEIGHT: f32 = 320.0;
 const TILE_MIN_SIDE: f32 = 48.0;
+const PAGE_MAX_WIDTH: f32 = 600.0;
+const SMALL_MAX_ROWS: usize = 2;
 const PLACEHOLDER_WIDTH: f32 = 96.0;
 const PLACEHOLDER_HEIGHT: f32 = 72.0;
 
-fn tile_size([width, height]: [u32; 2]) -> (f32, f32) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TileMetrics {
+    tile_width: f32,
+    tile_height: f32,
+    image_width: f32,
+    image_height: f32,
+    small: bool,
+}
+
+fn loaded_metrics([width, height]: [u32; 2]) -> TileMetrics {
     let width = width.max(1) as f32;
     let height = height.max(1) as f32;
-    let scale = (TILE_MAX_WIDTH / width)
-        .min(TILE_MAX_HEIGHT / height)
-        .min(1.0);
-    (width * scale, height * scale)
+    let small = width.max(height) <= SMALL_MAX_SIDE;
+    let scale = if small {
+        1.0
+    } else {
+        (BIG_MAX_WIDTH / width)
+            .min(BIG_MAX_HEIGHT / height)
+            .min(1.0)
+    };
+    let image_width = width * scale;
+    let image_height = height * scale;
+    TileMetrics {
+        tile_width: image_width.max(TILE_MIN_SIDE),
+        tile_height: image_height.max(TILE_MIN_SIDE),
+        image_width,
+        image_height,
+        small,
+    }
+}
+
+fn placeholder_metrics() -> TileMetrics {
+    TileMetrics {
+        tile_width: PLACEHOLDER_WIDTH,
+        tile_height: PLACEHOLDER_HEIGHT,
+        image_width: PLACEHOLDER_WIDTH,
+        image_height: PLACEHOLDER_HEIGHT,
+        small: true,
+    }
+}
+
+fn loaded_size(s: &App, item: &GalleryItem) -> Option<[u32; 2]> {
+    let cache = s.images.as_ref()?;
+    let image = s
+        .markdown_images
+        .image(cache, &s.cfg.workspace, &item.src)?;
+    if image.is_ready() && image.error().is_none() {
+        image.size()
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Cell {
+    index: usize,
+    width: f32,
+    height: f32,
+    small: bool,
+}
+
+/// Packs tiles into pages. Small images share rows and pages until the
+/// page width or row limit is reached; larger images get a page each.
+fn paginate(cells: &[Cell]) -> Vec<Vec<Vec<usize>>> {
+    let mut pages: Vec<Vec<Vec<usize>>> = Vec::new();
+    let mut page: Vec<Vec<usize>> = Vec::new();
+    let mut row_width = 0.0f32;
+    let mut row_items = 0usize;
+
+    for cell in cells {
+        if !cell.small {
+            if !page.is_empty() {
+                pages.push(std::mem::take(&mut page));
+            }
+            pages.push(vec![vec![cell.index]]);
+            row_width = 0.0;
+            row_items = 0;
+            continue;
+        }
+        let needed = if row_items == 0 {
+            cell.width
+        } else {
+            row_width + space::S2 + cell.width
+        };
+        if row_items > 0 && needed > PAGE_MAX_WIDTH {
+            if page.len() >= SMALL_MAX_ROWS {
+                pages.push(std::mem::take(&mut page));
+            }
+            row_width = 0.0;
+            row_items = 0;
+        }
+        if row_items == 0 {
+            if page.len() >= SMALL_MAX_ROWS {
+                pages.push(std::mem::take(&mut page));
+            }
+            page.push(Vec::new());
+        }
+        page.last_mut()
+            .expect("a row was just opened")
+            .push(cell.index);
+        row_width = if row_items == 0 {
+            cell.width
+        } else {
+            row_width + space::S2 + cell.width
+        };
+        row_items += 1;
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    if pages.is_empty() {
+        pages.push(Vec::new());
+    }
+    pages
 }
 
 /// The gallery element for one run of images.
 pub fn view(s: &App, t: &Theme, items: &[GalleryItem], key: &str) -> El {
-    let pages = items.len().div_ceil(PER_PAGE).max(1);
+    let cells: Vec<Cell> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let metrics = loaded_size(s, item)
+                .map(loaded_metrics)
+                .unwrap_or_else(placeholder_metrics);
+            Cell {
+                index,
+                width: metrics.tile_width,
+                height: metrics.tile_height,
+                small: metrics.small,
+            }
+        })
+        .collect();
+    let pages = paginate(&cells);
+    let page_count = pages.len();
     let page = s
         .gallery_pages
         .get(key)
         .copied()
         .unwrap_or(0)
-        .min(pages - 1);
-    let start = page * PER_PAGE;
-    let end = (start + PER_PAGE).min(items.len());
+        .min(page_count - 1);
 
     let mut block = col()
         .key(format!("{key}-gallery"))
@@ -276,22 +398,22 @@ pub fn view(s: &App, t: &Theme, items: &[GalleryItem], key: &str) -> El {
         .fill(t.surface)
         .border(1.0, t.border);
 
-    for (row_index, chunk) in items[start..end].chunks(PER_ROW).enumerate() {
+    for (row_index, row_indices) in pages[page].iter().enumerate() {
         let mut image_row = row()
             .key(format!("{key}-row-{row_index}"))
             .w_full()
             .gap(space::S2)
             .items_center()
-            .justify_center();
-        for (column, item) in chunk.iter().enumerate() {
-            let index = start + row_index * PER_ROW + column;
-            image_row = image_row.child(tile(s, t, item, format!("{key}-tile-{index}")));
+            .justify_center()
+            .flex_wrap();
+        for &index in row_indices {
+            image_row = image_row.child(tile(s, t, &items[index], format!("{key}-tile-{index}")));
         }
         block = block.child(image_row);
     }
 
-    if pages > 1 {
-        block = block.child(pager(t, key, page, pages));
+    if page_count > 1 {
+        block = block.child(pager(t, key, page, page_count));
     }
     block
 }
@@ -310,16 +432,13 @@ fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String) -> El {
     });
 
     if let Some(([width, height], image)) = loaded {
-        let (width, height) = tile_size([width, height]);
+        let metrics = loaded_metrics([width, height]);
         let pixels = image.pixels().clone();
         let preview_pixels = pixels.clone();
-        let natural = [
-            image.size().map(|size| size[0]).unwrap_or(1).max(1) as f32,
-            image.size().map(|size| size[1]).unwrap_or(1).max(1) as f32,
-        ];
+        let natural = [width.max(1) as f32, height.max(1) as f32];
         let mut tile = el()
             .key(key)
-            .size(width.max(TILE_MIN_SIDE), height.max(TILE_MIN_SIDE))
+            .size(metrics.tile_width, metrics.tile_height)
             .center()
             .radius(radius::SM)
             .fill(t.ground)
@@ -335,7 +454,10 @@ fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String) -> El {
                     natural,
                 });
             })
-            .child(el().size(width, height).pixels(&pixels));
+            .child(
+                el().size(metrics.image_width, metrics.image_height)
+                    .pixels(&pixels),
+            );
         if let Some(path) = crate::images::local_path(&s.cfg.workspace, &item.src) {
             tile = tile.image_menu(rune::ImageMenu::new(&image).save_path(path));
         }
@@ -547,5 +669,68 @@ mod tests {
             segments,
             vec![Segment::Markdown("![cpu](https://img/cpu.svg)".into())]
         );
+    }
+
+    fn small_cell(index: usize) -> Cell {
+        Cell {
+            index,
+            width: 48.0,
+            height: 48.0,
+            small: true,
+        }
+    }
+
+    fn big_cell(index: usize) -> Cell {
+        Cell {
+            index,
+            width: 400.0,
+            height: 300.0,
+            small: false,
+        }
+    }
+
+    #[test]
+    fn eight_small_icons_share_one_page() {
+        let cells: Vec<Cell> = (0..8).map(small_cell).collect();
+        assert_eq!(paginate(&cells), vec![vec![(0..8).collect::<Vec<_>>()]]);
+    }
+
+    #[test]
+    fn big_images_get_a_page_each() {
+        let cells = vec![big_cell(0), big_cell(1)];
+        assert_eq!(paginate(&cells), vec![vec![vec![0]], vec![vec![1]]]);
+    }
+
+    #[test]
+    fn small_icons_wrap_rows_and_spill_to_the_next_page() {
+        let cells: Vec<Cell> = (0..21).map(small_cell).collect();
+        assert_eq!(
+            paginate(&cells),
+            vec![
+                vec![(0..10).collect::<Vec<_>>(), (10..20).collect::<Vec<_>>()],
+                vec![vec![20]],
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_sizes_split_pages() {
+        let cells = vec![small_cell(0), small_cell(1), big_cell(2), small_cell(3)];
+        assert_eq!(
+            paginate(&cells),
+            vec![vec![vec![0, 1]], vec![vec![2]], vec![vec![3]]]
+        );
+    }
+
+    #[test]
+    fn small_icons_keep_their_natural_size_and_big_images_are_capped() {
+        let icon = loaded_metrics([24, 24]);
+        assert!(icon.small);
+        assert_eq!((icon.tile_width, icon.tile_height), (48.0, 48.0));
+        assert_eq!((icon.image_width, icon.image_height), (24.0, 24.0));
+
+        let photo = loaded_metrics([1000, 800]);
+        assert!(!photo.small);
+        assert_eq!((photo.tile_width, photo.tile_height), (400.0, 320.0));
     }
 }
