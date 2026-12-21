@@ -21,6 +21,13 @@ pub struct PendingImage {
     pub preview: rune::Pixels,
 }
 
+/// The composer's per-session draft, saved while a session is hidden.
+#[derive(Debug, Clone, Default)]
+pub struct ComposerDraft {
+    pub composer: TextEdit,
+    pub pending: Vec<PendingImage>,
+}
+
 /// The settings sheet's UI state.
 #[derive(Debug, Clone)]
 pub struct SettingsUi {
@@ -436,6 +443,8 @@ pub struct App {
     pub focused_once: bool,
     pub test_prompt: Option<String>,
     pub pending: Vec<PendingImage>,
+    /// Unsent composer text and attachments, keyed by session id.
+    pub drafts: HashMap<String, ComposerDraft>,
     pub images: Option<rune::ImageCache>,
     /// Decoded sent-image previews, keyed by their inline base64 data.
     pub previews: HashMap<String, rune::Pixels>,

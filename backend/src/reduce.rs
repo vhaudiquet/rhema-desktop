@@ -3,7 +3,7 @@
 use crate::state;
 use crate::state::{
     BackendSnapshot, BackendState, CatalogState, LivePhase, LiveTurn, McpUi, Notice, NoticeKind,
-    Row, ToolRow, UiEvent,
+    Row, SessionView, ToolRow, UiEvent,
 };
 
 pub fn resume_live_turn(
@@ -37,7 +37,7 @@ pub fn resume_live_turn(
     *awaiting_turn = false;
 }
 
-fn begin_turn(s: &mut BackendState, automatic: bool) {
+fn begin_turn(s: &mut SessionView, automatic: bool) {
     // Running is a state snapshot as well as an edge. A repeated one
     // must not close the live row or reset its spinner.
     if s.running {
@@ -80,7 +80,7 @@ pub fn reveal_user_bubble(
 /// Folds the interrupted generation before the accepted steering bubble.
 /// The agent's repeated Running carries this marker only when the old
 /// generation has stopped, so later chunks belong below the new bubble.
-fn steer_turn(s: &mut BackendState) {
+fn steer_turn(s: &mut SessionView) {
     if steer_transcript(
         &mut s.rows,
         &mut s.live,
@@ -121,7 +121,7 @@ pub fn steer_transcript(
     true
 }
 
-fn finish_turn(s: &mut BackendState, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
+fn finish_turn(s: &mut SessionView, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
     s.running = false;
     s.cancel = None;
     if let Some(live) = s.live.take() {
@@ -143,32 +143,69 @@ pub fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
 }
 
 pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
-    s.cfg.workspace = snapshot.workspace;
-    s.provider_rows = snapshot.providers;
-    s.provider_allowances = snapshot.provider_allowances;
-    s.backend = snapshot.backend;
-    s.catalog = snapshot.catalog;
-    s.mcp.snapshot = snapshot.mcp_snapshot;
-    s.mcp.supported = snapshot.mcp_supported;
+    let BackendSnapshot {
+        workspace,
+        backend,
+        catalog,
+        mcp_snapshot,
+        mcp_supported,
+        mcp_error,
+        notices,
+        rows,
+        live,
+        activity,
+        running,
+        awaiting_turn,
+        queued,
+        thinking,
+        cost,
+        last_usage,
+        context_window,
+        checkpoint,
+        sessions,
+        providers,
+        provider_allowances,
+        restore_model: _,
+        active_session,
+        open_sessions,
+    } = snapshot;
+    s.cfg.workspace = workspace.clone();
+    s.provider_rows = providers;
+    s.provider_allowances = provider_allowances;
+    s.backend = backend.clone();
+    s.catalog = catalog;
+    s.mcp.snapshot = mcp_snapshot;
+    s.mcp.supported = mcp_supported;
     s.mcp.loading = false;
-    s.mcp.error = snapshot.mcp_error;
+    s.mcp.error = mcp_error;
     s.mcp.remove = None;
-    s.notices = snapshot.notices;
-    s.rows = snapshot.rows;
-    s.live = snapshot.live;
-    s.activity = snapshot.activity;
-    s.running = snapshot.running;
-    s.awaiting_turn = snapshot.awaiting_turn;
-    s.queued = snapshot.queued;
-    s.cancel = None;
-    s.thinking = snapshot.thinking;
-    s.cost = snapshot.cost;
-    s.last_usage = snapshot.last_usage;
-    s.context_window = snapshot.context_window;
-    s.checkpoint = snapshot.checkpoint;
-    s.sessions = snapshot.sessions;
+    s.notices = notices;
+    s.active = SessionView {
+        workspace,
+        title: None,
+        rows,
+        live,
+        activity,
+        running,
+        awaiting_turn,
+        queued,
+        cancel: None,
+        thinking,
+        cost,
+        last_usage,
+        context_window,
+        checkpoint,
+        backend,
+    };
+    s.sessions = sessions;
+    s.open_sessions = open_sessions;
+    s.active_session = active_session;
+    s.multi_session = s.active_session.is_some() || !s.open_sessions.is_empty();
     s.loading_session = false;
     s.environment_connecting = false;
+    if s.multi_session {
+        s.sync_session_rows();
+    }
 }
 
 /// Records the transcript side of an accepted prompt. The composer and the
@@ -180,10 +217,11 @@ pub fn record_submission(
     sent: Vec<state::SentImage>,
     defer: bool,
 ) {
+    let active = &mut s.active;
     submit_transcript(
-        &mut s.rows,
-        &mut s.awaiting_turn,
-        &mut s.queued,
+        &mut active.rows,
+        &mut active.awaiting_turn,
+        &mut active.queued,
         prompt,
         sent,
         defer,
@@ -216,44 +254,120 @@ pub fn apply_event(s: &mut BackendState, event: UiEvent) {
 
 pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_catalog: bool) {
     match event {
+        UiEvent::ScopedBackendEvent(generation, event) => {
+            if generation == s.backend_generation {
+                apply_event_with_options(s, *event, preserve_catalog);
+            }
+        }
+        UiEvent::SessionEvent { session, event } => {
+            apply_scoped_event(s, &session, *event, preserve_catalog);
+        }
+        event => apply_active_event(s, event, preserve_catalog),
+    }
+}
+
+/// Applies one event that belongs to `session`. A load makes that session
+/// the shown one; every other event keeps reducing into its own stored
+/// view when the window is showing a different session.
+fn apply_scoped_event(s: &mut BackendState, session: &str, event: UiEvent, preserve_catalog: bool) {
+    s.multi_session = true;
+    if matches!(&event, UiEvent::SessionLoaded { .. }) {
+        ensure_active_session(s, session);
+        apply_active_event(s, event, preserve_catalog);
+        s.loading_session = false;
+        s.sync_session_rows();
+        return;
+    }
+    if s.active_session.as_deref() == Some(session) {
+        apply_active_event(s, event, preserve_catalog);
+        return;
+    }
+    if !s.open_sessions.contains_key(session) {
+        let view = SessionView {
+            workspace: s.cfg.workspace.clone(),
+            thinking: s.active.thinking,
+            ..SessionView::default()
+        };
+        s.open_sessions.insert(session.to_owned(), view);
+    }
+    if let Some(view) = s.open_sessions.get_mut(session) {
+        apply_view_event(view, event);
+    }
+}
+
+/// Makes `session` the shown session, moving the previously shown view
+/// into the open map so its running turn keeps accumulating there.
+fn ensure_active_session(s: &mut BackendState, session: &str) {
+    s.multi_session = true;
+    if s.active_session.as_deref() == Some(session) {
+        return;
+    }
+    if let Some(old_id) = s.active_session.take() {
+        let mut old = std::mem::take(&mut s.active);
+        if old.workspace.as_os_str().is_empty() {
+            old.workspace = s.cfg.workspace.clone();
+        }
+        s.open_sessions.insert(old_id, old);
+    } else {
+        s.active = SessionView::default();
+    }
+    s.open_sessions.remove(session);
+    s.active_session = Some(session.to_owned());
+    s.active = SessionView::default();
+}
+
+/// Applies a session-local event to one stored view, with no global side
+/// effects. Used both for the shown session and for hidden ones.
+pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
+    match event {
+        UiEvent::ScopedBackendEvent(_, event) | UiEvent::SessionEvent { event, .. } => {
+            apply_view_event(v, *event);
+        }
         UiEvent::PromptSubmitted {
             prompt,
             sent,
             defer,
         } => {
-            record_submission(s, prompt, sent, defer);
+            submit_transcript(
+                &mut v.rows,
+                &mut v.awaiting_turn,
+                &mut v.queued,
+                prompt,
+                sent,
+                defer,
+            );
         }
-        UiEvent::PromptsCancelled => s.queued.clear(),
-        UiEvent::TurnStart => begin_turn(s, false),
-        UiEvent::Steered => steer_turn(s),
-        UiEvent::AutomaticTurnStart => begin_turn(s, true),
+        UiEvent::PromptsCancelled => v.queued.clear(),
+        UiEvent::TurnStart => begin_turn(v, false),
+        UiEvent::Steered => steer_turn(v),
+        UiEvent::AutomaticTurnStart => begin_turn(v, true),
         UiEvent::ResumedTurn { automatic: _, text } => {
             resume_live_turn(
-                &mut s.rows,
-                &mut s.live,
-                &mut s.running,
-                &mut s.awaiting_turn,
+                &mut v.rows,
+                &mut v.live,
+                &mut v.running,
+                &mut v.awaiting_turn,
                 text,
             );
         }
         UiEvent::PromptFailed { prompt, error } => {
-            if let Some(index) = s.queued.iter().position(|queued| queued.prompt == prompt) {
-                s.queued.remove(index);
-            } else if s.awaiting_turn
-                && matches!(s.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
+            if let Some(index) = v.queued.iter().position(|queued| queued.prompt == prompt) {
+                v.queued.remove(index);
+            } else if v.awaiting_turn
+                && matches!(v.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
             {
-                s.awaiting_turn = false;
-                s.rows.pop();
+                v.awaiting_turn = false;
+                v.rows.pop();
             }
-            s.rows.push(Row::TurnError(error));
+            v.rows.push(Row::TurnError(error));
         }
         UiEvent::StepStart { iteration: _ } => {
-            if let Some(live) = s.live.as_mut() {
+            if let Some(live) = v.live.as_mut() {
                 live.phase = LivePhase::Thinking;
             }
         }
         UiEvent::ThinkingDelta(text) => {
-            if let Some(live) = s.live.as_mut() {
+            if let Some(live) = v.live.as_mut() {
                 live.thinking_raw.push_str(&text);
                 let tail = live
                     .thinking_raw
@@ -268,19 +382,19 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 live.thinking_tail = tail.chars().rev().collect();
             }
         }
-        UiEvent::TextDelta(text) => push_text_delta(&mut s.rows, &mut s.live, text),
+        UiEvent::TextDelta(text) => push_text_delta(&mut v.rows, &mut v.live, text),
         UiEvent::ToolCallStart { id, name, title } => {
             // A late announce can repeat a pending call. Upsert by id.
-            let known = s
+            let known = v
                 .rows
                 .iter()
                 .any(|row| matches!(row, Row::Tool(tool) if tool.id == id));
             if !known {
-                if let Some(mut live) = s.live.take() {
-                    finish_live_text(s, std::mem::take(&mut live));
-                    s.live = Some(live);
+                if let Some(mut live) = v.live.take() {
+                    finish_live_text(v, std::mem::take(&mut live));
+                    v.live = Some(live);
                 }
-                s.rows.push(Row::Tool(ToolRow {
+                v.rows.push(Row::Tool(ToolRow {
                     id: id.clone(),
                     name: if name.trim().is_empty() {
                         "tool".to_owned()
@@ -294,7 +408,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                     error: false,
                     running: true,
                 }));
-            } else if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            } else if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 // The permission subject carries no name. Keep the name
                 // the call's own pending update supplied.
                 if name != "tool" && !name.trim().is_empty() {
@@ -305,12 +419,12 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 }
                 tool.running = true;
             }
-            if let Some(live) = s.live.as_mut() {
+            if let Some(live) = v.live.as_mut() {
                 live.phase = LivePhase::Running;
             }
         }
         UiEvent::ToolCallName { id, name, title } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 if !name.trim().is_empty() {
                     tool.name = name;
                 }
@@ -320,12 +434,12 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             }
         }
         UiEvent::ToolCallArgsDelta { id, delta } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 tool.args.push_str(&delta);
             }
         }
         UiEvent::ToolOutputDelta { id, chunk } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 tool.output.push_str(&chunk);
                 // The running tail stays bounded.
                 if tool.output.lines().count() > 60 {
@@ -345,7 +459,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             is_error,
             code,
         } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
+            if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 tool.output = content;
                 tool.error = is_error;
                 tool.exit = code;
@@ -353,7 +467,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             }
         }
         UiEvent::Usage(usage) => {
-            s.last_usage = Some(usage);
+            v.last_usage = Some(usage);
         }
         UiEvent::RetryWait {
             error,
@@ -361,7 +475,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             attempt,
             total,
         } => {
-            if let Some(live) = s.live.as_mut() {
+            if let Some(live) = v.live.as_mut() {
                 live.phase = LivePhase::Retrying {
                     error,
                     attempt,
@@ -371,24 +485,103 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             }
         }
         UiEvent::StepEnd { usage } => {
-            s.last_usage = Some(usage);
-            if let Some(mut live) = s.live.take() {
-                finish_live_text(s, std::mem::take(&mut live));
+            v.last_usage = Some(usage);
+            if let Some(mut live) = v.live.take() {
+                finish_live_text(v, std::mem::take(&mut live));
                 live.phase = LivePhase::Thinking;
-                s.live = Some(live);
+                v.live = Some(live);
             }
         }
-        UiEvent::TurnDone { ok, error, cost } => finish_turn(s, ok, error, cost, false),
+        UiEvent::TurnDone { ok, error, cost } => finish_turn(v, ok, error, cost, false),
         UiEvent::AutomaticTurnDone { ok, error, cost } => {
-            finish_turn(s, ok, error, cost, true);
+            finish_turn(v, ok, error, cost, true);
         }
-        UiEvent::BackendGeneration(generation) => {
-            s.backend_generation = generation;
-        }
-        UiEvent::ScopedBackendEvent(generation, event) => {
-            if generation == s.backend_generation {
-                apply_event_with_options(s, *event, preserve_catalog);
+        UiEvent::ModelChanged(qualified) => {
+            let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
+            if let Some(backend) = v.backend.as_mut() {
+                set_qualified_model(backend, &qualified);
             }
+        }
+        UiEvent::ThinkingChanged(thinking) => {
+            v.thinking = thinking;
+        }
+        UiEvent::BackendReady(info) => {
+            v.backend = Some(info);
+        }
+        UiEvent::LiveActivity(activity) => {
+            v.activity = activity;
+        }
+        UiEvent::Automatic(text) => {
+            if let Some(live) = v.live.as_mut() {
+                let pending = std::mem::take(&mut live.text);
+                if !pending.trim().is_empty() {
+                    v.rows.push(Row::Assistant {
+                        text: pending,
+                        streaming: false,
+                    });
+                }
+            }
+            v.rows.push(Row::Automatic(text));
+        }
+        UiEvent::Notice(text, kind) => {
+            v.rows.push(Row::Meta(match kind {
+                NoticeKind::Error => format!("error · {text}"),
+                NoticeKind::Info => text,
+            }));
+        }
+        UiEvent::SessionLoaded {
+            rows,
+            checkpoint,
+            cost,
+            usage,
+            model,
+            thinking,
+            workspace,
+        } => {
+            if let Some(workspace) = workspace {
+                v.workspace = workspace;
+            }
+            v.rows = rows;
+            v.activity = state::LiveActivity::default();
+            v.live = None;
+            v.running = false;
+            v.awaiting_turn = false;
+            v.queued.clear();
+            v.cancel = None;
+            v.cost = cost;
+            v.last_usage = usage;
+            v.checkpoint = checkpoint;
+            v.thinking = thinking;
+            if let Some(model) = model
+                && let Some(backend) = v.backend.as_mut()
+            {
+                backend.model = Some(model);
+            }
+        }
+        UiEvent::BackendFailed(err) => {
+            v.running = false;
+            v.awaiting_turn = false;
+            v.queued.clear();
+            v.cancel = None;
+            if let Some(live) = v.live.take() {
+                finish_live_text(v, live);
+            }
+            v.rows.push(Row::Meta(format!("error · {err}")));
+            v.activity = state::LiveActivity::default();
+        }
+        _ => {}
+    }
+}
+
+/// Applies one event to the shown session and any window-wide state.
+fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bool) {
+    match event {
+        UiEvent::Booted(cfg) => {
+            let cfg = *cfg;
+            s.active.thinking = cfg.profile().thinking_effort();
+            s.workspace_home = Some(cfg.home.home.clone());
+            s.cfg = cfg;
+            s.provider_allowances.clear();
         }
         UiEvent::Catalog(rows) => {
             s.catalog = CatalogState::Ready(rows);
@@ -431,6 +624,9 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 crate::config::model_scope(s.prefs.active_environment.as_deref()),
                 qualified.clone(),
             );
+            if let Some(backend) = s.active.backend.as_mut() {
+                set_qualified_model(backend, &qualified);
+            }
             if let Some(backend) = s.backend.as_mut() {
                 set_qualified_model(backend, &qualified);
             }
@@ -440,41 +636,16 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 }
             }
         }
-        UiEvent::ThinkingChanged(thinking) => {
-            s.thinking = thinking;
-        }
-        UiEvent::LiveActivity(activity) => {
-            s.activity = activity;
-        }
-        UiEvent::Automatic(text) => {
-            if let Some(live) = s.live.as_mut() {
-                let pending = std::mem::take(&mut live.text);
-                if !pending.trim().is_empty() {
-                    s.rows.push(Row::Assistant {
-                        text: pending,
-                        streaming: false,
-                    });
-                }
-            }
-            s.rows.push(Row::Automatic(text));
-        }
         UiEvent::Notice(text, kind) => {
             s.notices.push(Notice {
                 text: text.clone(),
                 kind: kind.clone(),
             });
-            s.rows.push(Row::Meta(match kind {
+            s.active.rows.push(Row::Meta(match kind {
                 NoticeKind::Error => format!("error · {text}"),
                 NoticeKind::Info => text,
             }));
             s.notices.truncate(8);
-        }
-        UiEvent::Booted(cfg) => {
-            let cfg = *cfg;
-            s.provider_allowances.clear();
-            s.thinking = cfg.profile().thinking_effort();
-            s.workspace_home = Some(cfg.home.home.clone());
-            s.cfg = cfg;
         }
         UiEvent::EnvironmentsChanged(environments) => {
             s.prefs.environments = environments;
@@ -491,23 +662,20 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             s.workspace_home =
                 workspace_home.or_else(|| active.is_none().then(|| s.cfg.home.home.clone()));
             s.prefs.active_environment = active;
-            s.cfg.workspace = workspace;
+            s.cfg.workspace = workspace.clone();
             s.provider_rows = None;
             s.provider_allowances.clear();
             // The old connection's transcript must not remain visible under
             // the new workspace while its replacement is being resolved.
             s.backend = None;
-            s.rows.clear();
-            s.live = None;
-            s.activity = state::LiveActivity::default();
-            s.running = false;
-            s.awaiting_turn = false;
-            s.queued.clear();
-            s.cancel = None;
-            s.cost = 0.0;
-            s.last_usage = None;
-            s.context_window = None;
-            s.checkpoint = None;
+            s.active = SessionView {
+                workspace,
+                thinking: s.cfg.profile().thinking_effort(),
+                ..SessionView::default()
+            };
+            s.open_sessions.clear();
+            s.active_session = None;
+            s.multi_session = false;
             s.sessions.clear();
             s.loading_session = false;
             s.notices.clear();
@@ -530,6 +698,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 Some(current) => current.kind != info.kind || current.instance != info.instance,
                 None => true,
             };
+            s.active.backend = Some(info.clone());
             s.backend = Some(info);
             // A catalog the user is looking at keeps its rows; the
             // next open or refresh re-fetches against the new instance.
@@ -540,19 +709,22 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
         }
         UiEvent::BackendFailed(err) => {
             s.backend = None;
-            if let Some(live) = s.live.take() {
-                finish_live_text(s, live);
+            if let Some(live) = s.active.live.take() {
+                finish_live_text(&mut s.active, live);
             }
-            s.running = false;
-            s.awaiting_turn = false;
-            s.queued.clear();
-            s.cancel = None;
+            s.active.running = false;
+            s.active.awaiting_turn = false;
+            s.active.queued.clear();
+            s.active.cancel = None;
             s.notices.push(Notice {
                 text: err.clone(),
                 kind: NoticeKind::Error,
             });
-            s.rows.push(Row::Meta(format!("error · {err}")));
-            s.activity = state::LiveActivity::default();
+            s.active.rows.push(Row::Meta(format!("error · {err}")));
+            s.active.activity = state::LiveActivity::default();
+            s.open_sessions.clear();
+            s.active_session = None;
+            s.multi_session = false;
         }
         UiEvent::SessionLoaded {
             rows,
@@ -563,26 +735,33 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             thinking,
             workspace,
         } => {
-            if let Some(workspace) = workspace {
-                s.cfg.workspace = workspace;
+            if let Some(workspace) = workspace.clone() {
+                s.cfg.workspace = workspace.clone();
+                s.active.workspace = workspace;
             }
-            stamp_active_workspace(s);
-            s.rows = rows;
-            s.activity = state::LiveActivity::default();
-            s.mcp.snapshot = None;
-            s.live = None;
-            s.running = false;
-            s.awaiting_turn = false;
-            s.queued.clear();
-            s.loading_session = false;
-            s.cost = cost;
-            s.last_usage = usage;
-            s.checkpoint = checkpoint;
-            s.thinking = thinking;
-            if let Some(model) = model
+            let model_for_backend = model.clone();
+            apply_view_event(
+                &mut s.active,
+                UiEvent::SessionLoaded {
+                    rows,
+                    checkpoint,
+                    cost,
+                    usage,
+                    model,
+                    thinking,
+                    workspace,
+                },
+            );
+            if let Some(model) = model_for_backend
                 && let Some(backend) = s.backend.as_mut()
             {
                 backend.model = Some(model);
+            }
+            s.loading_session = false;
+            if s.multi_session {
+                s.sync_session_rows();
+            } else {
+                stamp_active_workspace(s);
             }
         }
         UiEvent::Sessions(mut rows) => {
@@ -593,6 +772,130 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 }
             }
             s.sessions = rows;
+            if s.multi_session {
+                s.sync_session_rows();
+            }
+        }
+        UiEvent::BackendGeneration(generation) => {
+            s.backend_generation = generation;
+        }
+        UiEvent::SessionEvent { session, event } => {
+            apply_scoped_event(s, &session, *event, preserve_catalog);
+        }
+        UiEvent::ScopedBackendEvent(generation, event) => {
+            if generation == s.backend_generation {
+                apply_event_with_options(s, *event, preserve_catalog);
+            }
+        }
+        UiEvent::PromptSubmitted {
+            prompt,
+            sent,
+            defer,
+        } => {
+            submit_transcript(
+                &mut s.active.rows,
+                &mut s.active.awaiting_turn,
+                &mut s.active.queued,
+                prompt,
+                sent,
+                defer,
+            );
+        }
+        UiEvent::PromptsCancelled => s.active.queued.clear(),
+        UiEvent::TurnStart => begin_turn(&mut s.active, false),
+        UiEvent::Steered => steer_turn(&mut s.active),
+        UiEvent::AutomaticTurnStart => begin_turn(&mut s.active, true),
+        UiEvent::ResumedTurn { automatic: _, text } => {
+            resume_live_turn(
+                &mut s.active.rows,
+                &mut s.active.live,
+                &mut s.active.running,
+                &mut s.active.awaiting_turn,
+                text,
+            );
+        }
+        UiEvent::ThinkingChanged(thinking) => {
+            s.active.thinking = thinking;
+        }
+        UiEvent::LiveActivity(activity) => {
+            s.active.activity = activity;
+        }
+        UiEvent::Automatic(text) => {
+            apply_view_event(&mut s.active, UiEvent::Automatic(text));
+        }
+        UiEvent::PromptFailed { prompt, error } => {
+            apply_view_event(&mut s.active, UiEvent::PromptFailed { prompt, error });
+        }
+        UiEvent::StepStart { iteration } => {
+            apply_view_event(&mut s.active, UiEvent::StepStart { iteration });
+        }
+        UiEvent::ThinkingDelta(text) => {
+            apply_view_event(&mut s.active, UiEvent::ThinkingDelta(text));
+        }
+        UiEvent::TextDelta(text) => {
+            apply_view_event(&mut s.active, UiEvent::TextDelta(text));
+        }
+        UiEvent::ToolCallStart { id, name, title } => {
+            apply_view_event(&mut s.active, UiEvent::ToolCallStart { id, name, title });
+        }
+        UiEvent::ToolCallName { id, name, title } => {
+            apply_view_event(&mut s.active, UiEvent::ToolCallName { id, name, title });
+        }
+        UiEvent::ToolCallArgsDelta { id, delta } => {
+            apply_view_event(&mut s.active, UiEvent::ToolCallArgsDelta { id, delta });
+        }
+        UiEvent::ToolOutputDelta { id, chunk } => {
+            apply_view_event(&mut s.active, UiEvent::ToolOutputDelta { id, chunk });
+        }
+        UiEvent::ToolStatusNote { id, note } => {
+            apply_view_event(&mut s.active, UiEvent::ToolStatusNote { id, note });
+        }
+        UiEvent::ToolResult {
+            id,
+            content,
+            is_error,
+            code,
+        } => {
+            apply_view_event(
+                &mut s.active,
+                UiEvent::ToolResult {
+                    id,
+                    content,
+                    is_error,
+                    code,
+                },
+            );
+        }
+        UiEvent::Usage(usage) => {
+            apply_view_event(&mut s.active, UiEvent::Usage(usage));
+        }
+        UiEvent::RetryWait {
+            error,
+            delay_ms,
+            attempt,
+            total,
+        } => {
+            apply_view_event(
+                &mut s.active,
+                UiEvent::RetryWait {
+                    error,
+                    delay_ms,
+                    attempt,
+                    total,
+                },
+            );
+        }
+        UiEvent::StepEnd { usage } => {
+            apply_view_event(&mut s.active, UiEvent::StepEnd { usage });
+        }
+        UiEvent::TurnDone { ok, error, cost } => {
+            apply_view_event(&mut s.active, UiEvent::TurnDone { ok, error, cost });
+        }
+        UiEvent::AutomaticTurnDone { ok, error, cost } => {
+            apply_view_event(
+                &mut s.active,
+                UiEvent::AutomaticTurnDone { ok, error, cost },
+            );
         }
     }
 }
@@ -630,7 +933,7 @@ pub fn push_text_delta(rows: &mut Vec<Row>, live: &mut Option<LiveTurn>, text: S
 }
 
 /// Folds the live turn's streamed text into a settled assistant row.
-fn finish_live_text(s: &mut BackendState, live: LiveTurn) {
+fn finish_live_text(s: &mut SessionView, live: LiveTurn) {
     fold_live_text(&mut s.rows, live);
 }
 
@@ -850,6 +1153,194 @@ mod tests {
             state.rows.is_empty(),
             "a stale refusal leaked into the new transcript"
         );
+    }
+
+    #[test]
+    fn the_sidebar_lists_unsaved_open_sessions_and_marks_the_active_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        for session in ["old", "new"] {
+            apply_event(
+                &mut state,
+                UiEvent::SessionEvent {
+                    session: session.into(),
+                    event: Box::new(UiEvent::SessionLoaded {
+                        rows: if session == "old" {
+                            vec![Row::User {
+                                text: "first line\nsecond line".into(),
+                                images: Vec::new(),
+                            }]
+                        } else {
+                            Vec::new()
+                        },
+                        checkpoint: None,
+                        cost: 0.0,
+                        usage: None,
+                        model: None,
+                        thinking: rhema_core::request::ThinkingEffort::Medium,
+                        workspace: None,
+                    }),
+                },
+            );
+        }
+        let rows = state.sidebar_sessions();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path, std::path::PathBuf::from("new"));
+        assert!(rows[0].active);
+        assert_eq!(rows[0].title, "New session");
+        assert_eq!(rows[1].path, std::path::PathBuf::from("old"));
+        assert!(!rows[1].active);
+        assert_eq!(rows[1].title, "first line");
+    }
+
+    #[test]
+    fn concurrent_sessions_keep_streaming_while_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let loaded = |workspace: std::path::PathBuf, rows: Vec<Row>| UiEvent::SessionLoaded {
+            rows,
+            checkpoint: None,
+            cost: 0.0,
+            usage: None,
+            model: None,
+            thinking: rhema_core::request::ThinkingEffort::Medium,
+            workspace: Some(workspace),
+        };
+        let workspace_a = dir.path().join("a");
+        let workspace_b = dir.path().join("b");
+        let first_rows = vec![Row::User {
+            text: "first".into(),
+            images: Vec::new(),
+        }];
+
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "a".into(),
+                event: Box::new(loaded(workspace_a.clone(), first_rows)),
+            },
+        );
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "a".into(),
+                event: Box::new(UiEvent::TurnStart),
+            },
+        );
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "a".into(),
+                event: Box::new(UiEvent::TextDelta("half".into())),
+            },
+        );
+
+        // A new session takes the screen while a keeps its live turn.
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "b".into(),
+                event: Box::new(loaded(workspace_b.clone(), Vec::new())),
+            },
+        );
+        assert_eq!(state.active_session.as_deref(), Some("b"));
+        assert!(state.rows.is_empty());
+        assert!(!state.running);
+        assert_eq!(state.cfg.workspace, workspace_b);
+        let hidden_a = state.open_sessions.get("a").expect("a stays open");
+        assert!(hidden_a.running);
+        assert_eq!(
+            hidden_a.live.as_ref().map(|live| live.text.as_str()),
+            Some("half")
+        );
+
+        // Deltas from the hidden session land in its own view.
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "a".into(),
+                event: Box::new(UiEvent::TextDelta(" more".into())),
+            },
+        );
+        assert!(state.rows.is_empty());
+        let hidden_a = state.open_sessions.get("a").unwrap();
+        assert_eq!(
+            hidden_a.live.as_ref().map(|live| live.text.as_str()),
+            Some("half more")
+        );
+
+        // Switching back restores its transcript and live work.
+        assert!(state.switch_session("a"));
+        assert_eq!(state.active_session.as_deref(), Some("a"));
+        assert_eq!(state.cfg.workspace, workspace_a);
+        assert!(state.running);
+        assert_eq!(
+            state.live.as_ref().map(|live| live.text.as_str()),
+            Some("half more")
+        );
+        assert!(state.open_sessions.contains_key("b"));
+        assert!(!state.open_sessions.contains_key("a"));
+
+        // A hidden session's output does not touch the shown one.
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "b".into(),
+                event: Box::new(UiEvent::TextDelta("belongs to b".into())),
+            },
+        );
+        assert!(state.rows.len() == 1 && matches!(&state.rows[0], Row::User { .. }));
+        let hidden_b = state.open_sessions.get("b").unwrap();
+        assert!(matches!(
+            hidden_b.rows.as_slice(),
+            [Row::Assistant { text, .. }] if text == "belongs to b"
+        ));
+    }
+
+    #[test]
+    fn a_hidden_session_finishes_without_ending_the_shown_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        for session in ["a", "b"] {
+            apply_event(
+                &mut state,
+                UiEvent::SessionEvent {
+                    session: session.into(),
+                    event: Box::new(UiEvent::SessionLoaded {
+                        rows: Vec::new(),
+                        checkpoint: None,
+                        cost: 0.0,
+                        usage: None,
+                        model: None,
+                        thinking: rhema_core::request::ThinkingEffort::Medium,
+                        workspace: None,
+                    }),
+                },
+            );
+            apply_event(
+                &mut state,
+                UiEvent::SessionEvent {
+                    session: session.into(),
+                    event: Box::new(UiEvent::TurnStart),
+                },
+            );
+        }
+        assert!(state.switch_session("a"));
+        assert_eq!(state.active_session.as_deref(), Some("a"));
+
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "b".into(),
+                event: Box::new(UiEvent::TurnDone {
+                    ok: true,
+                    error: None,
+                    cost: 0.0,
+                }),
+            },
+        );
+        assert!(state.running, "the shown session still runs");
+        assert!(!state.open_sessions["b"].running);
     }
 
     #[test]

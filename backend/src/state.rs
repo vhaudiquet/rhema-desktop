@@ -299,8 +299,69 @@ pub struct McpUi {
     pub remove: Option<String>,
 }
 
+/// One open session's view. The active session's view is stored on
+/// [`BackendState::active`]; other open sessions stay in
+/// [`BackendState::open_sessions`] and keep reducing their events while
+/// the window shows another session.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionView {
+    #[serde(default)]
+    pub workspace: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub rows: Vec<Row>,
+    pub live: Option<LiveTurn>,
+    #[serde(default)]
+    pub activity: LiveActivity,
+    pub running: bool,
+    pub awaiting_turn: bool,
+    pub queued: Vec<QueuedPrompt>,
+    /// The desktop's local cancel flag. Not part of broker snapshots.
+    #[serde(skip)]
+    pub cancel: Option<Arc<AtomicBool>>,
+    pub thinking: ThinkingEffort,
+    pub cost: f64,
+    pub last_usage: Option<Usage>,
+    pub context_window: Option<u64>,
+    pub checkpoint: Option<PathBuf>,
+    /// The session's backend facts, restored when the viewer switches to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendInfo>,
+}
+
+impl Default for SessionView {
+    fn default() -> Self {
+        Self {
+            workspace: PathBuf::new(),
+            title: None,
+            rows: Vec::new(),
+            live: None,
+            activity: LiveActivity::default(),
+            running: false,
+            awaiting_turn: false,
+            queued: Vec::new(),
+            cancel: None,
+            thinking: ThinkingEffort::Default,
+            cost: 0.0,
+            last_usage: None,
+            context_window: None,
+            checkpoint: None,
+            backend: None,
+        }
+    }
+}
+
+impl SessionView {
+    /// Whether the foreground turn or an accepted prompt still owns the
+    /// composer. Queued prompts count even between two Running updates.
+    pub fn turn_pending(&self) -> bool {
+        self.running || self.awaiting_turn || !self.queued.is_empty()
+    }
+}
+
 /// State owned by the agent worker or headless broker. Desktop chrome,
 /// drafts, settings, and decoded image previews stay in each window.
+/// Session-scoped fields live on [`SessionView`], reached through `Deref`.
 pub struct BackendState {
     pub cfg: Cfg,
     /// The home that shortens the displayed workspace. A remote attachment
@@ -311,18 +372,15 @@ pub struct BackendState {
     pub catalog: CatalogState,
     pub mcp: McpUi,
     pub notices: Vec<Notice>,
-    pub rows: Vec<Row>,
-    pub live: Option<LiveTurn>,
-    pub activity: LiveActivity,
-    pub running: bool,
-    pub awaiting_turn: bool,
-    pub queued: Vec<QueuedPrompt>,
-    pub cancel: Option<Arc<AtomicBool>>,
-    pub thinking: ThinkingEffort,
-    pub cost: f64,
-    pub last_usage: Option<Usage>,
-    pub context_window: Option<u64>,
-    pub checkpoint: Option<PathBuf>,
+    /// The session the window is showing.
+    pub active: SessionView,
+    /// The active session's key, when the backend is session-multiplexed.
+    pub active_session: Option<String>,
+    /// Other open sessions, keyed like `SessionRow::path`, with their
+    /// live views. Hidden turns keep streaming here.
+    pub open_sessions: BTreeMap<String, SessionView>,
+    /// True once a scoped session event arrived from a multiplexed backend.
+    pub multi_session: bool,
     pub sessions: Vec<SessionRow>,
     pub loading_session: bool,
     /// Provider rows from the attached remote broker. None means the local
@@ -336,10 +394,29 @@ pub struct BackendState {
     pub environment_connecting: bool,
 }
 
+impl std::ops::Deref for BackendState {
+    type Target = SessionView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.active
+    }
+}
+
+impl std::ops::DerefMut for BackendState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.active
+    }
+}
+
 impl BackendState {
     pub fn new(cfg: Cfg, prefs: crate::config::Prefs) -> Self {
         let thinking = cfg.profile().thinking_effort();
         let workspace_home = Some(cfg.home.home.clone());
+        let active = SessionView {
+            workspace: cfg.workspace.clone(),
+            thinking,
+            ..SessionView::default()
+        };
         Self {
             cfg,
             workspace_home,
@@ -348,18 +425,10 @@ impl BackendState {
             catalog: CatalogState::Idle,
             mcp: McpUi::default(),
             notices: Vec::new(),
-            rows: Vec::new(),
-            live: None,
-            activity: LiveActivity::default(),
-            running: false,
-            awaiting_turn: false,
-            queued: Vec::new(),
-            cancel: None,
-            thinking,
-            cost: 0.0,
-            last_usage: None,
-            context_window: None,
-            checkpoint: None,
+            active,
+            active_session: None,
+            open_sessions: BTreeMap::new(),
+            multi_session: false,
             sessions: Vec::new(),
             loading_session: false,
             provider_rows: None,
@@ -367,6 +436,142 @@ impl BackendState {
             prefs,
             environment_connecting: false,
         }
+    }
+
+    /// Whether a session key is currently open (shown or hidden).
+    pub fn is_session_open(&self, id: &str) -> bool {
+        self.active_session.as_deref() == Some(id) || self.open_sessions.contains_key(id)
+    }
+
+    /// Whether an open session has a turn or queued prompt in flight.
+    pub fn session_busy(&self, id: &str) -> bool {
+        if self.active_session.as_deref() == Some(id) {
+            return self.active.turn_pending();
+        }
+        self.open_sessions
+            .get(id)
+            .is_some_and(SessionView::turn_pending)
+    }
+
+    /// Switches the shown session to another already-open one, keeping
+    /// the current session's view for later. Returns false when `id` is
+    /// not open or the backend is single-session.
+    pub fn switch_session(&mut self, id: &str) -> bool {
+        if !self.multi_session {
+            return false;
+        }
+        if self.active_session.as_deref() == Some(id) {
+            return true;
+        }
+        let Some(mut target) = self.open_sessions.remove(id) else {
+            return false;
+        };
+        if let Some(old_id) = self.active_session.take() {
+            let mut old = std::mem::take(&mut self.active);
+            if old.workspace.as_os_str().is_empty() {
+                old.workspace = self.cfg.workspace.clone();
+            }
+            self.open_sessions.insert(old_id, old);
+        } else {
+            self.active = SessionView::default();
+        }
+        self.active_session = Some(id.to_owned());
+        if target.workspace.as_os_str().is_empty() {
+            target.workspace = self.cfg.workspace.clone();
+        }
+        self.cfg.workspace = target.workspace.clone();
+        self.backend = target.backend.clone();
+        self.active = target;
+        self.mcp.snapshot = None;
+        self.mcp.loading = false;
+        self.mcp.error = None;
+        self.mcp.remove = None;
+        self.loading_session = false;
+        self.sync_catalog_selection();
+        self.sync_session_rows();
+        true
+    }
+
+    /// Updates `SessionRow::active` and open-session titles from the saved
+    /// list. Single-session backends keep the rows as the server sent them.
+    pub fn sync_session_rows(&mut self) {
+        if !self.multi_session {
+            return;
+        }
+        let active = self.active_session.clone();
+        for row in &mut self.sessions {
+            let key = row.path.to_string_lossy().into_owned();
+            if active.as_deref() == Some(key.as_str()) {
+                row.active = true;
+                self.active.title = Some(row.title.clone());
+            } else {
+                row.active = false;
+                if let Some(view) = self.open_sessions.get_mut(&key) {
+                    view.title = Some(row.title.clone());
+                }
+            }
+        }
+    }
+
+    /// Points the catalog's selected row at the active session's model.
+    pub fn sync_catalog_selection(&mut self) {
+        let Some(qualified) = self.model_qualified() else {
+            return;
+        };
+        if let CatalogState::Ready(rows) = &mut self.catalog {
+            for row in rows {
+                row.selected = row.qualified() == qualified;
+            }
+        }
+    }
+
+    /// The sidebar's session rows: the saved list plus any open session
+    /// the agent has not saved yet (a fresh conversation, or one whose
+    /// first turn is still running).
+    pub fn sidebar_sessions(&self) -> Vec<SessionRow> {
+        let mut rows = self.sessions.clone();
+        if !self.multi_session {
+            return rows;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_millis() as u64)
+            .unwrap_or(0);
+        let has_row = |rows: &[SessionRow], key: &str| {
+            rows.iter().any(|row| row.path.to_string_lossy() == key)
+        };
+        let mut extra = Vec::new();
+        let synthetic = |key: &str, view: &SessionView, saved_ms: u64| SessionRow {
+            path: PathBuf::from(key),
+            title: view
+                .title
+                .clone()
+                .or_else(|| {
+                    view.rows.iter().find_map(|row| match row {
+                        Row::User { text, .. } if !text.trim().is_empty() => {
+                            Some(text.lines().next().unwrap_or("").trim().to_owned())
+                        }
+                        _ => None,
+                    })
+                })
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| "New session".to_owned()),
+            saved_ms,
+            active: self.active_session.as_deref() == Some(key),
+            workspace: (!view.workspace.as_os_str().is_empty()).then(|| view.workspace.clone()),
+        };
+        if let Some(key) = self.active_session.as_deref()
+            && !has_row(&rows, key)
+        {
+            extra.push(synthetic(key, &self.active, now));
+        }
+        for (key, view) in self.open_sessions.iter().rev() {
+            if !has_row(&rows, key.as_str()) {
+                extra.push(synthetic(key.as_str(), view, now));
+            }
+        }
+        extra.append(&mut rows);
+        extra
     }
 }
 
@@ -395,6 +600,8 @@ impl BackendSnapshot {
             providers: Some(state.cfg.instance_rows()),
             provider_allowances: state.provider_allowances.clone(),
             restore_model: true,
+            active_session: state.active_session.clone(),
+            open_sessions: state.open_sessions.clone(),
         }
     }
 }
@@ -463,6 +670,12 @@ pub struct BackendSnapshot {
     /// Provider-only refreshes set this to false; old brokers default to true.
     #[serde(default = "default_restore_model")]
     pub restore_model: bool,
+    /// The session the snapshot's flat fields describe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_session: Option<String>,
+    /// Other open sessions carried for switching without a round trip.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub open_sessions: BTreeMap<String, SessionView>,
 }
 
 fn default_restore_model() -> bool {
@@ -487,7 +700,7 @@ impl BackendState {
     /// Whether the foreground turn or an accepted prompt still owns the
     /// composer. Queued prompts count even between two Running updates.
     pub fn turn_pending(&self) -> bool {
-        self.running || self.awaiting_turn || !self.queued.is_empty()
+        self.active.turn_pending()
     }
 
     /// Whether the agent and model take image blocks. Unknown model
@@ -557,6 +770,10 @@ pub enum Cmd {
         prompt: String,
         #[serde(with = "image_vec")]
         images: Vec<rhema_core::message::Image>,
+        /// The session the prompt targets. Older windows and brokers omit
+        /// it, and the connection falls back to its selected session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
         /// The published desktop generation. This fence never crosses the
         /// broker wire; remote brokers deserialize it as None.
         #[serde(skip)]
@@ -568,6 +785,9 @@ pub enum Cmd {
     Resume(PathBuf),
     /// Start a fresh conversation.
     NewSession,
+    /// Make a session the target of the session-wide commands that carry
+    /// no id of their own (Cancel, SetModel, FetchCatalog, Mcp, NewSession).
+    SelectSession(Option<String>),
     /// Switch the model (no restart, next turn).
     SetModel(String),
     /// Add a provider to the active environment's own rhema profile.
@@ -753,6 +973,13 @@ pub enum UiEvent {
     EnvironmentFailed {
         target: Option<String>,
         error: String,
+    },
+    /// An event belonging to one session. A multiplexed backend wraps
+    /// every live update, load, and session-local fact this way, so a
+    /// window can keep reducing hidden sessions while another is shown.
+    SessionEvent {
+        session: String,
+        event: Box<UiEvent>,
     },
     /// A session was loaded (resume or new): its rows and checkpoint.
     SessionLoaded {

@@ -251,6 +251,7 @@ fn title_button(
 // --- Sidebar -------------------------------------------------------------
 
 fn sidebar(s: &App, t: &Theme) -> El {
+    let sessions = s.sidebar_sessions();
     let mut list = col()
         .key("session-list")
         .w_full()
@@ -259,9 +260,9 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .px(space::S2);
-    for (group_index, group) in workspace_groups(&s.sessions).iter().enumerate() {
+    for (group_index, group) in workspace_groups(&sessions).iter().enumerate() {
         let workspace = group.workspace.as_deref();
-        let active_workspace = group.sessions.iter().any(|&index| s.sessions[index].active)
+        let active_workspace = group.sessions.iter().any(|&index| sessions[index].active)
             || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
         let mut block = col()
             .key(format!("workspace-group-{group_index}"))
@@ -274,11 +275,11 @@ fn sidebar(s: &App, t: &Theme) -> El {
                 active_workspace,
             ));
         for &index in &group.sessions {
-            block = block.child(session_row(s, t, index));
+            block = block.child(session_row(s, t, &sessions, index));
         }
         list = list.child(block);
     }
-    if s.sessions.is_empty() {
+    if sessions.is_empty() {
         list = list.child(
             text(if s.loading_session {
                 "Loading…"
@@ -387,10 +388,12 @@ fn workspace_header(t: &Theme, group_index: usize, label: &str, active: bool) ->
         )
 }
 
-fn session_row(s: &App, t: &Theme, index: usize) -> El {
-    let session = &s.sessions[index];
+fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index: usize) -> El {
+    let session = &sessions[index];
     let path = session.path.clone();
+    let key = session.path.to_string_lossy().into_owned();
     let active = session.active;
+    let running = s.session_busy(&key) || (active && s.turn_pending());
     let title = one_line(&session.title);
     let metadata = ago_text(session.saved_ms);
     let bg = if active {
@@ -409,7 +412,9 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
         .fill(bg)
         .hover(t.elevated)
         .on_press(move |s: &mut App| {
-            if !s.turn_pending() {
+            if s.multi_session && s.is_session_open(&key) {
+                crate::switch_to_open_session(s, &key);
+            } else if !s.loading_session {
                 s.loading_session = true;
                 s.cmds.send(crate::state::Cmd::Resume(path.clone())).ok();
             }
@@ -424,7 +429,15 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
                 } else {
                     t.text
                 }))
-                .child(text(metadata).font(mono_ui()).color(t.text3).truncate()),
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .children(
+                            running.then(|| text("Running").font(type_::LABEL).color(t.running)),
+                        )
+                        .child(text(metadata).font(mono_ui()).color(t.text3).truncate()),
+                ),
         )
 }
 
@@ -1384,6 +1397,7 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
         .send(crate::state::Cmd::Submit {
             prompt,
             images,
+            session: s.active_session.clone(),
             generation: Some(s.backend_generation),
         })
         .is_err()
@@ -1417,15 +1431,17 @@ pub(crate) fn hydrate_previews(s: &mut App) {
     let Some(cache) = s.images.as_ref() else {
         return;
     };
-    let row_images = s
-        .rows
-        .iter()
+    let views = std::iter::once(&s.active).chain(s.open_sessions.values());
+    let row_images = views
+        .clone()
+        .flat_map(|view| view.rows.iter())
         .filter_map(|row| match row {
             Row::User { images, .. } => Some(images),
             _ => None,
         })
         .flat_map(|images| images.iter());
-    let queued_images = s.queued.iter().flat_map(|queued| queued.sent.iter());
+    let queued_images =
+        views.flat_map(|view| view.queued.iter().flat_map(|queued| queued.sent.iter()));
     let missing = row_images
         .chain(queued_images)
         .filter(|image| !s.previews.contains_key(&image.b64))

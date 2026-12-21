@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -101,41 +101,81 @@ fn command_line() -> (PathBuf, Vec<String>) {
 /// The worker-side commands the handle forwards into the connection.
 enum Cmd {
     Submit {
+        session: String,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
     },
-    Cancel,
+    Cancel(String),
     Resume(String),
     NewSession,
-    SetModel(String),
-    Catalog,
+    SetModel {
+        session: Option<String>,
+        value: String,
+    },
+    Catalog {
+        session: Option<String>,
+    },
     List,
-    Mcp(crate::mcp::Command),
+    Mcp {
+        session: Option<String>,
+        command: crate::mcp::Command,
+    },
     /// An Idle closed a prompt on an agent without the steering extension.
-    PromptSettled,
+    PromptSettled(String),
     Shutdown,
 }
 
-/// The mutable half of the connection's state, behind the shared
-/// mutex: which session is live, its selects, and the replay buffer a
-/// resume fills.
+/// One open session's connection-side state. The window keeps the
+/// displayed transcript; the connection keeps the protocol facts an
+/// event needs to reduce into that session's view.
 #[derive(Default)]
-struct Core {
-    session_id: Option<String>,
-    /// The loaded session's directory. New sessions use this after a
-    /// resume, before falling back to the connection's original default.
-    current_workspace: Option<PathBuf>,
-    /// Every listed session's own directory, keyed by its opaque id.
-    session_workspaces: std::collections::HashMap<String, PathBuf>,
+struct SessionCore {
+    /// The session's directory, the workspace new sessions reuse.
+    workspace: Option<PathBuf>,
     /// The model select's current value, `instance/model`.
     model: Option<String>,
     /// The session's config selects; the picker reads the model one.
     options: Vec<SessionConfigOption>,
+    /// The last cost the agent reported, cumulative for the session.
+    cost: f64,
+    /// Whether Running opened a turn that Idle still needs to close.
+    turn_open: bool,
+    /// Whether that open turn came from a job or subagent notification.
+    turn_automatic: bool,
+    /// Accepted prompts that joined this Running/Idle pair by steering.
+    turn_steered: usize,
+    /// Accepted prompts not yet closed, including parked prompts.
+    accepted: usize,
+    /// Whether the last published live snapshot had rows to clear.
+    live_visible: bool,
+}
+
+impl SessionCore {
+    fn busy(&self) -> bool {
+        self.turn_open || self.accepted > 0
+    }
+}
+
+/// The mutable half of the connection's state, behind the shared
+/// mutex: the open sessions, the selected one, and the replay buffer a
+/// resume fills.
+#[derive(Default)]
+struct Core {
+    /// Every open session, keyed by the agent's session id.
+    sessions: std::collections::HashMap<String, SessionCore>,
+    /// The session-wide commands target when they carry no id of their
+    /// own. Switching sessions in the window updates this.
+    selected: Option<String>,
+    /// The selected session's directory. New sessions use this after a
+    /// resume, before falling back to the connection's original default.
+    current_workspace: Option<PathBuf>,
+    /// Every listed session's own directory, keyed by its opaque id.
+    session_workspaces: std::collections::HashMap<String, PathBuf>,
     /// Rows a `session/resume` replay accumulates, sent once the
     /// response lands (it carries the selects).
     replay: Option<Vec<Row>>,
     /// The session those buffered notifications belong to. Updates from
-    /// the previously displayed session are discarded during the swap.
+    /// other sessions keep flowing to their own views during the resume.
     replay_session: Option<String>,
     /// Protocol message id to replay row. Chunks with one id concatenate;
     /// different ids stay distinct even when their roles match.
@@ -145,14 +185,6 @@ struct Core {
     replay_tools: std::collections::HashMap<String, usize>,
     /// User prompts accepted in the replayed journal and not yet closed.
     replay_accepted: usize,
-    /// The last cost the agent reported, cumulative for the session.
-    cost: f64,
-    /// Whether Running opened a turn that Idle still needs to close.
-    turn_open: bool,
-    /// Whether that open turn came from a job or subagent notification.
-    turn_automatic: bool,
-    /// Accepted prompts that joined this Running/Idle pair by steering.
-    turn_steered: usize,
     /// The agent advertised session/status during initialize.
     status_supported: bool,
     /// The agent advertised image content in session/prompt.
@@ -160,11 +192,23 @@ struct Core {
     /// Negotiated Rhema extensions. Missing metadata leaves both false.
     steering_supported: bool,
     mcp_supported: bool,
-    /// Whether the last published live snapshot had rows to clear.
-    live_visible: bool,
     /// MCP requests are concurrent; only the newest response may render.
     mcp_next_id: u64,
     mcp_applied_id: u64,
+}
+
+impl Core {
+    fn replaying(&self, session: &str) -> bool {
+        self.replay.is_some() && self.replay_session.as_deref() == Some(session)
+    }
+
+    fn session_mut(&mut self, session: &str) -> &mut SessionCore {
+        self.sessions.entry(session.to_owned()).or_default()
+    }
+
+    fn any_busy(&self) -> bool {
+        self.sessions.values().any(SessionCore::busy)
+    }
 }
 
 /// Candidate connections buffer their events until the worker accepts
@@ -185,11 +229,9 @@ impl Default for Gate {
 
 /// Everything the handlers share: the UI feed and the mutable core.
 struct Shared {
-    /// Whether a turn is live, the Running/Idle pair's mirror. The
+    /// Whether any session has a live turn or accepted prompt. The
     /// worker reads it to gate the actions that refuse mid-turn.
     busy: Arc<AtomicBool>,
-    /// Accepted prompts not yet closed, including parked prompts.
-    accepted: AtomicUsize,
     /// Zero means an unscoped test or embedded-era connection.
     generation: u64,
     gate: Mutex<Gate>,
@@ -205,12 +247,16 @@ impl Shared {
         self.core.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The loaded session's directory, or the connection's default before
-    /// the first resume. New conversations stay in the current project.
+    /// The selected session's directory, or the connection's default
+    /// before any session has loaded. New conversations stay in the
+    /// project the window is looking at.
     fn workspace(&self) -> PathBuf {
         let core = self.core();
-        core.current_workspace
-            .clone()
+        core.selected
+            .as_ref()
+            .and_then(|id| core.sessions.get(id))
+            .and_then(|session| session.workspace.clone())
+            .or_else(|| core.current_workspace.clone())
             .unwrap_or_else(|| self.workspace.clone())
     }
 
@@ -230,6 +276,11 @@ impl Shared {
         }
     }
 
+    fn refresh_busy(&self) {
+        let busy = self.core().any_busy();
+        self.busy.store(busy, Ordering::Relaxed);
+    }
+
     fn emit(&self, event: UiEvent) {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if !gate.active {
@@ -238,6 +289,13 @@ impl Shared {
         }
         drop(gate);
         self.send(event);
+    }
+
+    fn emit_session(&self, session: &str, event: UiEvent) {
+        self.emit(UiEvent::SessionEvent {
+            session: session.to_owned(),
+            event: Box::new(event),
+        });
     }
 
     fn send(&self, event: UiEvent) {
@@ -273,12 +331,26 @@ impl Shared {
         gate.active = false;
         gate.pending.clear();
         drop(gate);
-        self.accepted.store(0, Ordering::Relaxed);
+        let mut core = self.core();
+        for session in core.sessions.values_mut() {
+            session.accepted = 0;
+            session.turn_open = false;
+            session.turn_automatic = false;
+            session.turn_steered = 0;
+        }
+        drop(core);
         self.busy.store(false, Ordering::Relaxed);
     }
 
     fn fail(&self, message: String) {
-        self.accepted.store(0, Ordering::Relaxed);
+        let mut core = self.core();
+        for session in core.sessions.values_mut() {
+            session.accepted = 0;
+            session.turn_open = false;
+            session.turn_automatic = false;
+            session.turn_steered = 0;
+        }
+        drop(core);
         self.busy.store(false, Ordering::Relaxed);
         self.emit(UiEvent::BackendFailed(message));
     }
@@ -368,42 +440,79 @@ impl Acp {
         session(&self.shared)
     }
 
-    /// Sends a prompt. A negotiated agent steers it into a running turn;
-    /// otherwise the connection parks it until Idle. The UI renders its
-    /// bubble below the live answer until its own Running update arrives.
+    /// Makes `session` the target of commands that carry no session id
+    /// of their own. Switching the shown session in the window calls it.
+    pub fn select_session(&self, session: Option<String>) {
+        self.shared.core().selected = session;
+    }
+
+    /// Sends a prompt to the selected session. A negotiated agent steers
+    /// it into a running turn; otherwise the connection parks it until
+    /// Idle. The UI renders its bubble below the live answer until its
+    /// own Running update arrives.
     pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
+        self.submit_in(None, prompt, images);
+    }
+
+    /// Sends a prompt to a named session, or the selected one when the
+    /// command did not carry an id. Other sessions' turns keep running.
+    pub fn submit_in(
+        &self,
+        session: Option<String>,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    ) {
+        let id = session.or_else(|| self.session_id()).unwrap_or_default();
         // Mark the turn before queuing it. The worker can otherwise
         // process a resume immediately after this call, before the
         // connection task handles the prompt and sees a Running update.
-        self.shared.accepted.fetch_add(1, Ordering::Relaxed);
-        self.busy.store(true, Ordering::Relaxed);
-        if self.cmds.send(Cmd::Submit { prompt, images }).is_err() {
-            self.shared.accepted.store(0, Ordering::Relaxed);
-            self.busy.store(false, Ordering::Relaxed);
+        {
+            let mut core = self.shared.core();
+            core.selected = Some(id.clone());
+            let session = core.session_mut(&id);
+            session.accepted += 1;
+        }
+        self.shared.refresh_busy();
+        if self
+            .cmds
+            .send(Cmd::Submit {
+                session: id.clone(),
+                prompt,
+                images,
+            })
+            .is_err()
+        {
+            {
+                let mut core = self.shared.core();
+                if let Some(session) = core.sessions.get_mut(&id) {
+                    session.accepted = 0;
+                }
+            }
+            self.shared.refresh_busy();
         }
     }
 
-    /// Cancels the running turn; prompts parked behind it are
-    /// dropped, the agent's queue discipline.
+    /// Cancels the selected session's running turn; its parked prompts
+    /// are dropped, the agent's queue discipline. Other sessions keep
+    /// running.
     pub fn cancel(&self) {
         // The UI drops every parked bubble on Cancel. Keep the old
         // chain's foreground and steered acceptances so its Idle cannot
         // consume a new prompt submitted after Cancel.
-        let (open, automatic, steered) = {
-            let core = self.shared.core();
-            (core.turn_open, core.turn_automatic, core.turn_steered)
-        };
-        let old_chain = open && !automatic;
-        self.shared.accepted.store(
-            if old_chain {
-                steered.saturating_add(1)
-            } else {
-                0
-            },
-            Ordering::Relaxed,
-        );
-        self.busy.store(open, Ordering::Relaxed);
-        let _ = self.cmds.send(Cmd::Cancel);
+        let id = self.session_id().unwrap_or_default();
+        {
+            let mut core = self.shared.core();
+            if let Some(session) = core.sessions.get_mut(&id) {
+                let old_chain = session.turn_open && !session.turn_automatic;
+                session.accepted = if old_chain {
+                    session.turn_steered.saturating_add(1)
+                } else {
+                    0
+                };
+            }
+        }
+        self.shared.refresh_busy();
+        let _ = self.cmds.send(Cmd::Cancel(id));
     }
 
     /// Loads a saved session, the id the sidebar listed. In ACP mode
@@ -412,26 +521,30 @@ impl Acp {
         let _ = self.cmds.send(Cmd::Resume(id));
     }
 
-    /// Starts a fresh conversation.
+    /// Starts a fresh conversation in the selected session's workspace.
     pub fn new_session(&self) {
         let _ = self.cmds.send(Cmd::NewSession);
     }
 
-    /// Switches the model with the picker's `instance/model` value. A
-    /// leading slash from older desktop rows is ignored.
+    /// Switches the selected session's model with the picker's
+    /// `instance/model` value. A leading slash from older desktop rows
+    /// is ignored.
     pub fn set_model(&self, qualified: String) {
         let value = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
-        let _ = self.cmds.send(Cmd::SetModel(value));
+        let session = self.session_id();
+        let _ = self.cmds.send(Cmd::SetModel { session, value });
     }
 
-    /// Reads or changes the live session's MCP settings.
+    /// Reads or changes the selected session's MCP settings.
     pub fn mcp(&self, command: crate::mcp::Command) {
-        let _ = self.cmds.send(Cmd::Mcp(command));
+        let session = self.session_id();
+        let _ = self.cmds.send(Cmd::Mcp { session, command });
     }
 
-    /// Re-emits the picker rows from the session's model select.
+    /// Re-emits the picker rows from the selected session's model select.
     pub fn catalog(&self) {
-        let _ = self.cmds.send(Cmd::Catalog);
+        let session = self.session_id();
+        let _ = self.cmds.send(Cmd::Catalog { session });
     }
 
     /// Ends the local attachment. The agent process shuts down with it.
@@ -510,7 +623,6 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
     let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
     let shared = Arc::new(Shared {
         busy: busy.clone(),
-        accepted: AtomicUsize::new(0),
         generation,
         gate: Mutex::new(Gate {
             active: false,
@@ -712,46 +824,55 @@ async fn handshake(
         emit_resumed_session(shared, resumed, Some(extensions.mcp));
         return Ok(());
     }
+    let workspace = shared.workspace();
     let session: NewSessionResponse = cx
-        .send_request(NewSessionRequest::new(shared.workspace()))
+        .send_request(NewSessionRequest::new(workspace.clone()))
         .block_task()
         .await
         .map_err(|err| format!("session/new: {err}"))?;
-    let loaded = {
+    let id = id_string(&session.session_id);
+    let (model, thinking) = {
         let mut core = shared.core();
-        core.session_id = Some(id_string(&session.session_id));
-        core.options = session.config_options;
-        core.model = model_value(&core.options);
-        core.cost = 0.0;
-        core.turn_open = false;
-        core.turn_automatic = false;
-        core.turn_steered = 0;
-        core.live_visible = false;
-        let checkpoint = core.session_id.clone().map(PathBuf::from);
-        let model = core.model.as_deref().and_then(bare_model);
-        let thinking = effort_from_options(&core.options);
-        (checkpoint, model, thinking)
+        let entry = core.session_mut(&id);
+        entry.workspace = Some(workspace.clone());
+        entry.options = session.config_options;
+        entry.model = model_value(&entry.options);
+        entry.cost = 0.0;
+        entry.turn_open = false;
+        entry.turn_automatic = false;
+        entry.turn_steered = 0;
+        entry.accepted = 0;
+        entry.live_visible = false;
+        let model = entry.model.as_deref().and_then(bare_model);
+        let thinking = effort_from_options(&entry.options);
+        core.selected = Some(id.clone());
+        core.current_workspace = Some(workspace.clone());
+        (model, thinking)
     };
+    shared.refresh_busy();
     // SessionLoaded precedes BackendReady, as it does for new and
     // resumed sessions. The UI can therefore accept its first prompt
     // only after the initial empty-session boundary has passed.
-    shared.emit(UiEvent::SessionLoaded {
-        rows: Vec::new(),
-        checkpoint: loaded.0,
-        cost: 0.0,
-        usage: None,
-        model: loaded.1,
-        thinking: loaded.2,
-        workspace: Some(shared.workspace()),
-    });
-    emit_backend(shared);
-    emit_catalog_rows(shared);
+    shared.emit_session(
+        &id,
+        UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: Some(PathBuf::from(&id)),
+            cost: 0.0,
+            usage: None,
+            model,
+            thinking,
+            workspace: Some(workspace),
+        },
+    );
+    emit_backend(shared, &id);
+    emit_catalog_rows(shared, Some(&id));
     shared.emit(UiEvent::McpSupport(extensions.mcp));
     let _ = shared.cmds.send(Cmd::List);
     Ok(())
 }
 
-/// The session's whole life: one command at a time, answers awaited,
+/// The connection's whole life: one command at a time, answers awaited,
 /// updates streamed in by the notification handler on other threads.
 /// Status polls run alongside the commands with their own deadline.
 async fn run_loop(
@@ -760,19 +881,35 @@ async fn run_loop(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<Cmd>,
 ) -> Result<(), AcpError> {
     let steering_supported = shared.core().steering_supported;
-    // Without the steering marker, a second request cannot be sent until
-    // the first turn's Idle. The UI already shows these prompts as queued.
-    let mut parked = std::collections::VecDeque::new();
-    let mut prompt_active = false;
+    // Without the steering marker, a second request for the same
+    // session cannot be sent until its turn's Idle. Other sessions have
+    // their own queues and keep running.
+    let mut parked: std::collections::HashMap<
+        String,
+        std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
+    > = std::collections::HashMap::new();
+    let mut prompt_active: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // A non-steering prompt request stays open until its response lands;
+    // the next parked prompt waits for both the response and the turn's
+    // Idle so requests never overlap on that session.
+    let mut prompt_request_open: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let (prompt_done_tx, mut prompt_done_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
     let mut status_ticks = tokio::time::interval(STATUS_POLL_INTERVAL);
     status_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut status_rx = None;
+    let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel::<StatusResult>();
+    let mut status_inflight: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {
         tokio::select! {
-            _ = status_ticks.tick(), if shared.core().status_supported && status_rx.is_none() => {
-                if let Some(session_id) = session(shared) {
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    status_rx = Some(rx);
+            _ = status_ticks.tick(), if shared.core().status_supported => {
+                let ids: Vec<String> = shared.core().sessions.keys().cloned().collect();
+                for session_id in ids {
+                    if status_inflight.contains(&session_id) {
+                        continue;
+                    }
+                    status_inflight.insert(session_id.clone());
+                    let tx = status_tx.clone();
                     let cx = cx.clone();
                     let shared = shared.clone();
                     tokio::spawn(async move {
@@ -781,10 +918,29 @@ async fn run_loop(
                     });
                 }
             }
-            result = next_status_result(&mut status_rx) => {
-                status_rx = None;
+            result = status_rx.recv() => {
                 if let Some(result) = result {
+                    status_inflight.remove(&result.session_id);
                     publish_status_result(shared, result);
+                }
+            }
+            outcome = prompt_done_rx.recv() => {
+                if let Some((session, accepted)) = outcome {
+                    prompt_request_open.remove(&session);
+                    if !steering_supported {
+                        if !accepted {
+                            prompt_active.remove(&session);
+                        }
+                        start_parked_prompt(
+                            cx,
+                            shared,
+                            &session,
+                            &mut parked,
+                            &mut prompt_active,
+                            &mut prompt_request_open,
+                            &prompt_done_tx,
+                        );
+                    }
                 }
             }
             cmd = rx.recv() => {
@@ -792,38 +948,71 @@ async fn run_loop(
                     break;
                 };
                 match cmd {
-                    Cmd::Submit { prompt, images } => {
+                    Cmd::Submit { session, prompt, images } => {
+                        let turn_open = shared
+                            .core()
+                            .sessions
+                            .get(&session)
+                            .is_some_and(|entry| entry.turn_open);
                         let park = !steering_supported
-                            && (prompt_active || !parked.is_empty() || shared.core().turn_open);
+                            && (prompt_active.contains(&session)
+                                || parked.get(&session).is_some_and(|queue| !queue.is_empty())
+                                || turn_open);
                         if park {
-                            parked.push_back((prompt, images));
+                            parked
+                                .entry(session)
+                                .or_default()
+                                .push_back((prompt, images));
                         } else {
-                            prompt_active = !steering_supported;
-                            let accepted = prompt_request(cx, shared, prompt, images).await;
-                            if !steering_supported && !accepted {
-                                prompt_active = false;
-                                drain_parked_prompts(cx, shared, &mut parked, &mut prompt_active).await;
+                            if !steering_supported {
+                                prompt_active.insert(session.clone());
+                                prompt_request_open.insert(session.clone());
                             }
+                            spawn_prompt(
+                                cx,
+                                shared,
+                                session,
+                                prompt,
+                                images,
+                                &prompt_done_tx,
+                            );
                         }
                     }
-                    Cmd::PromptSettled => {
+                    Cmd::PromptSettled(session) => {
                         if !steering_supported {
-                            prompt_active = false;
-                            drain_parked_prompts(cx, shared, &mut parked, &mut prompt_active).await;
+                            prompt_active.remove(&session);
+                            start_parked_prompt(
+                                cx,
+                                shared,
+                                &session,
+                                &mut parked,
+                                &mut prompt_active,
+                                &mut prompt_request_open,
+                                &prompt_done_tx,
+                            );
                         }
                     }
-                    Cmd::Cancel => {
-                        parked.clear();
-                        if let Some(session_id) = session(shared) {
-                            let _ = cx.send_notification(CancelSessionNotification::new(session_id));
+                    Cmd::Cancel(session) => {
+                        let target = if session.is_empty() {
+                            shared.core().selected.clone().unwrap_or_default()
+                        } else {
+                            session
+                        };
+                        if !target.is_empty() {
+                            parked.remove(&target);
+                            if shared.core().sessions.contains_key(&target) {
+                                let _ = cx.send_notification(CancelSessionNotification::new(target));
+                            }
                         }
                     }
                     Cmd::Resume(id) => resume_session(cx, shared, id).await,
                     Cmd::NewSession => fresh_session(cx, shared).await,
-                    Cmd::SetModel(value) => switch_model(cx, shared, value).await,
-                    Cmd::Catalog => emit_catalog_rows(shared),
+                    Cmd::SetModel { session, value } => {
+                        switch_model(cx, shared, session, value).await;
+                    }
+                    Cmd::Catalog { session } => emit_catalog_rows(shared, session.as_deref()),
                     Cmd::List => list_sessions(cx, shared).await,
-                    Cmd::Mcp(command) => {
+                    Cmd::Mcp { session, command } => {
                         // Probe and save can wait on an external MCP process.
                         // Keep Cancel, prompts, and session commands moving.
                         let request_id = {
@@ -834,7 +1023,7 @@ async fn run_loop(
                         let cx = cx.clone();
                         let shared = shared.clone();
                         tokio::spawn(async move {
-                            mcp_request(&cx, &shared, command, request_id).await;
+                            mcp_request(&cx, &shared, session, command, request_id).await;
                         });
                     }
                     Cmd::Shutdown => return Ok(()),
@@ -845,34 +1034,53 @@ async fn run_loop(
     Ok(())
 }
 
-/// Sends locally parked prompts in order. A refused prompt releases the
-/// next one; an accepted prompt stays active until its Idle arrives.
-async fn drain_parked_prompts(
+/// Runs one prompt request off the command loop, so session changes,
+/// cancellation, and other sessions' prompts are handled while a turn
+/// streams. The outcome comes back through `done`.
+fn spawn_prompt(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
-    shared: &Shared,
-    parked: &mut std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
-    prompt_active: &mut bool,
+    shared: &Arc<Shared>,
+    session: String,
+    prompt: String,
+    images: Vec<rhema_core::message::Image>,
+    done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
-    while !*prompt_active {
-        let Some((prompt, images)) = parked.pop_front() else {
-            break;
-        };
-        *prompt_active = true;
-        if prompt_request(cx, shared, prompt, images).await {
-            break;
-        }
-        *prompt_active = false;
-    }
+    let cx = cx.clone();
+    let shared = shared.clone();
+    let done = done.clone();
+    tokio::spawn(async move {
+        let accepted = prompt_request(&cx, &shared, &session, prompt, images).await;
+        let _ = done.send((session, accepted));
+    });
 }
 
-/// Waits for the one active status poll, or forever when none is active.
-async fn next_status_result(
-    rx: &mut Option<tokio::sync::oneshot::Receiver<StatusResult>>,
-) -> Option<StatusResult> {
-    match rx {
-        Some(rx) => rx.await.ok(),
-        None => std::future::pending().await,
+/// Starts the next parked prompt for a non-steering session when both the
+/// previous turn and its prompt response are finished. A failed prompt
+/// releases the queue via its completion outcome.
+fn start_parked_prompt(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Arc<Shared>,
+    session: &str,
+    parked: &mut std::collections::HashMap<
+        String,
+        std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
+    >,
+    prompt_active: &mut std::collections::HashSet<String>,
+    prompt_request_open: &mut std::collections::HashSet<String>,
+    done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
+) {
+    if prompt_active.contains(session) || prompt_request_open.contains(session) {
+        return;
     }
+    let next = parked
+        .get_mut(session)
+        .and_then(std::collections::VecDeque::pop_front);
+    let Some((prompt, images)) = next else {
+        return;
+    };
+    prompt_active.insert(session.to_owned());
+    prompt_request_open.insert(session.to_owned());
+    spawn_prompt(cx, shared, session.to_owned(), prompt, images, done);
 }
 
 /// The live-work extension carried by `session/status`. Versioned so a
@@ -954,16 +1162,19 @@ fn activity_from_meta(
 
 /// Publishes non-empty snapshots on every poll so their ages redraw.
 /// Empty snapshots emit only once, when they clear rows already shown.
-fn publish_activity(shared: &Shared, activity: LiveActivity) {
+fn publish_activity(shared: &Shared, session: &str, activity: LiveActivity) {
     let visible = !activity.is_empty();
     let emit = {
         let mut core = shared.core();
-        let emit = visible || core.live_visible;
-        core.live_visible = visible;
+        let Some(entry) = core.sessions.get_mut(session) else {
+            return;
+        };
+        let emit = visible || entry.live_visible;
+        entry.live_visible = visible;
         emit
     };
     if emit {
-        shared.emit(UiEvent::LiveActivity(activity));
+        shared.emit_session(session, UiEvent::LiveActivity(activity));
     }
 }
 
@@ -1011,14 +1222,13 @@ async fn status_request(
 fn publish_status_result(shared: &Shared, result: StatusResult) {
     let current = {
         let core = shared.core();
-        result.generation == shared.generation
-            && core.session_id.as_deref() == Some(result.session_id.as_str())
+        result.generation == shared.generation && core.sessions.contains_key(&result.session_id)
     };
     if current {
         if !result.supported {
             shared.core().status_supported = false;
         }
-        publish_activity(shared, result.activity);
+        publish_activity(shared, &result.session_id, result.activity);
     }
 }
 
@@ -1028,6 +1238,7 @@ fn publish_status_result(shared: &Shared, result: StatusResult) {
 async fn mcp_request(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
+    target: Option<String>,
     command: crate::mcp::Command,
     request_id: u64,
 ) {
@@ -1036,7 +1247,8 @@ async fn mcp_request(
         shared.emit(UiEvent::McpSupport(false));
         return;
     }
-    let Some(session_id) = session(shared) else {
+    let session_id = target.or_else(|| session(shared));
+    let Some(session_id) = session_id else {
         shared.emit(UiEvent::McpFailed {
             error: "no session is open".to_owned(),
             action,
@@ -1078,16 +1290,18 @@ async fn mcp_request(
 async fn prompt_request(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
+    session_id: &str,
     prompt: String,
     images: Vec<rhema_core::message::Image>,
 ) -> bool {
-    let Some(session_id) = session(shared) else {
-        prompt_failed(shared, prompt, "no session is open".to_owned());
+    if session_id.is_empty() || !shared.core().sessions.contains_key(session_id) {
+        prompt_failed(shared, session_id, prompt, "no session is open".to_owned());
         return false;
-    };
+    }
     if !images.is_empty() && !shared.core().images_supported {
         prompt_failed(
             shared,
+            session_id,
             prompt,
             "the agent does not accept image prompts".to_owned(),
         );
@@ -1104,7 +1318,7 @@ async fn prompt_request(
         )));
     }
     match cx
-        .send_request(PromptRequest::new(session_id, blocks))
+        .send_request(PromptRequest::new(session_id.to_owned(), blocks))
         .block_task()
         .await
     {
@@ -1112,6 +1326,7 @@ async fn prompt_request(
         Err(err) => {
             prompt_failed(
                 shared,
+                session_id,
                 prompt,
                 format!("the agent refused the prompt: {err}"),
             );
@@ -1121,25 +1336,28 @@ async fn prompt_request(
 }
 
 /// Releases one acceptance and removes its bubble after a refusal.
-fn prompt_failed(shared: &Shared, prompt: String, error: String) {
-    let running = shared.core().turn_open;
-    let remaining = shared
-        .accepted
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-            Some(count.saturating_sub(1))
-        })
-        .map_or(0, |count| count.saturating_sub(1));
-    shared
-        .busy
-        .store(running || remaining > 0, Ordering::Relaxed);
-    shared.emit(UiEvent::PromptFailed { prompt, error });
+fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) {
+    {
+        let mut core = shared.core();
+        if let Some(entry) = core.sessions.get_mut(session) {
+            entry.accepted = entry.accepted.saturating_sub(1);
+        }
+    }
+    shared.refresh_busy();
+    let event = UiEvent::PromptFailed { prompt, error };
+    if session.is_empty() {
+        shared.emit(event);
+    } else {
+        shared.emit_session(session, event);
+    }
 }
 
-/// Starts a fresh conversation; the old session stays in the agent's
-/// store and lists in the sidebar.
+/// Starts a fresh conversation; the old session stays open and keeps
+/// running in the agent, and lists in the sidebar like any saved one.
 async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
+    let workspace = shared.workspace();
     let session: NewSessionResponse = match cx
-        .send_request(NewSessionRequest::new(shared.workspace()))
+        .send_request(NewSessionRequest::new(workspace.clone()))
         .block_task()
         .await
     {
@@ -1152,33 +1370,47 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
             return;
         }
     };
-    {
+    let id = id_string(&session.session_id);
+    let (model, thinking) = {
         let mut core = shared.core();
-        core.session_id = Some(id_string(&session.session_id));
-        core.options = session.config_options;
-        core.model = model_value(&core.options);
-        core.cost = 0.0;
         core.replay = None;
         core.replay_messages.clear();
         core.replay_tools.clear();
         core.replay_session = None;
-        core.turn_open = false;
-        core.turn_automatic = false;
-        core.turn_steered = 0;
-        core.live_visible = false;
-        core.mcp_applied_id = core.mcp_next_id;
-    }
-    shared.emit(UiEvent::SessionLoaded {
-        rows: Vec::new(),
-        checkpoint: session_path(shared),
-        cost: 0.0,
-        usage: None,
-        model: model_bare(shared),
-        thinking: effort_of(shared),
-        workspace: Some(shared.workspace()),
-    });
-    emit_backend(shared);
-    emit_catalog_rows(shared);
+        core.replay_accepted = 0;
+        let mcp_applied_id = core.mcp_next_id;
+        let entry = core.session_mut(&id);
+        entry.workspace = Some(workspace.clone());
+        entry.options = session.config_options;
+        entry.model = model_value(&entry.options);
+        entry.cost = 0.0;
+        entry.turn_open = false;
+        entry.turn_automatic = false;
+        entry.turn_steered = 0;
+        entry.accepted = 0;
+        entry.live_visible = false;
+        let model = entry.model.as_deref().and_then(bare_model);
+        let thinking = effort_from_options(&entry.options);
+        core.selected = Some(id.clone());
+        core.current_workspace = Some(workspace.clone());
+        core.mcp_applied_id = mcp_applied_id;
+        (model, thinking)
+    };
+    shared.refresh_busy();
+    shared.emit_session(
+        &id,
+        UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: Some(PathBuf::from(&id)),
+            cost: 0.0,
+            usage: None,
+            model,
+            thinking,
+            workspace: Some(workspace),
+        },
+    );
+    emit_backend(shared, &id);
+    emit_catalog_rows(shared, Some(&id));
     let _ = shared.cmds.send(Cmd::List);
 }
 
@@ -1189,33 +1421,38 @@ struct ResumedSession {
     cost: f64,
     running: bool,
     automatic: bool,
-    accepted: usize,
     resume_text: Option<String>,
 }
 
 /// Performs the resume request and installs its response in the shared core.
 /// The caller decides whether a failure is a handshake error or a notice on
-/// an already-running connection.
+/// an already-running connection. Other open sessions are untouched.
 async fn resume_session_request(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
     id: String,
 ) -> std::result::Result<ResumedSession, String> {
     let workspace = resume_workspace(cx, shared, &id).await?;
-    {
+    let previous = {
         let mut core = shared.core();
+        if core.sessions.get(&id).is_some_and(SessionCore::busy) {
+            return Err("that session already has a running turn".to_owned());
+        }
+        let previous = core.sessions.remove(&id);
         core.replay = Some(Vec::new());
         core.replay_messages.clear();
         core.replay_tools.clear();
         core.replay_accepted = 0;
         core.replay_session = Some(id.clone());
-        core.cost = 0.0;
-        core.turn_open = false;
-        core.turn_automatic = false;
-        core.turn_steered = 0;
-    }
-    shared.accepted.store(0, Ordering::Relaxed);
-    shared.busy.store(false, Ordering::Relaxed);
+        core.sessions.insert(
+            id.clone(),
+            SessionCore {
+                workspace: Some(workspace.clone()),
+                ..SessionCore::default()
+            },
+        );
+        previous
+    };
     let response: Result<ResumeSessionResponse, _> = cx
         .send_request(ResumeSessionRequest::new(id.as_str(), workspace.clone()))
         .block_task()
@@ -1228,30 +1465,45 @@ async fn resume_session_request(
             core.replay_messages.clear();
             core.replay_tools.clear();
             core.replay_session = None;
+            core.replay_accepted = 0;
+            core.sessions.remove(&id);
+            if let Some(previous) = previous {
+                core.sessions.insert(id, previous);
+            }
             drop(core);
+            shared.refresh_busy();
             return Err(err.to_string());
         }
     };
-    shared.set_workspace(workspace);
-    let (rows, cost, running, automatic, accepted) = {
+    shared.set_workspace(workspace.clone());
+    let (rows, cost, running, automatic, _accepted) = {
         let mut core = shared.core();
         let rows = core.replay.take().unwrap_or_default();
         core.replay_messages.clear();
         core.replay_tools.clear();
         core.replay_session = None;
-        core.session_id = Some(id.clone());
-        core.options = response.config_options;
-        core.model = model_value(&core.options);
-        core.live_visible = false;
-        core.mcp_applied_id = core.mcp_next_id;
-        (
+        let accepted = core.replay_accepted;
+        core.replay_accepted = 0;
+        core.selected = Some(id.clone());
+        core.current_workspace = Some(workspace.clone());
+        let mcp_applied_id = core.mcp_next_id;
+        let entry = core.session_mut(&id);
+        entry.workspace = Some(workspace);
+        entry.options = response.config_options;
+        entry.model = model_value(&entry.options);
+        entry.live_visible = false;
+        entry.accepted = accepted;
+        let values = (
             rows,
-            core.cost,
-            core.turn_open,
-            core.turn_automatic,
-            core.replay_accepted,
-        )
+            entry.cost,
+            entry.turn_open,
+            entry.turn_automatic,
+            accepted,
+        );
+        core.mcp_applied_id = mcp_applied_id;
+        values
     };
+    shared.refresh_busy();
     let resume_text = if running {
         match rows.last() {
             Some(Row::Assistant { text, .. }) => Some(text.clone()),
@@ -1266,7 +1518,6 @@ async fn resume_session_request(
         cost,
         running,
         automatic,
-        accepted,
         resume_text,
     })
 }
@@ -1277,30 +1528,33 @@ async fn resume_session_request(
 fn emit_resumed_session(shared: &Shared, resumed: ResumedSession, mcp_supported: Option<bool>) {
     let model = model_bare(shared);
     let thinking = effort_of(shared);
-    shared.emit(UiEvent::SessionLoaded {
-        rows: resumed.rows,
-        checkpoint: Some(PathBuf::from(&resumed.id)),
-        cost: resumed.cost,
-        usage: None,
-        model,
-        thinking,
-        workspace: Some(shared.workspace()),
-    });
-    shared.accepted.store(resumed.accepted, Ordering::Relaxed);
-    shared
-        .busy
-        .store(resumed.running || resumed.accepted > 0, Ordering::Relaxed);
+    shared.emit_session(
+        &resumed.id,
+        UiEvent::SessionLoaded {
+            rows: resumed.rows,
+            checkpoint: Some(PathBuf::from(&resumed.id)),
+            cost: resumed.cost,
+            usage: None,
+            model,
+            thinking,
+            workspace: Some(shared.workspace()),
+        },
+    );
+    shared.refresh_busy();
     if resumed.running {
         // SessionLoaded clears the old spinner. Reopen the current turn only
         // after that boundary, carrying any partial answer into the live row
         // so the next delta continues the same message.
-        shared.emit(UiEvent::ResumedTurn {
-            automatic: resumed.automatic,
-            text: resumed.resume_text,
-        });
+        shared.emit_session(
+            &resumed.id,
+            UiEvent::ResumedTurn {
+                automatic: resumed.automatic,
+                text: resumed.resume_text,
+            },
+        );
     }
-    emit_backend(shared);
-    emit_catalog_rows(shared);
+    emit_backend(shared, &resumed.id);
+    emit_catalog_rows(shared, Some(&resumed.id));
     if let Some(supported) = mcp_supported {
         shared.emit(UiEvent::McpSupport(supported));
     }
@@ -1309,7 +1563,7 @@ fn emit_resumed_session(shared: &Shared, resumed: ResumedSession, mcp_supported:
 
 /// Loads a saved session: the agent replays its history as updates
 /// (buffered in [`Core::replay`]) before the response lands, and the
-/// response carries the session's selects.
+/// response carries the session's selects. Other sessions keep running.
 async fn resume_session(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
@@ -1328,19 +1582,20 @@ async fn resume_session(
     }
 }
 
-/// Switches the model through the session's config select; the
+/// Switches the target session's model through its config select; the
 /// response's selects refresh the picker's facts.
 async fn switch_model(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
+    target: Option<String>,
     value: String,
 ) {
-    let Some(session_id) = session(shared) else {
+    let Some(session_id) = target.or_else(|| session(shared)) else {
         return;
     };
     let response: Result<SetSessionConfigOptionResponse, _> = cx
         .send_request(SetSessionConfigOptionRequest::new(
-            session_id,
+            session_id.clone(),
             SessionConfigId::new("model"),
             SessionConfigOptionValue::Id {
                 value: SessionConfigValueId::new(value.clone()),
@@ -1352,23 +1607,24 @@ async fn switch_model(
         Ok(response) => {
             let (current, thinking) = {
                 let mut core = shared.core();
-                core.options = response.config_options;
+                let entry = core.session_mut(&session_id);
+                entry.options = response.config_options;
                 // The agent can canonicalize a legacy kind/model request to
                 // instance/model. Its returned select is authoritative.
-                core.model = model_value(&core.options);
-                (core.model.clone(), effort_from_options(&core.options))
+                entry.model = model_value(&entry.options);
+                (entry.model.clone(), effort_from_options(&entry.options))
             };
-            shared.emit(UiEvent::ThinkingChanged(thinking));
+            shared.emit_session(&session_id, UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
-                shared.emit(UiEvent::ModelChanged(current));
+                shared.emit_session(&session_id, UiEvent::ModelChanged(current));
             }
-            emit_backend(shared);
-            emit_catalog_rows(shared);
+            emit_backend(shared, &session_id);
+            emit_catalog_rows(shared, Some(&session_id));
         }
-        Err(err) => shared.emit(UiEvent::Notice(
-            format!("the model switch failed: {err}"),
-            NoticeKind::Error,
-        )),
+        Err(err) => shared.emit_session(
+            &session_id,
+            UiEvent::Notice(format!("the model switch failed: {err}"), NoticeKind::Error),
+        ),
     }
 }
 
@@ -1457,64 +1713,75 @@ async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
 /// The picker's rows, read from the session's model select: the value
 /// is `instance/model`, the name the model's display name, the
 /// description the facts line the TUI's picker shows.
-fn emit_catalog_rows(shared: &Shared) {
-    let core = shared.core();
-    let Some(current) = core.model.clone() else {
-        shared.emit(UiEvent::CatalogFailed(
-            "the agent exposes no model select".to_owned(),
-        ));
-        return;
-    };
-    let options = match select_of(&core.options, "model") {
-        Some(select) => select,
-        None => {
-            shared.emit(UiEvent::CatalogFailed(
-                "the agent exposes no model select".to_owned(),
-            ));
+fn emit_catalog_rows(shared: &Shared, target: Option<&str>) {
+    let id = target
+        .map(str::to_owned)
+        .or_else(|| session(shared))
+        .unwrap_or_default();
+    let result: Result<(Option<String>, Vec<ModelRow>), String> = {
+        let core = shared.core();
+        let Some(entry) = core.sessions.get(&id) else {
             return;
+        };
+        match entry.model.clone() {
+            Some(current) => match select_of(&entry.options, "model") {
+                Some(select) => {
+                    let rows = select_options(&select)
+                        .into_iter()
+                        .map(|option| {
+                            let (value, instance, card) = model_card(option);
+                            ModelRow {
+                                card,
+                                instance,
+                                selected: value == current,
+                            }
+                        })
+                        .collect();
+                    Ok((Some(current), rows))
+                }
+                None => Err("the agent exposes no model select".to_owned()),
+            },
+            None => Err("the agent exposes no model select".to_owned()),
         }
     };
-    let rows: Vec<ModelRow> = select_options(&options)
-        .into_iter()
-        .map(|option| {
-            let (value, instance, card) = model_card(option);
-            ModelRow {
-                card,
-                instance,
-                selected: value == current,
-            }
-        })
-        .collect();
-    drop(core);
-    shared.emit(UiEvent::Catalog(rows));
+    match result {
+        Ok((_, rows)) => shared.emit_session(&id, UiEvent::Catalog(rows)),
+        Err(message) => {
+            shared.emit_session(&id, UiEvent::CatalogFailed(message));
+        }
+    }
 }
 
 /// The backend chip's facts, off the session's selects.
-fn emit_backend(shared: &Shared) {
-    let core = shared.core();
-    let vision = if core.images_supported {
-        core.model.as_deref().and_then(|current| {
-            let select = select_of(&core.options, "model")?;
-            select_options(&select)
-                .into_iter()
-                .find(|option| option.value.0.as_ref() == current)
-                .and_then(|option| model_card(option).2.supports_vision)
-        })
-    } else {
-        Some(false)
+fn emit_backend(shared: &Shared, session: &str) {
+    let info = {
+        let core = shared.core();
+        let Some(entry) = core.sessions.get(session) else {
+            return;
+        };
+        let vision = if core.images_supported {
+            entry.model.as_deref().and_then(|current| {
+                let select = select_of(&entry.options, "model")?;
+                select_options(&select)
+                    .into_iter()
+                    .find(|option| option.value.0.as_ref() == current)
+                    .and_then(|option| model_card(option).2.supports_vision)
+            })
+        } else {
+            Some(false)
+        };
+        let (instance, model) = entry.model.as_deref().map_or((None, None), |value| {
+            let (instance, model) = model_parts(value);
+            (instance, Some(model))
+        });
+        crate::state::BackendInfo {
+            kind: "acp".to_owned(),
+            instance,
+            model,
+            vision,
+        }
     };
-    let (instance, model) = core.model.as_deref().map_or((None, None), |value| {
-        let (instance, model) = model_parts(value);
-        (instance, Some(model))
-    });
-    let info = crate::state::BackendInfo {
-        kind: "acp".to_owned(),
-        instance,
-        model,
-        vision,
-    };
-    drop(core);
-    shared.emit(UiEvent::BackendReady(info));
+    shared.emit_session(session, UiEvent::BackendReady(info));
 }
 
 /// Both flat and grouped model selects carry the same option rows.
@@ -1571,15 +1838,9 @@ fn model_card(option: SessionConfigSelectOption) -> (String, String, ModelCard) 
     (value, instance.unwrap_or_default(), card)
 }
 
-/// The live session id, cloned out.
+/// The selected session id, cloned out.
 fn session(shared: &Shared) -> Option<String> {
-    shared.core().session_id.clone()
-}
-
-/// The checkpoint path the UI tracks, the session id as an opaque
-/// "path".
-fn session_path(shared: &Shared) -> Option<PathBuf> {
-    session(shared).map(PathBuf::from)
+    shared.core().selected.clone()
 }
 
 /// The model select's current value, `instance/model`.
@@ -1591,7 +1852,8 @@ fn model_value(options: &[SessionConfigOption]) -> Option<String> {
 /// The model as the UI's backend chip spells it: the bare id.
 fn model_bare(shared: &Shared) -> Option<String> {
     let core = shared.core();
-    core.model.as_deref().and_then(bare_model)
+    let id = core.selected.as_ref()?;
+    core.sessions.get(id)?.model.as_deref().and_then(bare_model)
 }
 
 pub(crate) fn bare_model(value: &str) -> Option<String> {
@@ -1612,7 +1874,11 @@ pub(crate) fn model_parts(value: &str) -> (Option<String>, String) {
 
 /// The thinking select's current level, for the UI's effort chip.
 fn effort_of(shared: &Shared) -> ThinkingEffort {
-    effort_from_options(&shared.core().options)
+    let core = shared.core();
+    let Some(entry) = core.selected.as_ref().and_then(|id| core.sessions.get(id)) else {
+        return ThinkingEffort::Medium;
+    };
+    effort_from_options(&entry.options)
 }
 
 fn effort_from_options(options: &[SessionConfigOption]) -> ThinkingEffort {
@@ -1639,22 +1905,17 @@ fn id_string(id: &SessionId) -> String {
     id.0.as_ref().to_owned()
 }
 
-/// Whether an update belongs to the session the window is showing.
-/// During resume only the incoming session is accepted; at every other
-/// time only the active one is. This keeps a late chunk from an old turn
-/// out of the transcript the user just switched to.
-fn session_accepted(shared: &Shared, id: &SessionId) -> bool {
-    let core = shared.core();
-    let id = id_string(id);
-    match core.replay_session.as_deref() {
-        Some(replay) => id == replay,
-        None => core.session_id.as_deref() == Some(id.as_str()),
-    }
-}
-
+/// Routes a session's update to its own view. Unknown sessions and
+/// sessions no longer open are stale and ignored; a resume's replay is
+/// routed by the same id.
 fn on_session_update(shared: &Shared, id: &SessionId, update: SessionUpdate) {
-    if session_accepted(shared, id) {
-        on_update(shared, update);
+    let session = id_string(id);
+    let accepted = {
+        let core = shared.core();
+        core.replaying(&session) || core.sessions.contains_key(&session)
+    };
+    if accepted {
+        on_update(shared, &session, update);
     }
 }
 
@@ -1662,37 +1923,36 @@ fn on_session_update(shared: &Shared, id: &SessionId, update: SessionUpdate) {
 /// the embedded path's events. The desktop draws its own prompt bubbles,
 /// so the agent's `UserMessage` echo is ignored; the Running/Idle pair
 /// brackets the turn; a replay buffers into rows instead of streaming.
-fn on_update(shared: &Shared, update: SessionUpdate) {
+fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
     match update {
         SessionUpdate::UserMessageChunk(chunk) => {
-            if shared.core().replay.is_some() {
+            if shared.core().replaying(session) {
                 replay_chunk(shared, true, chunk);
             }
         }
         SessionUpdate::AgentMessageChunk(chunk) => {
-            if shared.core().replay.is_some() {
+            if shared.core().replaying(session) {
                 replay_chunk(shared, false, chunk);
             } else {
                 let text = text_of(&chunk);
                 if !text.is_empty() {
-                    shared.emit(UiEvent::TextDelta(text));
+                    shared.emit_session(session, UiEvent::TextDelta(text));
                 }
             }
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
             // History has no thinking to replay; live only.
-            if shared.core().replay.is_none() {
-                shared.emit(UiEvent::ThinkingDelta(text_of(&chunk)));
+            if !shared.core().replaying(session) {
+                shared.emit_session(session, UiEvent::ThinkingDelta(text_of(&chunk)));
             }
         }
-        SessionUpdate::ToolCallUpdate(update) => tool_update(shared, update),
+        SessionUpdate::ToolCallUpdate(update) => tool_update(shared, session, update),
         SessionUpdate::UserMessage(message) => {
-            if shared.core().replay.is_some() {
+            if shared.core().replaying(session) {
                 replay_user_message(shared, message);
             }
         }
         SessionUpdate::StateUpdate(StateUpdate::Running(running)) => {
-            let replaying = shared.core().replay.is_some();
             let meta = running.meta.as_ref();
             let automatic = meta
                 .and_then(|meta| meta.get("rs.rhema/automatic"))
@@ -1703,57 +1963,77 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             if steering {
-                let automatic = {
+                let (automatic, replaying) = {
                     let mut core = shared.core();
-                    core.turn_open = true;
-                    core.turn_steered = core.turn_steered.saturating_add(1);
-                    core.turn_automatic
+                    let replaying = core.replaying(session);
+                    let automatic = {
+                        let entry = core.session_mut(session);
+                        entry.turn_open = true;
+                        entry.turn_steered = entry.turn_steered.saturating_add(1);
+                        entry.turn_automatic
+                    };
+                    if !automatic && !replaying {
+                        let entry = core.session_mut(session);
+                        entry.accepted = entry.accepted.max(1);
+                    }
+                    (automatic, replaying)
                 };
-                shared.busy.store(true, Ordering::Relaxed);
+                shared.refresh_busy();
                 if replaying {
                     return;
                 }
-                if !automatic {
-                    shared.accepted.fetch_max(1, Ordering::Relaxed);
-                }
-                shared.emit(UiEvent::Steered);
+                let _ = automatic;
+                shared.emit_session(session, UiEvent::Steered);
                 return;
             }
-            {
+            let (automatic, replaying) = {
                 let mut core = shared.core();
-                core.turn_open = true;
-                core.turn_automatic = automatic;
+                let replaying = core.replaying(session);
+                {
+                    let entry = core.session_mut(session);
+                    entry.turn_open = true;
+                    entry.turn_automatic = automatic;
+                    if !replaying && !automatic {
+                        entry.accepted = entry.accepted.max(1);
+                    }
+                }
                 if replaying && !automatic {
                     core.replay_accepted = core.replay_accepted.max(1);
                 }
-            }
-            shared.busy.store(true, Ordering::Relaxed);
+                (automatic, replaying)
+            };
+            shared.refresh_busy();
             if replaying {
                 return;
             }
-            if !automatic {
-                shared.accepted.fetch_max(1, Ordering::Relaxed);
-            }
-            shared.emit(if automatic {
-                UiEvent::AutomaticTurnStart
-            } else {
-                UiEvent::TurnStart
-            });
+            shared.emit_session(
+                session,
+                if automatic {
+                    UiEvent::AutomaticTurnStart
+                } else {
+                    UiEvent::TurnStart
+                },
+            );
         }
         SessionUpdate::StateUpdate(StateUpdate::Idle(idle)) => {
             let (was_open, automatic, steered, cost, replaying) = {
                 let mut core = shared.core();
+                let replaying = core.replaying(session);
+                let Some(entry) = core.sessions.get_mut(session) else {
+                    return;
+                };
                 (
-                    std::mem::take(&mut core.turn_open),
-                    std::mem::take(&mut core.turn_automatic),
-                    std::mem::take(&mut core.turn_steered),
-                    core.cost,
-                    core.replay.is_some(),
+                    std::mem::take(&mut entry.turn_open),
+                    std::mem::take(&mut entry.turn_automatic),
+                    std::mem::take(&mut entry.turn_steered),
+                    entry.cost,
+                    replaying,
                 )
             };
             // A current-state Idle snapshot can repeat the journal's final
             // Idle. Without an open Running it changes no acceptance count.
             if !was_open {
+                shared.refresh_busy();
                 return;
             }
             // One Idle closes the original prompt and every generation
@@ -1762,18 +2042,17 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             if replaying {
                 let mut core = shared.core();
                 core.replay_accepted = core.replay_accepted.saturating_sub(consumed);
-                let remaining = core.replay_accepted;
                 drop(core);
-                shared.busy.store(remaining > 0, Ordering::Relaxed);
+                shared.refresh_busy();
                 return;
             }
-            let remaining = shared
-                .accepted
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    Some(count.saturating_sub(consumed))
-                })
-                .map_or(0, |count| count.saturating_sub(consumed));
-            shared.busy.store(remaining > 0, Ordering::Relaxed);
+            {
+                let mut core = shared.core();
+                if let Some(entry) = core.sessions.get_mut(session) {
+                    entry.accepted = entry.accepted.saturating_sub(consumed);
+                }
+            }
+            shared.refresh_busy();
             let error = match &idle.stop_reason {
                 Some(StopReason::Error(details)) => Some(details.error.as_ref().map_or_else(
                     || "the agent stopped with an error".to_owned(),
@@ -1788,25 +2067,30 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                     UiEvent::TurnDone { ok, error, cost }
                 }
             };
-            shared.emit(done(error.is_none(), error, cost));
+            shared.emit_session(session, done(error.is_none(), error, cost));
             if !shared.core().steering_supported {
-                let _ = shared.cmds.send(Cmd::PromptSettled);
+                let _ = shared.cmds.send(Cmd::PromptSettled(session.to_owned()));
             }
         }
         SessionUpdate::UsageUpdate(usage) => {
-            let mut core = shared.core();
-            if let MaybeUndefined::Value(cost) = &usage.cost {
-                core.cost = cost.amount;
-            }
+            let cost = {
+                let mut core = shared.core();
+                let entry = core.session_mut(session);
+                if let MaybeUndefined::Value(cost) = &usage.cost {
+                    entry.cost = cost.amount;
+                }
+                entry.cost
+            };
             let used = into_value(usage.used).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
-            let cost = core.cost;
-            drop(core);
-            shared.emit(UiEvent::Usage(Usage {
-                input_tokens: used,
-                output_tokens: 0,
-                cached_input_tokens: 0,
-                cost_usd: (cost > 0.0).then_some(cost),
-            }));
+            shared.emit_session(
+                session,
+                UiEvent::Usage(Usage {
+                    input_tokens: used,
+                    output_tokens: 0,
+                    cached_input_tokens: 0,
+                    cost_usd: (cost > 0.0).then_some(cost),
+                }),
+            );
         }
         SessionUpdate::SessionInfoUpdate(_) => {
             // A title was earned or the activity stamp moved: the
@@ -1816,21 +2100,22 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
         SessionUpdate::ConfigOptionUpdate(update) => {
             let (current, thinking) = {
                 let mut core = shared.core();
-                core.options = update.config_options;
-                core.model = model_value(&core.options);
-                (core.model.clone(), effort_from_options(&core.options))
+                let entry = core.session_mut(session);
+                entry.options = update.config_options;
+                entry.model = model_value(&entry.options);
+                (entry.model.clone(), effort_from_options(&entry.options))
             };
-            shared.emit(UiEvent::ThinkingChanged(thinking));
+            shared.emit_session(session, UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
-                shared.emit(UiEvent::ModelChanged(current));
+                shared.emit_session(session, UiEvent::ModelChanged(current));
             }
-            emit_backend(shared);
-            emit_catalog_rows(shared);
+            emit_backend(shared, session);
+            emit_catalog_rows(shared, Some(session));
         }
         SessionUpdate::Notice(notice) => {
             let automatic = is_automatic_notice(&notice);
             let error = matches!(notice.severity, NoticeSeverity::Error);
-            {
+            if shared.core().replaying(session) {
                 let mut core = shared.core();
                 if let Some(rows) = core.replay.as_mut() {
                     rows.push(if automatic {
@@ -1840,20 +2125,23 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                     } else {
                         Row::Meta(notice.title)
                     });
-                    return;
                 }
+                return;
             }
             if automatic {
-                shared.emit(UiEvent::Automatic(notice.title));
+                shared.emit_session(session, UiEvent::Automatic(notice.title));
             } else {
-                shared.emit(UiEvent::Notice(
-                    notice.title,
-                    if error {
-                        NoticeKind::Error
-                    } else {
-                        NoticeKind::Info
-                    },
-                ));
+                shared.emit_session(
+                    session,
+                    UiEvent::Notice(
+                        notice.title,
+                        if error {
+                            NoticeKind::Error
+                        } else {
+                            NoticeKind::Info
+                        },
+                    ),
+                );
             }
         }
         // The replay's rows wait for the resume response, which
@@ -2010,7 +2298,7 @@ fn replay_user_message(shared: &Shared, message: agent_client_protocol::v2::sche
 /// row, in-progress content streams into it, the completed update
 /// closes it with the full output, the error mark, and the raw
 /// arguments the row's title renders from.
-fn tool_update(shared: &Shared, update: ToolCallUpdate) {
+fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
     let id = update.tool_call_id.0.as_ref().to_owned();
     let status = match into_value(update.status.clone()) {
         Some(status) => status,
@@ -2029,7 +2317,7 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
     let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
     let is_error = matches!(status, ToolCallStatus::Failed);
 
-    if shared.core().replay.is_some() {
+    if shared.core().replaying(session) {
         replay_tool(
             shared, &id, name, title, status, content, raw_input, raw_output,
         );
@@ -2037,50 +2325,68 @@ fn tool_update(shared: &Shared, update: ToolCallUpdate) {
     }
     match status {
         ToolCallStatus::Pending => {
-            shared.emit(UiEvent::ToolCallStart {
-                id,
-                name: name.unwrap_or_else(|| "tool".to_owned()),
-                title,
-            });
+            shared.emit_session(
+                session,
+                UiEvent::ToolCallStart {
+                    id,
+                    name: name.unwrap_or_else(|| "tool".to_owned()),
+                    title,
+                },
+            );
         }
         ToolCallStatus::InProgress => {
             if has_display {
-                shared.emit(UiEvent::ToolCallName {
-                    id: id.clone(),
-                    name: name.unwrap_or_default(),
-                    title,
-                });
+                shared.emit_session(
+                    session,
+                    UiEvent::ToolCallName {
+                        id: id.clone(),
+                        name: name.unwrap_or_default(),
+                        title,
+                    },
+                );
             }
             for chunk in content {
-                shared.emit(UiEvent::ToolOutputDelta {
-                    id: id.clone(),
-                    chunk,
-                });
+                shared.emit_session(
+                    session,
+                    UiEvent::ToolOutputDelta {
+                        id: id.clone(),
+                        chunk,
+                    },
+                );
             }
         }
         _ if completed => {
             // Names and titles land before the result closes the row.
             if has_display {
-                shared.emit(UiEvent::ToolCallName {
-                    id: id.clone(),
-                    name: name.unwrap_or_default(),
-                    title,
-                });
+                shared.emit_session(
+                    session,
+                    UiEvent::ToolCallName {
+                        id: id.clone(),
+                        name: name.unwrap_or_default(),
+                        title,
+                    },
+                );
             }
             // The row's arguments land once, complete, before the
             // result closes it.
             if let Some(args) = raw_input.as_ref() {
-                shared.emit(UiEvent::ToolCallArgsDelta {
-                    id: id.clone(),
-                    delta: args.to_string(),
-                });
+                shared.emit_session(
+                    session,
+                    UiEvent::ToolCallArgsDelta {
+                        id: id.clone(),
+                        delta: args.to_string(),
+                    },
+                );
             }
-            shared.emit(UiEvent::ToolResult {
-                id,
-                content: content.join("\n"),
-                is_error,
-                code: exit_code(raw_output.as_ref()),
-            });
+            shared.emit_session(
+                session,
+                UiEvent::ToolResult {
+                    id,
+                    content: content.join("\n"),
+                    is_error,
+                    code: exit_code(raw_output.as_ref()),
+                },
+            );
         }
         _ => {}
     }
@@ -2200,12 +2506,16 @@ fn permission(
     request: RequestPermissionRequest,
     responder: agent_client_protocol::v2::Responder<RequestPermissionResponse>,
 ) {
-    let accepted = session_accepted(shared, &request.session_id);
+    let session = id_string(&request.session_id);
+    let accepted = {
+        let core = shared.core();
+        core.replaying(&session) || core.sessions.contains_key(&session)
+    };
     if accepted
         && let Some(RequestPermissionSubject::ToolCall(subject)) = request.subject.as_ref()
         && let MaybeUndefined::Value(ToolCallStatus::Pending) = &subject.tool_call.status
     {
-        tool_update(shared, subject.tool_call.clone());
+        tool_update(shared, &session, subject.tool_call.clone());
     }
     let _ = responder.respond(RequestPermissionResponse::new(permission_outcome(
         &request, accepted,
@@ -2305,6 +2615,24 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    fn payload(event: UiEvent) -> UiEvent {
+        match event {
+            UiEvent::SessionEvent { event, .. } | UiEvent::ScopedBackendEvent(_, event) => {
+                payload(*event)
+            }
+            event => event,
+        }
+    }
+
+    fn total_accepted(shared: &Shared) -> usize {
+        shared
+            .core()
+            .sessions
+            .values()
+            .map(|session| session.accepted)
+            .sum()
+    }
     use std::path::Path;
 
     use agent_client_protocol::schema::ProtocolVersion;
@@ -2326,7 +2654,6 @@ mod tests {
         (
             Shared {
                 busy: Arc::new(AtomicBool::new(false)),
-                accepted: AtomicUsize::new(0),
                 generation: 0,
                 gate: Mutex::new(Gate::default()),
                 events,
@@ -2344,13 +2671,17 @@ mod tests {
         let (shared, rx) = test_shared();
         tool_update(
             &shared,
+            "s",
             ToolCallUpdate::new(ToolCallId::new("call"))
                 .name("tool")
                 .title("Ran a command 'cargo test'")
                 .status(ToolCallStatus::Pending),
         );
 
-        let event = rx.try_recv().expect("the pending call opened a row");
+        let event = rx
+            .try_recv()
+            .map(payload)
+            .expect("the pending call opened a row");
         match event {
             UiEvent::ToolCallStart { id, name, title } => {
                 assert_eq!(id, "call");
@@ -2366,19 +2697,27 @@ mod tests {
         let (shared, rx) = test_shared();
         tool_update(
             &shared,
+            "s",
             ToolCallUpdate::new(ToolCallId::new("call"))
                 .name("bash")
                 .status(ToolCallStatus::Pending),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::ToolCallStart { .. })));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::ToolCallStart { .. })
+        ));
 
         tool_update(
             &shared,
+            "s",
             ToolCallUpdate::new(ToolCallId::new("call"))
                 .title("Ran a command 'cargo test'")
                 .status(ToolCallStatus::Completed),
         );
-        let event = rx.try_recv().expect("the completed title arrived");
+        let event = rx
+            .try_recv()
+            .map(payload)
+            .expect("the completed title arrived");
         match event {
             UiEvent::ToolCallName { id, name, title } => {
                 assert_eq!(id, "call");
@@ -2505,7 +2844,7 @@ mod tests {
     #[test]
     fn late_status_results_cannot_populate_a_new_session_or_generation() {
         let (shared, rx) = test_shared();
-        shared.core().session_id = Some("new".to_owned());
+        shared.core().session_mut("new");
         let result = |session_id: &str, generation: u64| StatusResult {
             generation,
             session_id: session_id.to_owned(),
@@ -2524,10 +2863,10 @@ mod tests {
 
         publish_status_result(&shared, result("old", 0));
         publish_status_result(&shared, result("new", 1));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
         publish_status_result(&shared, result("new", 0));
         assert!(matches!(
-            rx.try_recv(),
+            rx.try_recv().map(payload),
             Ok(UiEvent::LiveActivity(activity)) if activity.jobs.len() == 1
         ));
     }
@@ -2550,7 +2889,10 @@ mod tests {
             thinking: ThinkingEffort::Medium,
             workspace: None,
         });
-        assert!(rx.try_recv().is_err(), "the session event must buffer");
+        assert!(
+            rx.try_recv().map(payload).is_err(),
+            "the session event must buffer"
+        );
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let contender_barrier = barrier.clone();
@@ -2581,7 +2923,10 @@ mod tests {
                 shared.gate.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             ));
-            assert!(rx.try_recv().is_err(), "the flush has not started");
+            assert!(
+                rx.try_recv().map(payload).is_err(),
+                "the flush has not started"
+            );
             assert!(matches!(
                 done_rx.recv_timeout(std::time::Duration::from_millis(25)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -2589,9 +2934,12 @@ mod tests {
         });
         contender.join().unwrap();
 
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::SessionLoaded { .. })));
         assert!(matches!(
-            rx.try_recv(),
+            rx.try_recv().map(payload),
+            Ok(UiEvent::SessionLoaded { .. })
+        ));
+        assert!(matches!(
+            rx.try_recv().map(payload),
             Ok(UiEvent::LiveActivity(activity)) if activity.jobs.len() == 1
         ));
     }
@@ -2599,6 +2947,7 @@ mod tests {
     #[test]
     fn an_empty_live_snapshot_clears_visible_rows_only_once() {
         let (shared, rx) = test_shared();
+        shared.core().session_mut("s");
         let activity = LiveActivity {
             jobs: vec![LiveJob {
                 id: "shell-1".to_owned(),
@@ -2609,15 +2958,18 @@ mod tests {
             }],
             ..LiveActivity::default()
         };
-        publish_activity(&shared, activity);
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::LiveActivity(_))));
-        publish_activity(&shared, LiveActivity::default());
+        publish_activity(&shared, "s", activity);
         assert!(matches!(
-            rx.try_recv(),
+            rx.try_recv().map(payload),
+            Ok(UiEvent::LiveActivity(_))
+        ));
+        publish_activity(&shared, "s", LiveActivity::default());
+        assert!(matches!(
+            rx.try_recv().map(payload),
             Ok(UiEvent::LiveActivity(activity)) if activity.is_empty()
         ));
-        publish_activity(&shared, LiveActivity::default());
-        assert!(rx.try_recv().is_err());
+        publish_activity(&shared, "s", LiveActivity::default());
+        assert!(rx.try_recv().map(payload).is_err());
     }
 
     fn emitted_notice_event(notice: Notice) -> UiEvent {
@@ -2625,7 +2977,6 @@ mod tests {
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2635,10 +2986,13 @@ mod tests {
             core: Mutex::new(Core::default()),
         };
 
-        on_update(&shared, SessionUpdate::Notice(notice));
-        let event = rx.try_recv().expect("the notice emitted one UI event");
+        on_update(&shared, "s", SessionUpdate::Notice(notice));
+        let event = rx
+            .try_recv()
+            .map(payload)
+            .expect("the notice emitted one UI event");
         assert!(
-            rx.try_recv().is_err(),
+            rx.try_recv().map(payload).is_err(),
             "the notice emitted more than one UI event"
         );
         event
@@ -2674,11 +3028,11 @@ mod tests {
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Core {
             replay: Some(Vec::new()),
+            replay_session: Some("s".to_owned()),
             ..Core::default()
         };
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2690,13 +3044,17 @@ mod tests {
 
         on_update(
             &shared,
+            "s",
             SessionUpdate::Notice(notice_with_rhema(serde_json::json!({
                 "automatic": true,
                 "kind": "job"
             }))),
         );
 
-        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        assert!(
+            rx.try_recv().map(payload).is_err(),
+            "replay emitted a live event"
+        );
         let rows = shared.core().replay.take().unwrap_or_default();
         assert_eq!(rows.len(), 1);
         match &rows[0] {
@@ -2740,7 +3098,6 @@ mod tests {
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2749,12 +3106,14 @@ mod tests {
             workspace: PathBuf::new(),
             core: Mutex::new(Core {
                 replay: Some(Vec::new()),
+                replay_session: Some("s".to_owned()),
                 ..Core::default()
             }),
         };
         let message_id = MessageId::new("message");
         on_update(
             &shared,
+            "s",
             SessionUpdate::UserMessageChunk(ContentChunk::new(
                 ContentBlock::Text(TextContent::new("look at this")),
                 message_id.clone(),
@@ -2762,6 +3121,7 @@ mod tests {
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::UserMessageChunk(ContentChunk::new(
                 ContentBlock::Image(agent_client_protocol::v2::schema::ImageContent::new(
                     "aGVsbG8=",
@@ -2771,7 +3131,10 @@ mod tests {
             )),
         );
 
-        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        assert!(
+            rx.try_recv().map(payload).is_err(),
+            "replay emitted a live event"
+        );
         let rows = shared.core().replay.take().unwrap_or_default();
         assert_eq!(rows.len(), 1);
         match &rows[0] {
@@ -2788,15 +3151,18 @@ mod tests {
     fn replay_restores_prompts_chunks_and_running_state_without_live_events() {
         let (shared, rx) = test_shared();
         shared.core().replay = Some(Vec::new());
+        shared.core().replay_session = Some("s".to_owned());
         let user_id = MessageId::new("user");
         on_update(
             &shared,
+            "s",
             SessionUpdate::UserMessage(UserMessage::new(user_id).content(MaybeUndefined::Value(
                 vec![ContentBlock::Text(TextContent::new("question"))],
             ))),
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
         );
         for (id, text) in [
@@ -2807,6 +3173,7 @@ mod tests {
         ] {
             on_update(
                 &shared,
+                "s",
                 SessionUpdate::AgentMessageChunk(ContentChunk::new(
                     ContentBlock::Text(TextContent::new(text)),
                     MessageId::new(id),
@@ -2814,10 +3181,13 @@ mod tests {
             );
         }
 
-        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        assert!(
+            rx.try_recv().map(payload).is_err(),
+            "replay emitted a live event"
+        );
         {
             let core = shared.core();
-            assert!(core.turn_open);
+            assert!(core.sessions["s"].turn_open);
             assert_eq!(core.replay_accepted, 1);
             let rows = core.replay.as_ref().unwrap();
             assert!(matches!(
@@ -2832,11 +3202,12 @@ mod tests {
 
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
         );
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
         let core = shared.core();
-        assert!(!core.turn_open);
+        assert!(!core.sessions["s"].turn_open);
         assert_eq!(core.replay_accepted, 0);
     }
 
@@ -2847,7 +3218,6 @@ mod tests {
         let (events, _events_rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
             busy: busy.clone(),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2878,7 +3248,6 @@ mod tests {
         let (events, _events_rx) = std::sync::mpsc::channel();
         let shared = Arc::new(Shared {
             busy: Arc::new(AtomicBool::new(true)),
-            accepted: AtomicUsize::new(3),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2886,8 +3255,17 @@ mod tests {
             cmds: cmds.clone(),
             workspace: PathBuf::new(),
             core: Mutex::new(Core {
-                turn_open: true,
-                turn_steered: 2,
+                selected: Some("s".to_owned()),
+                sessions: [(
+                    "s".to_owned(),
+                    SessionCore {
+                        turn_open: true,
+                        turn_steered: 2,
+                        ..SessionCore::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
                 ..Core::default()
             }),
         });
@@ -2901,29 +3279,32 @@ mod tests {
         };
 
         acp.cancel();
-        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Cancel)));
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 3);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Cancel(_))));
+        assert_eq!(shared.core().sessions["s"].accepted, 3);
 
         // A new prompt can arrive before the cancelled chain's Idle.
         acp.submit("new prompt".to_owned(), Vec::new());
         assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Submit { .. })));
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 4);
+        assert_eq!(shared.core().sessions["s"].accepted, 4);
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
         );
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.core().sessions["s"].accepted, 1);
         assert!(shared.busy.load(Ordering::Relaxed));
 
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
         );
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.core().sessions["s"].accepted, 0);
         assert!(!shared.busy.load(Ordering::Relaxed));
     }
 
@@ -2932,12 +3313,14 @@ mod tests {
         let (events, rx) = std::sync::mpsc::channel();
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Core {
-            session_id: Some("new".to_owned()),
+            selected: Some("new".to_owned()),
+            sessions: [("new".to_owned(), SessionCore::default())]
+                .into_iter()
+                .collect(),
             ..Core::default()
         };
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2953,9 +3336,11 @@ mod tests {
             ))
         };
         on_session_update(&shared, &SessionId::new("old"), chunk());
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
         on_session_update(&shared, &SessionId::new("new"), chunk());
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TextDelta(text)) if text == "stale"));
+        assert!(
+            matches!(rx.try_recv().map(payload), Ok(UiEvent::TextDelta(text)) if text == "stale")
+        );
     }
 
     #[test]
@@ -2963,14 +3348,19 @@ mod tests {
         let (events, rx) = std::sync::mpsc::channel();
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let core = Core {
-            session_id: Some("old".to_owned()),
+            selected: Some("old".to_owned()),
+            sessions: [
+                ("old".to_owned(), SessionCore::default()),
+                ("new".to_owned(), SessionCore::default()),
+            ]
+            .into_iter()
+            .collect(),
             replay: Some(Vec::new()),
             replay_session: Some("new".to_owned()),
             ..Core::default()
         };
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
@@ -2986,9 +3376,13 @@ mod tests {
             ))
         };
         on_session_update(&shared, &SessionId::new("old"), chunk());
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TextDelta(text)) if text == "replayed"
+        ));
         assert!(shared.core().replay.as_ref().is_some_and(Vec::is_empty));
         on_session_update(&shared, &SessionId::new("new"), chunk());
+        assert!(rx.try_recv().map(payload).is_err());
         let rows = shared.core().replay.take().unwrap_or_default();
         assert!(matches!(
             rows.as_slice(),
@@ -3001,51 +3395,64 @@ mod tests {
         let (shared, rx) = test_shared();
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
 
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::TurnStart)));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TurnDone { .. })
+        ));
+        assert!(rx.try_recv().map(payload).is_err());
     }
 
     #[test]
     fn a_parked_acceptance_keeps_the_worker_busy_between_turns() {
         let (shared, rx) = test_shared();
-        shared.accepted.store(2, Ordering::Relaxed);
+        shared.core().session_mut("s").accepted = 2;
+        shared.refresh_busy();
         for remaining in [1, 0] {
             on_update(
                 &shared,
+                "s",
                 SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
             );
             on_update(
                 &shared,
+                "s",
                 SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
             );
             assert_eq!(
-                shared.accepted.load(Ordering::Relaxed),
+                shared.core().sessions["s"].accepted,
                 remaining,
                 "accepted count after Idle"
             );
             assert_eq!(shared.busy.load(Ordering::Relaxed), remaining > 0);
-            assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
-            assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+            assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::TurnStart)));
+            assert!(matches!(
+                rx.try_recv().map(payload),
+                Ok(UiEvent::TurnDone { .. })
+            ));
         }
     }
 
     #[test]
     fn an_automatic_turn_does_not_consume_user_acceptances() {
         let (shared, rx) = test_shared();
-        shared.accepted.store(2, Ordering::Relaxed);
+        shared.core().session_mut("s").accepted = 2;
+        shared.refresh_busy();
         let meta = notice_with_rhema(serde_json::json!({
             "automatic": true,
             "kind": "job"
@@ -3053,17 +3460,22 @@ mod tests {
         .meta;
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new().meta(meta))),
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 2);
+        assert_eq!(shared.core().sessions["s"].accepted, 2);
         assert!(shared.busy.load(Ordering::Relaxed));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::AutomaticTurnStart)));
         assert!(matches!(
-            rx.try_recv(),
+            rx.try_recv().map(payload),
+            Ok(UiEvent::AutomaticTurnStart)
+        ));
+        assert!(matches!(
+            rx.try_recv().map(payload),
             Ok(UiEvent::AutomaticTurnDone { ok: true, .. })
         ));
     }
@@ -3074,7 +3486,6 @@ mod tests {
         let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Shared {
             busy: Arc::new(AtomicBool::new(false)),
-            accepted: AtomicUsize::new(0),
             generation: 9,
             gate: Mutex::new(Gate {
                 active: false,
@@ -3087,7 +3498,7 @@ mod tests {
             core: Mutex::new(Core::default()),
         };
         shared.emit(UiEvent::Notice("candidate".to_owned(), NoticeKind::Info));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
         shared.activate();
         assert!(matches!(
             rx.try_recv(),
@@ -3096,7 +3507,7 @@ mod tests {
         ));
         shared.retire();
         shared.emit(UiEvent::Notice("stale".to_owned(), NoticeKind::Info));
-        assert!(rx.try_recv().is_err());
+        assert!(rx.try_recv().map(payload).is_err());
     }
 
     #[test]
@@ -3111,11 +3522,12 @@ mod tests {
     #[test]
     fn backend_facts_keep_the_session_instance_and_model() {
         let (shared, rx) = test_shared();
-        shared.core().model = Some("glm-coding-plan/glm-5.3-flash".to_owned());
+        shared.core().selected = Some("s".to_owned());
+        shared.core().session_mut("s").model = Some("glm-coding-plan/glm-5.3-flash".to_owned());
 
-        emit_backend(&shared);
+        emit_backend(&shared, "s");
 
-        let Ok(UiEvent::BackendReady(info)) = rx.try_recv() else {
+        let Ok(UiEvent::BackendReady(info)) = rx.try_recv().map(payload) else {
             panic!("the backend facts were not emitted");
         };
         assert_eq!(info.instance.as_deref(), Some("glm-coding-plan"));
@@ -3166,7 +3578,7 @@ mod tests {
     ) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
-            while let Ok(event) = rx.try_recv() {
+            while let Ok(event) = rx.try_recv().map(payload) {
                 seen.push(event);
             }
             if done(seen) {
@@ -4068,7 +4480,7 @@ mod tests {
             seen.iter()
                 .any(|event| matches!(event, UiEvent::TurnDone { .. }))
         }));
-        assert_eq!(acp.shared.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(total_accepted(&acp.shared), 0);
 
         acp.submit(
             "image".to_owned(),
@@ -4093,7 +4505,7 @@ mod tests {
                 .is_err(),
             "an unsupported image reached the agent"
         );
-        assert_eq!(acp.shared.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(total_accepted(&acp.shared), 0);
         acp.shutdown();
     }
 
@@ -4159,12 +4571,14 @@ mod tests {
         let (shared, rx) = test_shared();
         // The original prompt, one steered prompt, and one prompt parked
         // behind the chain are all accepted.
-        shared.accepted.store(3, Ordering::Relaxed);
+        shared.core().session_mut("s").accepted = 3;
+        shared.refresh_busy();
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::TurnStart)));
 
         let steering = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
             "rs.rhema/steering".to_owned(),
@@ -4172,48 +4586,63 @@ mod tests {
         )]));
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(steering)),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::Steered)));
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::Steered)));
         assert!(shared.busy.load(Ordering::Relaxed));
 
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.core().sessions["s"].accepted, 1);
         assert!(shared.busy.load(Ordering::Relaxed));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TurnDone { .. })
+        ));
 
         // The parked prompt still gets its own balanced pair.
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
         );
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.core().sessions["s"].accepted, 0);
         assert!(!shared.busy.load(Ordering::Relaxed));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::TurnStart)));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TurnDone { .. })
+        ));
+        assert!(rx.try_recv().map(payload).is_err());
     }
 
     #[test]
     fn steering_an_automatic_turn_releases_the_user_prompt() {
         let (shared, rx) = test_shared();
-        shared.accepted.store(1, Ordering::Relaxed);
+        shared.core().session_mut("s").accepted = 1;
+        shared.refresh_busy();
         let automatic = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
             "rs.rhema/automatic".to_owned(),
             serde_json::json!(true),
         )]));
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(automatic)),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::AutomaticTurnStart)));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::AutomaticTurnStart)
+        ));
 
         let steering = RunningStateUpdate::new().meta(serde_json::Map::from_iter([(
             "rs.rhema/steering".to_owned(),
@@ -4221,18 +4650,171 @@ mod tests {
         )]));
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Running(steering)),
         );
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::Steered)));
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::Steered)));
         on_update(
             &shared,
+            "s",
             SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
         );
 
-        assert_eq!(shared.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(total_accepted(&shared), 0);
         assert!(!shared.busy.load(Ordering::Relaxed));
-        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnDone { .. })));
-        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TurnDone { .. })
+        ));
+        assert!(rx.try_recv().map(payload).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_session_and_other_session_prompts_run_during_a_pending_turn() {
+        type PendingPrompt = (
+            String,
+            String,
+            agent_client_protocol::v2::Responder<PromptResponse>,
+            agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Client>,
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (agent_end, client_end) = Channel::duplex();
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PendingPrompt>();
+        let next_session = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        tokio::spawn(async move {
+            let result: Result<(), agent_client_protocol::Error> = Agent
+                .v2()
+                .name("plain")
+                .on_receive_request(
+                    async move |_request: InitializeRequest, responder, _cx| {
+                        let _ = responder.respond(InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("plain", "0.0.0"),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: NewSessionRequest, responder, _cx| {
+                        let number = next_session.fetch_add(1, Ordering::Relaxed);
+                        let _ = responder.respond(NewSessionResponse::new(SessionId::new(
+                            format!("plain-{number}"),
+                        )));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: ListSessionsRequest, responder, _cx| {
+                        let _ = responder.respond(ListSessionsResponse::new(Vec::new()));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: PromptRequest, responder, cx| {
+                        let text = request
+                            .prompt
+                            .iter()
+                            .find_map(|block| match block {
+                                ContentBlock::Text(text) => Some(text.text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let session = request.session_id.0.as_ref().to_owned();
+                        send_update(
+                            &cx,
+                            &request.session_id,
+                            SessionUpdate::StateUpdate(StateUpdate::Running(
+                                RunningStateUpdate::new(),
+                            )),
+                        );
+                        if prompt_tx.send((session, text, responder, cx)).is_err() {
+                            return Err(agent_client_protocol::Error::internal_error());
+                        }
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_end)
+                .await;
+            let _ = result;
+        });
+
+        let (events, ui_rx) = std::sync::mpsc::channel();
+        let acp = Acp::start_with_transport(
+            &tokio::runtime::Handle::current(),
+            workspace,
+            events,
+            crate::state::Waker::default(),
+            client_end,
+            0,
+        )
+        .expect("the transport hands the connection back");
+        let mut seen = Vec::new();
+
+        acp.new_session();
+        assert!(wait_for(&ui_rx, &mut seen, |seen| {
+            seen.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::SessionLoaded { checkpoint: Some(path), .. }
+                        if path == &PathBuf::from("plain-1")
+                )
+            })
+        }));
+        acp.submit("first".to_owned(), Vec::new());
+        let (session_one, text_one, responder_one, cx_one) =
+            tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+                .await
+                .expect("the first prompt reached the agent")
+                .expect("the prompt channel stayed open");
+        assert_eq!(session_one, "plain-1");
+        assert_eq!(text_one, "first");
+
+        // The first turn is still pending. A new session must still be
+        // created and selected without waiting for that turn to end.
+        acp.new_session();
+        assert!(
+            wait_for(&ui_rx, &mut seen, |seen| {
+                seen.iter().any(|event| {
+                    matches!(
+                        event,
+                        UiEvent::SessionLoaded { checkpoint: Some(path), .. }
+                            if path == &PathBuf::from("plain-2")
+                    )
+                })
+            }),
+            "the new session waited for the running turn"
+        );
+        assert_eq!(acp.session_id().as_deref(), Some("plain-2"));
+
+        // A prompt on the new session runs concurrently with the first.
+        acp.submit("second".to_owned(), Vec::new());
+        let (session_two, text_two, responder_two, cx_two) =
+            tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
+                .await
+                .expect("the second session's prompt reached the agent")
+                .expect("the prompt channel stayed open");
+        assert_eq!(session_two, "plain-2");
+        assert_eq!(text_two, "second");
+
+        for (session, responder, cx) in [
+            (SessionId::new("plain-1"), responder_one, cx_one),
+            (SessionId::new("plain-2"), responder_two, cx_two),
+        ] {
+            send_update(
+                &cx,
+                &session,
+                SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+            );
+            let _ = responder.respond(PromptResponse::new(MessageId::new("answer")));
+        }
+        acp.shutdown();
     }
 
     /// The test failure print: a UiEvent has no Debug (the answer
@@ -4282,6 +4864,7 @@ mod tests {
             UiEvent::EnvironmentFailed { .. } => "EnvironmentFailed",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
             UiEvent::Sessions(_) => "Sessions",
+            UiEvent::SessionEvent { event, .. } => event_kind(event),
             UiEvent::StepStart { .. } => "StepStart",
         }
     }

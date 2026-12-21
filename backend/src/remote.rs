@@ -684,14 +684,24 @@ fn rebase_sessions(sessions: &mut [SessionRow], offset: i128) {
     }
 }
 
+fn rebase_live(live: &mut crate::state::LiveTurn, offset: i128) {
+    live.started_ms = local_timestamp(live.started_ms, offset);
+    if let LivePhase::Retrying { deadline_ms, .. } = &mut live.phase {
+        *deadline_ms = local_timestamp(*deadline_ms, offset);
+    }
+}
+
 fn rebase_snapshot(snapshot: &mut BackendSnapshot, offset: i128) {
     if let Some(live) = snapshot.live.as_mut() {
-        live.started_ms = local_timestamp(live.started_ms, offset);
-        if let LivePhase::Retrying { deadline_ms, .. } = &mut live.phase {
-            *deadline_ms = local_timestamp(*deadline_ms, offset);
-        }
+        rebase_live(live, offset);
     }
     rebase_activity(&mut snapshot.activity, offset);
+    for view in snapshot.open_sessions.values_mut() {
+        if let Some(live) = view.live.as_mut() {
+            rebase_live(live, offset);
+        }
+        rebase_activity(&mut view.activity, offset);
+    }
     rebase_sessions(&mut snapshot.sessions, offset);
 }
 
@@ -699,7 +709,9 @@ fn rebase_event(event: &mut UiEvent, offset: i128) {
     match event {
         UiEvent::LiveActivity(activity) => rebase_activity(activity, offset),
         UiEvent::Sessions(sessions) => rebase_sessions(sessions, offset),
-        UiEvent::ScopedBackendEvent(_, event) => rebase_event(event, offset),
+        UiEvent::ScopedBackendEvent(_, event) | UiEvent::SessionEvent { event, .. } => {
+            rebase_event(event, offset)
+        }
         _ => {}
     }
 }
@@ -755,12 +767,33 @@ struct RemoteGate {
 }
 
 #[derive(Default)]
-struct RemoteCore {
+struct RemoteSessionState {
     accepted: usize,
     turn_open: bool,
     automatic: bool,
     steered: usize,
-    session_id: Option<String>,
+}
+
+impl RemoteSessionState {
+    fn busy(&self) -> bool {
+        self.turn_open || self.accepted > 0
+    }
+}
+
+#[derive(Default)]
+struct RemoteCore {
+    sessions: std::collections::HashMap<String, RemoteSessionState>,
+    selected: Option<String>,
+}
+
+impl RemoteCore {
+    fn session(&mut self, id: &str) -> &mut RemoteSessionState {
+        self.sessions.entry(id.to_owned()).or_default()
+    }
+
+    fn busy(&self) -> bool {
+        self.sessions.values().any(RemoteSessionState::busy)
+    }
 }
 
 struct RemoteShared {
@@ -822,19 +855,20 @@ impl RemoteShared {
         gate.pending.clear();
         drop(gate);
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        core.accepted = 0;
-        core.turn_open = false;
-        core.steered = 0;
+        core.sessions.clear();
+        core.selected = None;
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
     }
 
     fn fail(&self, message: String) {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        core.accepted = 0;
-        core.turn_open = false;
-        core.automatic = false;
-        core.steered = 0;
+        for session in core.sessions.values_mut() {
+            session.accepted = 0;
+            session.turn_open = false;
+            session.automatic = false;
+            session.steered = 0;
+        }
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
         self.emit(crate::state::UiEvent::BackendFailed(message));
@@ -842,97 +876,120 @@ impl RemoteShared {
 
     fn observe_snapshot(&self, snapshot: &crate::state::BackendSnapshot) {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        core.accepted =
+        core.sessions.clear();
+        let selected = snapshot.active_session.clone().or_else(|| {
+            snapshot
+                .checkpoint
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+        core.selected = selected.clone();
+        let active_key = selected.unwrap_or_default();
+        let active = core.session(&active_key);
+        active.accepted =
             snapshot.queued.len() + usize::from(snapshot.running || snapshot.awaiting_turn);
-        core.turn_open = snapshot.running;
-        core.automatic = false;
-        core.steered = 0;
-        core.session_id = snapshot
-            .checkpoint
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned());
-        let busy = snapshot.running || snapshot.awaiting_turn || !snapshot.queued.is_empty();
+        active.turn_open = snapshot.running;
+        active.automatic = false;
+        active.steered = 0;
+        for (id, view) in &snapshot.open_sessions {
+            let entry = core.session(id);
+            entry.accepted = view.queued.len() + usize::from(view.running || view.awaiting_turn);
+            entry.turn_open = view.running;
+            entry.automatic = false;
+            entry.steered = 0;
+        }
+        let busy = core.busy();
         drop(core);
         self.busy.store(busy, Ordering::Relaxed);
     }
 
     fn observe(&self, event: &crate::state::UiEvent) {
         use crate::state::UiEvent;
+        let (key, inner) = match event {
+            UiEvent::ScopedBackendEvent(_, event) => return self.observe(event),
+            UiEvent::SessionEvent { session, event } => (Some(session.clone()), event.as_ref()),
+            event => (None, event),
+        };
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut busy = None;
-        match event {
+        let id = key
+            .clone()
+            .or_else(|| core.selected.clone())
+            .unwrap_or_default();
+        match inner {
             UiEvent::PromptSubmitted { .. } => {
-                core.accepted += 1;
-                busy = Some(true);
+                core.session(&id).accepted += 1;
             }
             UiEvent::PromptsCancelled => {
-                let old_chain = core.turn_open && !core.automatic;
-                core.accepted = if old_chain { core.steered + 1 } else { 0 };
-                busy = Some(core.turn_open);
+                let entry = core.session(&id);
+                let old_chain = entry.turn_open && !entry.automatic;
+                entry.accepted = if old_chain { entry.steered + 1 } else { 0 };
             }
             UiEvent::TurnStart => {
-                core.turn_open = true;
-                core.automatic = false;
-                core.steered = 0;
-                core.accepted = core.accepted.max(1);
-                busy = Some(true);
+                let entry = core.session(&id);
+                entry.turn_open = true;
+                entry.automatic = false;
+                entry.steered = 0;
+                entry.accepted = entry.accepted.max(1);
             }
             UiEvent::AutomaticTurnStart => {
-                core.turn_open = true;
-                core.automatic = true;
-                core.steered = 0;
-                busy = Some(true);
+                let entry = core.session(&id);
+                entry.turn_open = true;
+                entry.automatic = true;
+                entry.steered = 0;
             }
             UiEvent::Steered => {
-                core.turn_open = true;
-                core.steered += 1;
-                if !core.automatic {
-                    core.accepted = core.accepted.max(1);
+                let entry = core.session(&id);
+                entry.turn_open = true;
+                entry.steered += 1;
+                if !entry.automatic {
+                    entry.accepted = entry.accepted.max(1);
                 }
-                busy = Some(true);
             }
             UiEvent::ResumedTurn { automatic, .. } => {
-                core.turn_open = true;
-                core.automatic = *automatic;
+                let entry = core.session(&id);
+                entry.turn_open = true;
+                entry.automatic = *automatic;
                 if !automatic {
-                    core.accepted = core.accepted.max(1);
+                    entry.accepted = entry.accepted.max(1);
                 }
-                busy = Some(true);
             }
             UiEvent::TurnDone { .. } | UiEvent::AutomaticTurnDone { .. } => {
-                let consumed = core.steered + usize::from(!core.automatic);
-                core.accepted = core.accepted.saturating_sub(consumed);
-                core.turn_open = false;
-                core.automatic = false;
-                core.steered = 0;
-                busy = Some(core.accepted > 0);
+                let entry = core.session(&id);
+                let consumed = entry.steered + usize::from(!entry.automatic);
+                entry.accepted = entry.accepted.saturating_sub(consumed);
+                entry.turn_open = false;
+                entry.automatic = false;
+                entry.steered = 0;
             }
             UiEvent::PromptFailed { .. } => {
-                core.accepted = core.accepted.saturating_sub(1);
-                busy = Some(core.turn_open || core.accepted > 0);
+                let entry = core.session(&id);
+                entry.accepted = entry.accepted.saturating_sub(1);
             }
             UiEvent::SessionLoaded { checkpoint, .. } => {
-                core.accepted = 0;
-                core.turn_open = false;
-                core.automatic = false;
-                core.steered = 0;
-                core.session_id = checkpoint
-                    .as_ref()
-                    .map(|path| path.to_string_lossy().into_owned());
-                busy = Some(false);
+                let entry = core.session(&id);
+                entry.accepted = 0;
+                entry.turn_open = false;
+                entry.automatic = false;
+                entry.steered = 0;
+                if key.is_some() {
+                    core.selected = Some(id.clone());
+                } else if let Some(path) = checkpoint {
+                    core.selected = Some(path.to_string_lossy().into_owned());
+                }
             }
             UiEvent::BackendFailed(_) => {
-                core.accepted = 0;
-                core.turn_open = false;
-                core.steered = 0;
-                busy = Some(false);
+                for entry in core.sessions.values_mut() {
+                    entry.accepted = 0;
+                    entry.turn_open = false;
+                    entry.automatic = false;
+                    entry.steered = 0;
+                }
             }
             _ => {}
         }
+        let busy = core.busy();
         drop(core);
-        if let Some(busy) = busy {
-            self.busy.store(busy, Ordering::Relaxed);
-        }
+        self.busy.store(busy, Ordering::Relaxed);
     }
 }
 
@@ -1102,23 +1159,45 @@ impl RemoteConnection {
             .core
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .session_id
+            .selected
             .clone()
     }
 
-    pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
+    pub fn select_session(&self, session: Option<String>) {
         {
             let mut core = self
                 .shared
                 .core
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            core.accepted += 1;
+            core.selected = session.clone();
         }
-        self.busy.store(true, Ordering::Relaxed);
+        let _ = self.send(crate::state::Cmd::SelectSession(session));
+    }
+
+    pub fn submit(
+        &self,
+        session: Option<String>,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    ) {
+        let id = session.or_else(|| self.session_id()).unwrap_or_default();
+        {
+            let mut core = self
+                .shared
+                .core
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core.selected = Some(id.clone());
+            core.session(&id).accepted += 1;
+            let busy = core.busy();
+            drop(core);
+            self.busy.store(busy, Ordering::Relaxed);
+        }
         if !self.send(crate::state::Cmd::Submit {
             prompt,
             images,
+            session: Some(id.clone()),
             generation: None,
         }) {
             let mut core = self
@@ -1126,22 +1205,29 @@ impl RemoteConnection {
                 .core
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            core.accepted = 0;
+            if let Some(entry) = core.sessions.get_mut(&id) {
+                entry.accepted = entry.accepted.saturating_sub(1);
+            }
+            let busy = core.busy();
             drop(core);
-            self.busy.store(false, Ordering::Relaxed);
+            self.busy.store(busy, Ordering::Relaxed);
         }
     }
 
     pub fn cancel(&self) {
+        let id = self.session_id().unwrap_or_default();
         {
             let mut core = self
                 .shared
                 .core
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let old_chain = core.turn_open && !core.automatic;
-            core.accepted = if old_chain { core.steered + 1 } else { 0 };
-            self.busy.store(core.turn_open, Ordering::Relaxed);
+            let entry = core.session(&id);
+            let old_chain = entry.turn_open && !entry.automatic;
+            entry.accepted = if old_chain { entry.steered + 1 } else { 0 };
+            let busy = core.busy();
+            drop(core);
+            self.busy.store(busy, Ordering::Relaxed);
         }
         let _ = self.send(crate::state::Cmd::Cancel);
     }
@@ -1872,6 +1958,8 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             providers: None,
             provider_allowances: Default::default(),
             restore_model: true,
+            active_session: None,
+            open_sessions: Default::default(),
         }
     }
 
@@ -1951,11 +2039,31 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             sent: Vec::new(),
             defer: true,
         });
-        assert_eq!(shared.core.lock().unwrap().accepted, 2);
+        assert_eq!(
+            shared
+                .core
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.accepted)
+                .sum::<usize>(),
+            2
+        );
         assert!(busy.load(Ordering::Relaxed));
 
         shared.observe(&UiEvent::PromptsCancelled);
-        assert_eq!(shared.core.lock().unwrap().accepted, 1);
+        assert_eq!(
+            shared
+                .core
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.accepted)
+                .sum::<usize>(),
+            1
+        );
         assert!(busy.load(Ordering::Relaxed));
 
         shared.observe(&UiEvent::TurnDone {
@@ -1963,7 +2071,17 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             error: None,
             cost: 0.0,
         });
-        assert_eq!(shared.core.lock().unwrap().accepted, 0);
+        assert_eq!(
+            shared
+                .core
+                .lock()
+                .unwrap()
+                .sessions
+                .values()
+                .map(|s| s.accepted)
+                .sum::<usize>(),
+            0
+        );
         assert!(!busy.load(Ordering::Relaxed));
     }
 
@@ -2084,6 +2202,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
                 let sent = connection.send(crate::state::Cmd::Submit {
                     prompt: "x".repeat(16 * 1024 * 1024),
                     images: Vec::new(),
+                    session: None,
                     generation: None,
                 });
                 sent_tx.send(sent).unwrap();
@@ -2126,6 +2245,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(connection.send(crate::state::Cmd::Submit {
             prompt: "hello".into(),
             images: Vec::new(),
+            session: None,
             generation: None,
         }));
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();

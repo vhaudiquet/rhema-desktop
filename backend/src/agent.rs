@@ -335,10 +335,22 @@ impl Connection {
         }
     }
 
-    fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
+    fn submit(
+        &self,
+        session: Option<String>,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    ) {
         match self {
-            Self::Acp(connection) => connection.submit(prompt, images),
-            Self::Remote(connection) => connection.submit(prompt, images),
+            Self::Acp(connection) => connection.submit_in(session, prompt, images),
+            Self::Remote(connection) => connection.submit(session, prompt, images),
+        }
+    }
+
+    fn select_session(&self, session: Option<String>) {
+        match self {
+            Self::Acp(connection) => connection.select_session(session),
+            Self::Remote(connection) => connection.select_session(session),
         }
     }
 
@@ -496,6 +508,7 @@ impl Worker {
 
         #[cfg(feature = "embedded")]
         {
+            self.generation = 0;
             let _ = self.events.send(UiEvent::BackendGeneration(0));
             match self.resolve_backend() {
                 Ok(info) => {
@@ -624,6 +637,7 @@ impl Worker {
                         cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
+                Cmd::SelectSession(_) => {}
                 Cmd::Resume(path) => self.resume(path),
                 Cmd::NewSession => self.new_session(),
                 Cmd::SetModel(model) => self.set_model(model),
@@ -672,6 +686,7 @@ impl Worker {
                         cost: 0.0,
                     });
                 }
+                Cmd::SelectSession(_) => {}
                 Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
                     unreachable!("provider commands are handled before ACP dispatch")
                 }
@@ -693,22 +708,26 @@ impl Worker {
             return;
         };
         match cmd {
-            Cmd::Submit { prompt, images, .. } => acp.submit(prompt, images),
+            Cmd::Submit {
+                session,
+                prompt,
+                images,
+                ..
+            } => acp.submit(session, prompt, images),
             Cmd::Cancel => acp.cancel(),
-            Cmd::Resume(_) | Cmd::NewSession | Cmd::SetModel(_) | Cmd::RebuildBackend
-                if self.busy_running() =>
-            {
-                let _ = self.events.send(UiEvent::Notice(
-                    "wait for the current turn before changing the session or model".to_owned(),
-                    crate::state::NoticeKind::Error,
-                ));
-                wake(&self.waker);
-            }
+            Cmd::SelectSession(session) => acp.select_session(session),
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
             Cmd::NewSession => acp.new_session(),
             Cmd::SetModel(qualified) => acp.set_model(qualified),
             Cmd::FetchCatalog => acp.catalog(),
             Cmd::Mcp(command) => acp.mcp(command),
+            Cmd::RebuildBackend if self.busy_running() => {
+                let _ = self.events.send(UiEvent::Notice(
+                    "wait for the current turn before rebuilding the backend".to_owned(),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+            }
             Cmd::RebuildBackend => self.restart_acp(rt),
             Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
                 unreachable!("provider commands are handled before ACP dispatch")
@@ -1377,6 +1396,7 @@ impl Worker {
         #[cfg(feature = "embedded")]
         if self.embedded_local_active() {
             self.queued.clear();
+            self.generation = 0;
             let _ = self.events.send(UiEvent::BackendGeneration(0));
             match self.resolve_backend() {
                 Ok(info) => {
@@ -2544,6 +2564,7 @@ mod tests {
                 Cmd::Submit {
                     prompt: "queued during the switch".into(),
                     images: Vec::new(),
+                    session: None,
                     generation: Some(worker.generation - 1),
                 },
             );

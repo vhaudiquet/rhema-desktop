@@ -358,6 +358,7 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::Cancel
             | Cmd::Resume(_)
             | Cmd::NewSession
+            | Cmd::SelectSession(_)
             | Cmd::SetModel(_)
             | Cmd::AddProvider { .. }
             | Cmd::RemoveProvider(_)
@@ -387,6 +388,31 @@ fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
         }
         Cmd::Cancel => Some(UiEvent::PromptsCancelled),
         _ => None,
+    }
+}
+
+/// The open session a command targets, when it has one.
+fn command_session(app: &BackendState, command: &Cmd) -> Option<String> {
+    match command {
+        Cmd::Submit {
+            session: Some(session),
+            ..
+        } => Some(session.clone()),
+        Cmd::Submit { session: None, .. }
+        | Cmd::Cancel
+        | Cmd::SetModel(_)
+        | Cmd::FetchCatalog
+        | Cmd::Mcp(_)
+        | Cmd::NewSession => app.active_session.clone(),
+        _ => None,
+    }
+}
+
+/// Unwraps a session-scoped event to the event payload.
+fn event_payload(event: &UiEvent) -> &UiEvent {
+    match event {
+        UiEvent::SessionEvent { event, .. } => event_payload(event),
+        event => event,
     }
 }
 
@@ -519,11 +545,28 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                 if !remote_command(&command) {
                     continue;
                 }
+                if let Cmd::SelectSession(Some(session)) = &command {
+                    let _ = app.switch_session(session);
+                }
+                let session = command_session(&app, &command);
+                let turn_pending = match session.as_deref() {
+                    Some(session) if app.active_session.as_deref() != Some(session) => app
+                        .open_sessions
+                        .get(session)
+                        .is_some_and(crate::state::SessionView::turn_pending),
+                    _ => app.turn_pending(),
+                };
                 // Submit and Cancel also change transcript state in the
                 // originating window before the worker answers. Apply that
                 // same transition here, then tell every other window. The
                 // origin is excluded because it already drew the change.
-                let event = command_event(app.turn_pending(), &command);
+                let event = command_event(turn_pending, &command).map(|event| match session {
+                    Some(session) => UiEvent::SessionEvent {
+                        session,
+                        event: Box::new(event),
+                    },
+                    None => event,
+                });
                 if let Some(event) = event.clone() {
                     crate::reduce::apply_event(&mut app, event);
                 }
@@ -535,7 +578,7 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
             }
             BrokerMessage::Event(event) => {
                 crate::reduce::apply_event(&mut app, event.clone());
-                let current = current_event(app.backend_generation, &event);
+                let current = current_event(app.backend_generation, &event).map(event_payload);
                 let ready = matches!(current, Some(UiEvent::BackendReady(_)));
                 let rebooted = matches!(current, Some(UiEvent::Booted(_)));
                 let failed = match current {
@@ -622,6 +665,7 @@ mod tests {
         let message = WireMessage::Command(Cmd::Submit {
             prompt: "look".into(),
             images: vec![image],
+            session: None,
             generation: Some(42),
         });
         let mut bytes = Vec::new();
@@ -631,6 +675,7 @@ mod tests {
             prompt,
             images,
             generation,
+            ..
         }) = read_wire(&mut reader).unwrap()
         else {
             panic!("expected a submit command");
@@ -654,6 +699,7 @@ mod tests {
             &Cmd::Submit {
                 prompt: "look".into(),
                 images: vec![image],
+                session: None,
                 generation: None,
             },
         )

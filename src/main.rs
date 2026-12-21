@@ -171,6 +171,49 @@ fn main() {
                 },
             ];
         }),
+        ("session-concurrency", |s: &mut App| {
+            demo_rows(s);
+            let now = now_ms();
+            s.workspace_home = Some("/home/dev".into());
+            s.cfg.workspace = "/home/dev/prjs/rhema-desktop".into();
+            s.active_session = Some("local-active".into());
+            s.multi_session = true;
+            s.active.title = Some("Add workspace groups to the session sidebar".into());
+            s.sessions = vec![
+                state::SessionRow {
+                    path: "local-active".into(),
+                    title: "Add workspace groups to the session sidebar".into(),
+                    saved_ms: now.saturating_sub(65_000),
+                    active: true,
+                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+                },
+                state::SessionRow {
+                    path: "remote-running".into(),
+                    title: "Keep the remote broker alive across reconnects".into(),
+                    saved_ms: now.saturating_sub(3_600_000),
+                    active: false,
+                    workspace: Some("/home/dev/prjs/rhema".into()),
+                },
+                state::SessionRow {
+                    path: "local-older".into(),
+                    title: "Space titles after the macOS traffic lights".into(),
+                    saved_ms: now.saturating_sub(86_400_000),
+                    active: false,
+                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+                },
+            ];
+            let mut hidden = state::SessionView {
+                workspace: "/home/dev/prjs/rhema".into(),
+                running: true,
+                awaiting_turn: true,
+                ..state::SessionView::default()
+            };
+            hidden.rows.push(Row::User {
+                text: "Keep the remote broker alive across reconnects".into(),
+                images: Vec::new(),
+            });
+            s.open_sessions.insert("remote-running".into(), hidden);
+        }),
         ("light", |s: &mut App| {
             s.appearance = palette::Appearance::Light;
         }),
@@ -434,6 +477,7 @@ fn initial_state(
         login: None,
         picker: state::ModelPicker::default(),
         pending: Vec::new(),
+        drafts: std::collections::HashMap::new(),
         images: None,
         previews: std::collections::HashMap::new(),
         window_title: None,
@@ -747,75 +791,160 @@ pub(crate) fn record_submission(
     rhema_desktop_backend::reduce::record_submission(&mut s.backend_state, prompt, sent, defer);
 }
 
+/// The event inside any session or generation envelope.
+fn event_payload(event: &UiEvent) -> &UiEvent {
+    match event {
+        UiEvent::SessionEvent { event, .. } | UiEvent::ScopedBackendEvent(_, event) => {
+            event_payload(event)
+        }
+        event => event,
+    }
+}
+
+/// Whether an event applies to the session the window is showing (or
+/// makes a new session shown, as a load does).
+fn event_targets_active(s: &App, event: &UiEvent) -> bool {
+    match event {
+        UiEvent::SessionEvent { session, event } => {
+            matches!(event.as_ref(), UiEvent::SessionLoaded { .. })
+                || s.active_session.as_deref() == Some(session.as_str())
+        }
+        UiEvent::ScopedBackendEvent(_, event) => event_targets_active(s, event),
+        _ => true,
+    }
+}
+
+fn stash_draft(s: &mut App, id: Option<&str>) {
+    let Some(id) = id else {
+        return;
+    };
+    if s.composer.text.is_empty() && s.pending.is_empty() {
+        s.drafts.remove(id);
+        return;
+    }
+    s.drafts.insert(
+        id.to_owned(),
+        state::ComposerDraft {
+            composer: std::mem::take(&mut s.composer),
+            pending: std::mem::take(&mut s.pending),
+        },
+    );
+}
+
+fn restore_draft(s: &mut App, id: Option<&str>) {
+    let draft = id.and_then(|id| s.drafts.remove(id)).unwrap_or_default();
+    s.composer = draft.composer;
+    s.pending = draft.pending;
+}
+
+/// Switches to another already-open session without a worker round trip.
+pub(crate) fn switch_to_open_session(s: &mut App, key: &str) -> bool {
+    let before = s.active_session.clone();
+    if !s.switch_session(key) {
+        return false;
+    }
+    stash_draft(s, before.as_deref());
+    let after = s.active_session.clone();
+    restore_draft(s, after.as_deref());
+    let _ = s.cmds.send(Cmd::SelectSession(after.clone()));
+    if s.settings_open && s.settings.section == state::SettingsSection::Mcp {
+        crate::settings::send_mcp(s, crate::mcp::Command::List);
+    }
+    crate::view::hydrate_previews(s);
+    true
+}
+
 /// Applies backend changes, then performs the reactions owned by this window.
 fn apply_event(s: &mut App, event: UiEvent) {
+    let active_target = event_targets_active(s, &event);
     let mut hydrate = false;
     let mut refresh_mcp = false;
-    let model_changed = matches!(&event, UiEvent::ModelChanged(_));
-    let restore_scoped_model = match &event {
-        UiEvent::BackendReady(_) => true,
-        UiEvent::BackendSnapshot(snapshot) => snapshot.restore_model,
-        _ => false,
-    };
-    let preserve_catalog = match &event {
-        UiEvent::PromptSubmitted { .. }
-        | UiEvent::BackendSnapshot(_)
-        | UiEvent::SessionLoaded { .. } => {
-            hydrate = true;
-            false
-        }
-        UiEvent::McpSupport(false) => {
-            s.settings.mcp_add = None;
-            false
-        }
-        UiEvent::Mcp {
-            action: crate::mcp::Action::Put,
-            ..
-        } => {
-            s.settings.mcp_add = None;
-            false
-        }
-        UiEvent::McpFailed {
-            error,
-            action: crate::mcp::Action::Put,
-        } => {
-            if let Some(add) = s.settings.mcp_add.as_mut() {
-                add.error = Some(error.clone());
-                s.mcp.loading = false;
-                return;
+    let before_session = s.active_session.clone();
+    let inner = event_payload(&event);
+    let model_changed = matches!(inner, UiEvent::ModelChanged(_));
+    let restore_scoped_model = active_target
+        && match inner {
+            UiEvent::BackendReady(_) => true,
+            UiEvent::BackendSnapshot(snapshot) => snapshot.restore_model,
+            _ => false,
+        };
+    let preserve_catalog = active_target
+        && match inner {
+            UiEvent::PromptSubmitted { .. }
+            | UiEvent::BackendSnapshot(_)
+            | UiEvent::SessionLoaded { .. } => {
+                hydrate = true;
+                false
             }
-            false
-        }
-        UiEvent::ModelChanged(_) => {
-            s.picker.open = false;
-            false
-        }
-        UiEvent::EnvironmentChanged { .. } => {
-            s.settings.environment_error = None;
-            false
-        }
-        UiEvent::EnvironmentFailed { error, .. } => {
-            s.settings.environment_error = Some(error.clone());
-            false
-        }
-        UiEvent::BackendReady(_) => {
-            s.picker.open
-                || (s.settings_open && s.settings.section == state::SettingsSection::Models)
-        }
-        _ => false,
-    };
-    if matches!(&event, UiEvent::SessionLoaded { .. })
+            UiEvent::McpSupport(false) => {
+                s.settings.mcp_add = None;
+                false
+            }
+            UiEvent::Mcp {
+                action: crate::mcp::Action::Put,
+                ..
+            } => {
+                s.settings.mcp_add = None;
+                false
+            }
+            UiEvent::McpFailed {
+                error,
+                action: crate::mcp::Action::Put,
+            } => {
+                if let Some(add) = s.settings.mcp_add.as_mut() {
+                    add.error = Some(error.clone());
+                    s.mcp.loading = false;
+                }
+                false
+            }
+            UiEvent::ModelChanged(_) => {
+                s.picker.open = false;
+                false
+            }
+            UiEvent::EnvironmentChanged { .. } => {
+                s.settings.environment_error = None;
+                false
+            }
+            UiEvent::EnvironmentFailed { error, .. } => {
+                s.settings.environment_error = Some(error.clone());
+                false
+            }
+            UiEvent::BackendReady(_) => {
+                s.picker.open
+                    || (s.settings_open && s.settings.section == state::SettingsSection::Models)
+            }
+            _ => false,
+        };
+    if active_target
+        && matches!(inner, UiEvent::SessionLoaded { .. })
         && s.settings_open
         && s.settings.section == state::SettingsSection::Mcp
     {
         refresh_mcp = true;
+    }
+    // Image previews belong to the window, so hidden-session rows need
+    // them too before a switch shows that transcript.
+    if matches!(
+        inner,
+        UiEvent::PromptSubmitted { .. }
+            | UiEvent::BackendSnapshot(_)
+            | UiEvent::SessionLoaded { .. }
+    ) {
+        hydrate = true;
     }
     rhema_desktop_backend::reduce::apply_event_with_options(
         &mut s.backend_state,
         event,
         preserve_catalog,
     );
-    if model_changed {
+    let after_session = s.active_session.clone();
+    if let (Some(before), Some(after)) = (before_session.as_deref(), after_session.as_deref())
+        && before != after
+    {
+        stash_draft(s, Some(before));
+        restore_draft(s, Some(after));
+    }
+    if model_changed && active_target {
         save_ui_prefs(s);
     }
     if restore_scoped_model && let Some(model) = s.saved_model_switch() {
