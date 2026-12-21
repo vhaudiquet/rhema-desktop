@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod icons;
+mod images;
 mod intents;
 mod palette;
 mod settings;
@@ -190,6 +191,13 @@ fn main() {
             s.backend = None;
         }),
         ("demo", demo_rows),
+        ("markdown-image", |s: &mut App| {
+            s.cfg.workspace = env!("CARGO_MANIFEST_DIR").into();
+            s.rows = vec![Row::Assistant {
+                text: "Here is the demo screenshot:\n\n![Demo screenshot](assets/demo-screenshot.png)\n\nClick the picture to enlarge it.".into(),
+                streaming: false,
+            }];
+        }),
         ("tiny-resume", |s: &mut App| {
             // The resumed tail's first rows, verbatim: a long user
             // prompt, two tool calls, one prose paragraph.
@@ -450,6 +458,9 @@ fn initial_state(
         drafts: std::collections::HashMap::new(),
         images: None,
         previews: std::collections::HashMap::new(),
+        markdown_images: crate::images::MarkdownImages::default(),
+        image_zoom: rune_kit::ImageZoom::new(),
+        viewing: None,
         window_title: None,
         focused_once: false,
     }
@@ -743,14 +754,17 @@ fn demo_live_activity(s: &mut App) {
 fn setup(s: &mut App, waker: rune::runtime::Waker) {
     let frame_waker = waker.clone();
     s.waker.set(move || frame_waker());
-    s.images = Some(rune::ImageCache::new(waker.clone()));
+    s.images = Some(std::sync::Arc::new(rune::ImageCache::new(waker.clone())));
     crate::view::hydrate_previews(s);
     waker();
 }
 
 /// Drains the worker's event feed before every frame's input routes.
-fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
+fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.image_zoom.poll(elapsed, tx) {
+        changed = true;
+    }
     while let Ok(event) = s.events.try_recv() {
         match event {
             UiEvent::BackendGeneration(generation) => {

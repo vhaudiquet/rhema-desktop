@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use rune::TextEdit;
@@ -430,6 +431,17 @@ pub struct WorkspacePicker {
     pub open: bool,
 }
 
+/// A markdown image open in the full-window preview.
+#[derive(Clone)]
+pub struct ViewingImage {
+    /// Its alt text.
+    pub alt: String,
+    /// The decoded picture.
+    pub pixels: rune::Pixels,
+    /// Its size in pixels.
+    pub natural: [f32; 2],
+}
+
 /// The whole window state. Shared fields are reached through `Deref`;
 /// chrome and edit controls remain local to this window.
 pub struct App {
@@ -452,9 +464,15 @@ pub struct App {
     pub pending: Vec<PendingImage>,
     /// Unsent composer text and attachments, keyed by session id.
     pub drafts: HashMap<String, ComposerDraft>,
-    pub images: Option<rune::ImageCache>,
+    pub images: Option<Arc<rune::ImageCache>>,
     /// Decoded sent-image previews, keyed by their inline base64 data.
     pub previews: HashMap<String, rune::Pixels>,
+    /// Markdown images resolved from the session's workspace.
+    pub markdown_images: crate::images::MarkdownImages,
+    /// The zoom and pan of the open image preview.
+    pub image_zoom: rune_kit::ImageZoom,
+    /// The markdown image open in the preview, if any.
+    pub viewing: Option<ViewingImage>,
 }
 
 impl Deref for App {
@@ -472,6 +490,17 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// Opens `image` in the full-window preview, fitted.
+    pub fn open_image(&mut self, image: ViewingImage) {
+        self.image_zoom.reset();
+        self.viewing = Some(image);
+    }
+
+    /// Closes the image preview.
+    pub fn close_image(&mut self) {
+        self.viewing = None;
+    }
+
     /// True when the session group for `key` is folded in the sidebar.
     pub fn workspace_collapsed(&self, key: &str) -> bool {
         self.prefs

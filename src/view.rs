@@ -65,6 +65,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
+    image_preview(s, cx, &k, &mut overlays);
     root(shell, overlays)
 }
 
@@ -132,6 +133,61 @@ fn content_kit(s: &App, k: &rune_kit::Kit) -> rune_kit::Kit {
     let mut ck = k.clone();
     ck.ty.body = content_style(s, k);
     ck
+}
+
+/// A message's markdown, with its pictures resolved from the session's
+/// workspace and a press opening the full-window preview.
+fn markdown(s: &App, text: &str) -> Markdown {
+    let mut m = Markdown::new(text)
+        .selectable(true)
+        .wrap_code(true)
+        .wrap_anywhere(true);
+    if let Some(cache) = s.images.clone() {
+        let images = s.markdown_images.clone();
+        let workspace = s.cfg.workspace.clone();
+        m = m.images(move |src| images.image(&cache, &workspace, src));
+    }
+    let workspace = s.cfg.workspace.clone();
+    m.image_frame(move |el, frame| {
+        let alt = frame.alt.to_owned();
+        let pixels = frame.image.pixels().clone();
+        let natural = frame
+            .image
+            .size()
+            .map(|[width, height]| [width as f32, height as f32])
+            .unwrap_or([1.0, 1.0]);
+        let path = crate::images::local_path(&workspace, frame.src);
+        let mut e = el
+            .focusable(true)
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.open_image(crate::state::ViewingImage {
+                    alt: alt.clone(),
+                    pixels: pixels.clone(),
+                    natural,
+                });
+            });
+        if let Some(path) = path {
+            e = e.image_menu(rune::ImageMenu::new(frame.image).save_path(path));
+        }
+        e
+    })
+}
+
+/// The full-window preview of a clicked markdown image, over the app's
+/// scrim.
+fn image_preview(s: &App, cx: &mut Cx<App>, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+    let Some(viewing) = &s.viewing else {
+        return;
+    };
+    let (width, height) = cx.window_size();
+    let alt = viewing.alt.trim();
+    let label = if alt.is_empty() { "Image preview" } else { alt };
+    let picture = el().key("image-preview-picture").pixels(&viewing.pixels);
+    let preview = rune_kit::Preview::new(|s: &mut App| &mut s.image_zoom, viewing.natural, picture)
+        .label(label)
+        .on_close(|s: &mut App, _tx: &mut Tx| s.close_image())
+        .build(&s.image_zoom, k, [width, height], false);
+    layer.push(preview.fill(k.c.scrim));
 }
 
 fn theme_of(s: &App) -> Theme {
@@ -553,15 +609,13 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
                 s.cmds.send(crate::state::Cmd::Resume(path.clone())).ok();
             }
         })
-        .child(
-            icon(&icons::SQUARE_TERMINAL, 14.0).color(if running {
-                t.running
-            } else if active {
-                t.accent_text
-            } else {
-                t.text3
-            }),
-        )
+        .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(if running {
+            t.running
+        } else if active {
+            t.accent_text
+        } else {
+            t.text3
+        }))
         .child(
             text(title)
                 .font(type_::LABEL)
@@ -572,12 +626,11 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
         )
         .child(
             if running {
-                text("Running").font(type_::LABEL).color(t.running)
+                text("Running").color(t.running)
             } else {
-                text(metadata)
-                    .font(type_::MONO_CAPTION.mono())
-                    .color(t.text3)
-            },
+                text(metadata).color(t.text3)
+            }
+            .font(type_::MONO_CAPTION.mono()),
         )
 }
 
@@ -789,13 +842,10 @@ fn transcript_row(s: &App, t: &Theme, k: &rune_kit::Kit, index: usize, live_show
         let Some(live) = &s.live else {
             return el();
         };
-        return col().key("live-assistant").w_full().child(
-            Markdown::new(live.text.as_str())
-                .selectable(true)
-                .wrap_code(true)
-                .wrap_anywhere(true)
-                .build(&content_kit(s, k)),
-        );
+        return col()
+            .key("live-assistant")
+            .w_full()
+            .child(markdown(s, live.text.as_str()).build(&content_kit(s, k)));
     }
     let queued_index = after_rows - usize::from(live_shown);
     let Some(queued) = s.queued.get(queued_index) else {
@@ -820,10 +870,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
             .w_full()
             .min_w(0.0)
             .child(
-                Markdown::new(text.as_str())
-                    .selectable(true)
-                    .wrap_code(true)
-                    .wrap_anywhere(true)
+                markdown(s, text.as_str())
                     .build(&content_kit(s, k))
                     .min_w(0.0),
             ),
@@ -908,7 +955,21 @@ fn user_row(
                     .fill(t.surface)
                     .border(1.0, t.border);
                 if let Some(preview) = preview {
-                    tile = tile.pixels(preview);
+                    let pixels = preview.clone();
+                    let (width, height) = preview.size();
+                    let natural = [width.max(1) as f32, height.max(1) as f32];
+                    tile = tile
+                        .pixels(preview)
+                        .focusable(true)
+                        .role("button")
+                        .label("Enlarge attached image")
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.open_image(crate::state::ViewingImage {
+                                alt: "Attached image".to_owned(),
+                                pixels: pixels.clone(),
+                                natural,
+                            });
+                        });
                 }
                 image_row = image_row.child(tile);
             }
