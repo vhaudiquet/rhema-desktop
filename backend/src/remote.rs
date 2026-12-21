@@ -25,6 +25,8 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The launcher's distinct status for a missing remote executable.
 const BROKER_NOT_INSTALLED: i32 = 42;
+/// The launcher's status for a remote broker from another wire build.
+const BROKER_OUTDATED: i32 = 43;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -210,6 +212,7 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
     };
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
     let log_name = shell_quote(&format!("{}.log", environment.name));
+    let expected_version = shell_quote(&crate::broker::version_string());
     let resume = environment
         .session_id
         .as_deref()
@@ -240,6 +243,11 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
              fi\n\
              ;;\n\
          esac\n\
+         installed=$(\"$broker\" --version 2>/dev/null || true)\n\
+         if [ \"$installed\" != {expected_version} ]; then\n\
+           printf 'remote broker is outdated: %s (expected %s)\\n' \"$installed\" {expected_version} >&2\n\
+           exit {BROKER_OUTDATED}\n\
+         fi\n\
          dir=\"$HOME/.cache/rhema/desktop\"\n\
          mkdir -p -m 700 \"$dir\"\n\
          socket=\"$dir\"/{socket_name}\n\
@@ -458,12 +466,55 @@ fn launcher_home(output: &Output) -> Result<PathBuf> {
 
 fn launch_broker(environment: &RemoteEnvironment) -> Result<(String, PathBuf)> {
     let mut output = launch_broker_once(environment)?;
-    if output.status.code() == Some(BROKER_NOT_INSTALLED) {
+    let code = output.status.code();
+    if matches!(code, Some(BROKER_NOT_INSTALLED | BROKER_OUTDATED)) {
         install_broker(environment)?;
+        if code == Some(BROKER_OUTDATED) {
+            stop_broker(environment)?;
+        }
         output = launch_broker_once(environment)?;
     }
     let home = launcher_home(&output)?;
     Ok((launcher_socket(output)?, home))
+}
+
+/// Stops a persistent broker whose wire build predates the uploaded one.
+/// It is detached and not our child, so wait on its PID instead of `wait`.
+fn stop_broker(environment: &RemoteEnvironment) -> Result<()> {
+    let socket_name = shell_quote(&format!("{}.sock", environment.name));
+    let script = format!(
+        "set -eu\n\
+         dir=\"$HOME/.cache/rhema/desktop\"\n\
+         socket=\"$dir\"/{socket_name}\n\
+         pids=$(ps -A -o pid=,comm=,args= | awk -v s=\"--socket $socket\" '($2 == \"rhema-broker\" || substr($2, length($2) - 12) == \"/rhema-broker\") && index($0, s) {{print $1}}')\n\
+         if [ -n \"$pids\" ]; then\n\
+           kill $pids 2>/dev/null || true\n\
+           i=0\n\
+           while [ \"$i\" -lt 50 ]; do\n\
+             alive=0\n\
+             for pid in $pids; do\n\
+               if kill -0 \"$pid\" 2>/dev/null; then alive=1; fi\n\
+             done\n\
+             [ \"$alive\" -eq 0 ] && break\n\
+             sleep 0.1\n\
+             i=$((i + 1))\n\
+           done\n\
+         fi\n"
+    );
+    let output = run_ssh(
+        environment,
+        &script,
+        None,
+        SSH_TIMEOUT,
+        "stopping the old remote broker",
+    )?;
+    if !output.status.success() {
+        bail!(
+            "cannot stop the old remote broker: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 /// Finds the standalone broker built beside the desktop. An explicit path is
@@ -508,9 +559,10 @@ fn verify_local_broker(path: PathBuf) -> Result<(PathBuf, String)> {
         .output()
         .with_context(|| format!("cannot run the local broker at {}", path.display()))?;
     let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if !output.status.success() || !version.starts_with("rhema-broker ") {
+    let expected = crate::broker::version_string();
+    if !output.status.success() || version != expected {
         bail!(
-            "{} is not a runnable rhema-broker executable",
+            "{} is not a matching rhema-broker executable (reports {version:?}, expected {expected:?})",
             path.display()
         );
     }
@@ -524,8 +576,8 @@ fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
 fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) -> Result<()> {
     if environment.broker_path != default_broker_path() {
         bail!(
-            "the remote broker '{}' is missing. Automatic installation only manages the default \
-             'rhema-broker' path; install this custom path manually or use the default",
+            "the remote broker '{}' is missing or outdated. Automatic installation only manages \
+             the default 'rhema-broker' path; install this custom path manually or use the default",
             environment.broker_path
         );
     }
@@ -1312,16 +1364,22 @@ mod tests {
     }
 
     fn write_broker_mock(path: &Path) {
+        let version = crate::broker::version_string();
         write_executable(
             path,
-            r#"#!/bin/sh
-if [ "${1:-}" = "--probe-socket" ]; then
+            &format!(
+                r#"#!/bin/sh
+if [ "${{1:-}}" = "--version" ]; then
+    printf '%s\n' {version}
+    exit 0
+fi
+if [ "${{1:-}}" = "--probe-socket" ]; then
     if [ -f "$2" ]; then
         exit 0
     fi
     exit 1
 fi
-if [ "${1:-}" != "--broker" ]; then
+if [ "${{1:-}}" != "--broker" ]; then
     exit 2
 fi
 shift
@@ -1339,6 +1397,8 @@ printf '%s\n' "$RHEMA_DESKTOP_ACP_COMMAND" > "$HOME/selected-rhema"
 printf '%s\n' "$PATH" > "$HOME/launcher-path"
 : > "$socket"
 "#,
+                version = shell_quote(&version),
+            ),
         );
     }
 
@@ -1389,6 +1449,9 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(script.contains("rhema_command=$(command -v \"$rhema_command\")"));
         assert!(script.contains("\"$broker\" --broker --socket"));
         assert!(script.contains("exit 42"));
+        assert!(script.contains("exit 43"));
+        assert!(script.contains("--version"));
+        assert!(script.contains("remote broker is outdated"));
         assert!(script.contains("--probe-socket"));
         assert!(!script.contains("--resume-session"));
         assert!(script.contains(">>\"$log\" 2>&1 </dev/null &"));
@@ -1558,6 +1621,39 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("not installed"));
+    }
+
+    #[test]
+    fn an_outdated_broker_has_a_distinct_launcher_status() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        write_executable(
+            &path_dir.join("rhema-broker"),
+            "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then printf '%s\\n' 'rhema-broker 0.1.0'; exit 0; fi\nexit 0\n",
+        );
+        write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
+        link_launcher_utilities(&path_dir);
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(BROKER_OUTDATED));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("remote broker is outdated"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

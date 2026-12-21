@@ -139,10 +139,11 @@ Build the server binary without the desktop or Rune:
     cargo build --release -p rhema-desktop-backend --bin rhema-broker
 
 Keep `target/release/rhema-broker` beside the desktop executable. When
-the default remote broker path is missing, the desktop uploads that
-standalone binary over SSH and installs it as
-`~/.local/bin/rhema-broker`. It checks the uploaded binary with
-`--version` before atomically moving it into place. Set
+the default remote broker is missing or reports another `--version`
+wire build, the desktop uploads that standalone binary over SSH and
+installs it as `~/.local/bin/rhema-broker`. It checks the uploaded
+binary with `--version` before atomically moving it into place, then
+stops the old broker so the next launch starts the new one. Set
 `RHEMA_DESKTOP_BROKER` to use a different local broker path, including
 in a packaged app. The desktop app is not needed on the server.
 
@@ -167,8 +168,9 @@ broker through a private Unix socket forwarded by SSH. The broker wire
 protocol is internal to Rhema Desktop; ACP still runs only between the
 broker and `rhema`.
 
-The launcher probes the socket before starting a process, so reopening
-an environment reuses its live broker. When no broker is running, it
+The launcher checks the broker's `--version` and probes the socket
+before starting a process, so reopening an environment reuses a live,
+matching broker. When no broker is running, it
 passes the learned session id with `--resume-session`; the new broker
 restores that transcript before the window attaches. Attaching to a
 live broker never sends another resume into its running turn. The

@@ -7,7 +7,7 @@ license = "MIT"
 
 [workspace]
 members = ["backend"]
-default-members = ["."]
+default-members = [".", "backend"]
 resolver = "2"
 
 [[bin]]

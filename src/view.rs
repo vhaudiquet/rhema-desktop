@@ -25,15 +25,30 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     // Where the platform's window controls sit over the bar: the
     // macOS traffic lights hold the leading edge, so the brand clears
-    // them; nothing sits over the bar on Linux.
+    // them; nothing sits over the bar on Linux. The title bar floats
+    // over both columns so the sidebar surface reaches the window top.
     let insets = cx.chrome_insets();
-    let titlebar = chrome_titlebar(s, &t, insets.leading);
+    let titlebar = chrome_titlebar(s, &t, insets.leading)
+        .absolute(0.0, insets.top)
+        .w_full();
+    overlays.push(titlebar);
+    let main_column = col()
+        .key("main-column")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.ground)
+        .child(el().w_full().h(TITLEBAR_H))
+        .child(el().key("hairline-title").w_full().h(HAIR).fill(t.border))
+        .child(main_pane(s, cx, &t, &k));
     let body = row()
         .key("body")
         .grow(1.0)
+        .h_full()
         .min_h(0.0)
         .children(s.sidebar_open.then(|| sidebar(s, &t)))
-        .child(main_pane(s, cx, &t, &k));
+        .child(main_column);
 
     let shell = col()
         .key("shell")
@@ -44,8 +59,6 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // The macOS full-screen menu bar covers this much of the top
         // when it reveals itself.
         .mt(insets.top)
-        .child(titlebar)
-        .child(el().key("hairline-title").w_full().h(HAIR).fill(t.border))
         .child(body);
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
@@ -317,6 +330,7 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .key("sidebar")
         .w(SIDEBAR_W)
         .h_full()
+        .pt(TITLEBAR_H + HAIR)
         .fill(t.surface)
         .child(header)
         .child(list)

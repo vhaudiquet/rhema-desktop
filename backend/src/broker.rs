@@ -14,7 +14,17 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-pub(crate) const WIRE_VERSION: u32 = 1;
+pub(crate) const WIRE_VERSION: u32 = 2;
+
+/// The version line identifies both the crate and the wire shape. The
+/// desktop compares it before reusing a persistent remote broker.
+pub(crate) fn version_string() -> String {
+    format!(
+        "rhema-broker {} wire {}",
+        env!("CARGO_PKG_VERSION"),
+        WIRE_VERSION
+    )
+}
 // Six 15 MiB attachments become about 120 MiB after base64 encoding.
 // Leave room for the rest of a command and for a snapshot carrying them.
 const MAX_WIRE_BYTES: usize = 256 * 1024 * 1024;
@@ -84,7 +94,7 @@ pub fn main_args() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|arg| arg == "-V" || arg == "--version") {
-        println!("rhema-broker {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", version_string());
         return Ok(());
     }
     if matches!(

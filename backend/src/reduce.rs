@@ -560,6 +560,7 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
             if let Some(workspace) = workspace {
                 s.cfg.workspace = workspace;
             }
+            stamp_active_workspace(s);
             s.rows = rows;
             s.activity = state::LiveActivity::default();
             s.mcp.snapshot = None;
@@ -578,8 +579,25 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
                 backend.model = Some(model);
             }
         }
-        UiEvent::Sessions(rows) => {
+        UiEvent::Sessions(mut rows) => {
+            let current = s.cfg.workspace.clone();
+            for row in &mut rows {
+                if row.active && row.workspace.is_none() {
+                    row.workspace = Some(current.clone());
+                }
+            }
             s.sessions = rows;
+        }
+    }
+}
+
+/// An older broker omits a session row's workspace. The active row
+/// still belongs to the workspace the loaded session reported.
+fn stamp_active_workspace(s: &mut BackendState) {
+    let current = s.cfg.workspace.clone();
+    for row in &mut s.sessions {
+        if row.active && row.workspace.is_none() {
+            row.workspace = Some(current.clone());
         }
     }
 }
@@ -825,6 +843,44 @@ mod tests {
         assert!(
             state.rows.is_empty(),
             "a stale refusal leaked into the new transcript"
+        );
+    }
+
+    #[test]
+    fn an_active_session_recovers_its_workspace_when_the_broker_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let current = dir.path().join("current-workspace");
+        let row = || state::SessionRow {
+            path: dir.path().join("active.json"),
+            title: "Active".into(),
+            saved_ms: 1,
+            active: true,
+            workspace: None,
+        };
+        let loaded = || UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: None,
+            cost: 0.0,
+            usage: None,
+            model: None,
+            thinking: rhema_core::request::ThinkingEffort::Medium,
+            workspace: Some(current.clone()),
+        };
+
+        apply_event(&mut state, loaded());
+        apply_event(&mut state, UiEvent::Sessions(vec![row()]));
+        assert_eq!(
+            state.sessions[0].workspace.as_deref(),
+            Some(current.as_path())
+        );
+
+        state.sessions.clear();
+        apply_event(&mut state, UiEvent::Sessions(vec![row()]));
+        apply_event(&mut state, loaded());
+        assert_eq!(
+            state.sessions[0].workspace.as_deref(),
+            Some(current.as_path())
         );
     }
 }
