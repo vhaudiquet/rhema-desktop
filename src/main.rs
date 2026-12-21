@@ -114,12 +114,11 @@ fn main() {
                 name: "k6".to_owned(),
                 icon: "server".to_owned(),
                 host: "dev@example.com".to_owned(),
-                workspace: "/home/dev/prjs/rhema".into(),
                 ..crate::remote::RemoteEnvironment::empty()
             };
             s.prefs.active_environment = Some(environment.name.clone());
             s.prefs.environments = vec![environment.clone()];
-            s.cfg.workspace = environment.workspace.clone();
+            s.cfg.workspace = "/home/dev/prjs/rhema".into();
             s.workspace_home = Some("/home/dev".into());
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::Environments;
@@ -505,12 +504,11 @@ fn remote_settings_scene(s: &mut App) {
         name: "k6".to_owned(),
         icon: "server".to_owned(),
         host: "dev@example.com".to_owned(),
-        workspace: "/home/dev/prjs/rhema".into(),
         ..crate::remote::RemoteEnvironment::empty()
     };
     s.prefs.active_environment = Some(environment.name.clone());
-    s.prefs.environments = vec![environment.clone()];
-    s.cfg.workspace = environment.workspace.clone();
+    s.prefs.environments = vec![environment];
+    s.cfg.workspace = "/home/dev/prjs/rhema".into();
     s.workspace_home = Some("/home/dev".into());
     s.provider_rows = Some(vec![
         crate::state::InstanceRow {

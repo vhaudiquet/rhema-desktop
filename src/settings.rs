@@ -1284,27 +1284,6 @@ fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             |add| &mut add.port,
         ))
         .child(environment_field(
-            "Default workspace for new sessions (optional)",
-            &add.workspace,
-            "Empty uses the remote home",
-            t,
-            |add| &mut add.workspace,
-        ))
-        .child(environment_field(
-            "Remote rhema-broker executable",
-            &add.broker_path,
-            "rhema-broker",
-            t,
-            |add| &mut add.broker_path,
-        ))
-        .child(environment_field(
-            "Remote rhema executable",
-            &add.rhema_path,
-            "rhema",
-            t,
-            |add| &mut add.rhema_path,
-        ))
-        .child(environment_field(
             "Identity file (optional)",
             &add.identity_file,
             "~/.ssh/id_ed25519",
@@ -1433,21 +1412,12 @@ fn save_environment(s: &mut App) {
         let name = add.name.text.trim().to_owned();
         let host = add.host.text.trim().to_owned();
         let port = add.port.text.trim().to_owned();
-        let workspace = add.workspace.text.trim().to_owned();
-        let broker_path = add.broker_path.text.trim().to_owned();
-        let rhema_path = add.rhema_path.text.trim().to_owned();
         let identity_file = add.identity_file.text.trim().to_owned();
         if name.is_empty() {
             return Err("Enter an environment name.".to_owned());
         }
         if host.is_empty() {
             return Err("Enter an SSH destination.".to_owned());
-        }
-        if broker_path.is_empty() {
-            return Err("Enter the remote rhema-broker executable path.".to_owned());
-        }
-        if rhema_path.is_empty() {
-            return Err("Enter the remote rhema executable path.".to_owned());
         }
         let port = if port.is_empty() {
             None
@@ -1464,9 +1434,6 @@ fn save_environment(s: &mut App) {
             port,
             identity_file: (!identity_file.is_empty())
                 .then(|| std::path::PathBuf::from(identity_file)),
-            workspace: std::path::PathBuf::from(workspace),
-            broker_path,
-            rhema_path,
             ..crate::remote::RemoteEnvironment::empty()
         };
         environment.validate().map_err(|error| error.to_string())?;

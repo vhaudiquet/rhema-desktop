@@ -265,10 +265,7 @@ fn edit_environment(
         incoming.session_id = None;
         incoming.socket_path = None;
     }
-    let reconnect = !same_broker
-        || previous.identity_file != incoming.identity_file
-        || previous.broker_path != incoming.broker_path
-        || previous.rhema_path != incoming.rhema_path;
+    let reconnect = !same_broker || previous.identity_file != incoming.identity_file;
     let mut environments = current.to_vec();
     environments[index] = incoming.clone();
     if let Some(name) = duplicate_environment_name(&environments) {
@@ -800,11 +797,7 @@ impl Worker {
                     self.waker.clone(),
                     generation,
                 )?;
-                let workspace = if environment.workspace.as_os_str().is_empty() {
-                    workspace_home.clone()
-                } else {
-                    environment.workspace.clone()
-                };
+                let workspace = workspace_home.clone();
                 (
                     Connection::Remote(connection),
                     workspace,
@@ -1152,12 +1145,7 @@ impl Worker {
             self.prefs.active_environment = active.clone();
             // The remote home is learned during the handshake. Until then,
             // keep the old display path only as temporary title text.
-            let workspace = if edit.environment.workspace.as_os_str().is_empty() {
-                self.cfg.workspace.clone()
-            } else {
-                edit.environment.workspace.clone()
-            };
-            self.cfg.workspace = workspace.clone();
+            let workspace = self.cfg.workspace.clone();
             self.save_prefs();
             let _ = self.events.send(UiEvent::BackendGeneration(generation));
             let _ = self.events.send(UiEvent::EnvironmentsChanged(
@@ -2094,7 +2082,6 @@ mod tests {
         RemoteEnvironment {
             name: name.to_owned(),
             host: "dev@example.com".to_owned(),
-            workspace: PathBuf::from("/work/project"),
             ..RemoteEnvironment::empty()
         }
     }
@@ -2163,13 +2150,11 @@ mod tests {
         current.socket_path = Some("/tmp/live.sock".to_owned());
         let mut incoming = environment("box");
         incoming.icon = "pc-case".to_owned();
-        incoming.workspace = PathBuf::from("/work/other");
 
         let edit = edit_environment(&[current], "box", incoming).unwrap();
 
         assert!(!edit.reconnect);
         assert_eq!(edit.environment.icon, "pc-case");
-        assert_eq!(edit.environment.workspace, PathBuf::from("/work/other"));
         assert_eq!(edit.environment.session_id.as_deref(), Some("live-session"));
         assert_eq!(
             edit.environment.socket_path.as_deref(),
@@ -2178,11 +2163,11 @@ mod tests {
     }
 
     #[test]
-    fn environment_edit_reconnects_for_executable_changes_without_losing_the_session() {
+    fn environment_edit_reconnects_for_identity_changes_without_losing_the_session() {
         let mut current = environment("box");
         current.session_id = Some("live-session".to_owned());
         let mut incoming = environment("box");
-        incoming.broker_path = "/opt/rhema/bin/rhema-broker".to_owned();
+        incoming.identity_file = Some(PathBuf::from("~/.ssh/id_ed25519"));
 
         let edit = edit_environment(&[current], "box", incoming).unwrap();
 

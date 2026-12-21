@@ -557,7 +557,6 @@ mod prefs_tests {
         crate::remote::RemoteEnvironment {
             name: name.to_owned(),
             host: "dev@example.com".to_owned(),
-            workspace: PathBuf::from("/work/project"),
             ..crate::remote::RemoteEnvironment::empty()
         }
     }

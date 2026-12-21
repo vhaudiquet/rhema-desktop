@@ -85,8 +85,8 @@ rendered) instead of a terminal grid.
 - **Remote environments** attach over SSH to a persistent, standalone
   broker. The broker owns the remote `rhema acp` subprocess and keeps
   the conversation state between window attachments. Settings stores the host,
-  an optional default workspace, executable paths, and the learned session
-  without storing SSH secrets. Closing the window detaches only its SSH forward;
+  icon, port, identity file, and the learned session without storing SSH
+  secrets. Closing the window detaches only its SSH forward;
   the remote turn and its jobs keep running.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
   of the titlebar (Rune's chrome insets); the full-screen menu bar
@@ -123,29 +123,24 @@ one:
 
 ## Remote environments
 
-Open **Settings**, then **Environments**, and add a name, SSH host, and the
-remote `rhema-broker` and `rhema` executable paths. A default workspace for
-new sessions is optional. The host uses OpenSSH syntax such as
-`user@example.com`. Port and identity file are optional. SSH keys and agent
-forwarding stay in OpenSSH's own configuration and stores. Bare executable
-names are resolved with `command -v` using the remote SSH session's `PATH`, in
-its existing order. A path containing `/` is used directly. Each saved
-environment has an Edit button for all of these fields and its title-bar icon.
-Icon and default-workspace edits keep the current attachment. Name, SSH,
-identity-file, and executable-path edits reconnect an active environment; a
-new name or SSH destination does not inherit the old endpoint's saved session.
-The automatically installed `~/.local/bin/rhema-broker` is a fallback when the
-default broker name is absent from `PATH`. Interactive shell profiles do not
-always run for SSH commands, so make the executable directory available to the
-remote SSH `PATH`
-or enter an explicit path.
+Open **Settings**, then **Environments**, and add a name and SSH host. The host
+uses OpenSSH syntax such as `user@example.com`. Port and identity file are
+optional. SSH keys and agent forwarding stay in OpenSSH's own configuration and
+stores. The launcher finds `rhema-broker` and `rhema` with `command -v` using
+the remote SSH session's `PATH`, in its existing order. The automatically
+installed `~/.local/bin/rhema-broker` is a fallback when `PATH` has no broker.
+Interactive shell profiles do not always run for SSH commands, so make the
+executable directories available to the remote SSH `PATH`. Each saved
+environment has an Edit button for its fields and title-bar icon. Icon edits
+keep the current attachment. Name, SSH, and identity-file edits reconnect an
+active environment; a new name or SSH destination does not inherit the old
+endpoint's saved session.
 
 The environment belongs to the SSH host and port, not to one project. Duplicate
 destinations are rejected. Its sidebar groups sessions from every workspace
 under workspace headings. Resume sends the session's directory back to ACP.
 After a resume, a new conversation starts in the same workspace. Before the
-first resume, it uses the environment's default workspace or the remote home
-when that field is empty.
+first resume, it starts in the remote home.
 
 Environments is the first settings section. Providers and Models follow the
 selected environment. Provider edits run through that environment's broker;
@@ -156,7 +151,7 @@ Build the server binary without the desktop or Rune:
     cargo build --release -p rhema-desktop-backend --bin rhema-broker
 
 Keep `target/release/rhema-broker` beside the desktop executable. When
-the default remote broker is missing or reports another `--version`
+the remote broker is missing or reports another `--version`
 wire build, the desktop uploads that standalone binary over SSH and
 installs it as `~/.local/bin/rhema-broker`. It checks the uploaded
 binary with `--version` before atomically moving it into place, then
@@ -170,14 +165,14 @@ there. Provide a matching binary through `RHEMA_DESKTOP_BROKER`, or
 install it manually for cross-platform attachments. A compatible
 `rhema` binary must also be installed on the server. Use the same Rhema
 Desktop release for the local app and remote broker. Environments saved
-by older versions remain readable, but edit their executable path to
-point at `rhema-broker`.
+by older versions remain readable; their workspace and executable fields
+are ignored.
 
 The desktop starts a broker with the equivalent of:
 
     rhema-broker \
       --socket "$HOME/.cache/rhema/desktop/<name>.sock" \
-      --workspace /remote/worktree
+      --workspace "$HOME"
 
 The broker starts `rhema acp --protocol v2` itself. It owns that agent,
 the session state, and the live event stream. A window attaches to the

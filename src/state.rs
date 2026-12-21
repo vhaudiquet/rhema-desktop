@@ -168,18 +168,11 @@ pub struct AddEnvironment {
     pub host: TextEdit,
     pub port: TextEdit,
     pub identity_file: TextEdit,
-    pub workspace: TextEdit,
-    pub broker_path: TextEdit,
-    pub rhema_path: TextEdit,
     pub error: Option<String>,
 }
 
 impl Default for AddEnvironment {
     fn default() -> Self {
-        let mut broker_path = TextEdit::default();
-        broker_path.text = "rhema-broker".to_owned();
-        let mut rhema_path = TextEdit::default();
-        rhema_path.text = "rhema".to_owned();
         Self {
             original_name: None,
             name: TextEdit::default(),
@@ -187,9 +180,6 @@ impl Default for AddEnvironment {
             host: TextEdit::default(),
             port: TextEdit::default(),
             identity_file: TextEdit::default(),
-            workspace: TextEdit::default(),
-            broker_path,
-            rhema_path,
             error: None,
         }
     }
@@ -229,9 +219,6 @@ impl AddEnvironment {
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             ),
-            workspace: field(environment.workspace.to_string_lossy()),
-            broker_path: field(environment.broker_path.clone()),
-            rhema_path: field(environment.rhema_path.clone()),
             error: None,
         }
     }
@@ -249,9 +236,6 @@ mod environment_form_tests {
             host: "dev@example.com".to_owned(),
             port: Some(2222),
             identity_file: Some("~/.ssh/id_ed25519".into()),
-            workspace: "/work/project".into(),
-            broker_path: "/opt/rhema-broker".to_owned(),
-            rhema_path: "/opt/rhema".to_owned(),
             session_id: Some("worker-owned".to_owned()),
             socket_path: Some("/tmp/worker-owned.sock".to_owned()),
         };
@@ -264,9 +248,6 @@ mod environment_form_tests {
         assert_eq!(form.host.text, "dev@example.com");
         assert_eq!(form.port.text, "2222");
         assert_eq!(form.identity_file.text, "~/.ssh/id_ed25519");
-        assert_eq!(form.workspace.text, "/work/project");
-        assert_eq!(form.broker_path.text, "/opt/rhema-broker");
-        assert_eq!(form.rhema_path.text, "/opt/rhema");
     }
 }
 
@@ -502,6 +483,9 @@ pub struct App {
     pub previews: HashMap<String, rune::Pixels>,
     /// Markdown images resolved from the session's workspace.
     pub markdown_images: crate::images::MarkdownImages,
+    /// The page shown by each markdown image gallery, keyed by its
+    /// transcript row and segment.
+    pub gallery_pages: HashMap<String, usize>,
     /// The zoom and pan of the open image preview.
     pub image_zoom: rune_kit::ImageZoom,
     /// The markdown image open in the preview, if any.

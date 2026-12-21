@@ -82,20 +82,6 @@ pub struct RemoteEnvironment {
     /// An optional identity file passed to `ssh -i`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity_file: Option<PathBuf>,
-    /// An optional absolute default workspace for new sessions. Empty uses
-    /// the remote home. Listing and resume use each session's own workspace.
-    #[serde(default)]
-    pub workspace: PathBuf,
-    /// The standalone `rhema-broker` executable on the remote machine.
-    #[serde(
-        rename = "desktop_path",
-        alias = "broker_path",
-        default = "default_broker_path"
-    )]
-    pub broker_path: String,
-    /// The `rhema` executable the broker drives, without arguments.
-    #[serde(default = "default_rhema_path")]
-    pub rhema_path: String,
     /// The live session to resume on the next attachment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -104,16 +90,8 @@ pub struct RemoteEnvironment {
     pub socket_path: Option<String>,
 }
 
-fn default_broker_path() -> String {
-    "rhema-broker".to_owned()
-}
-
-fn default_rhema_path() -> String {
-    "rhema".to_owned()
-}
-
 impl RemoteEnvironment {
-    /// A form-ready record with the normal remote executable.
+    /// A form-ready record with the default icon.
     pub fn empty() -> Self {
         Self {
             name: String::new(),
@@ -121,9 +99,6 @@ impl RemoteEnvironment {
             host: String::new(),
             port: None,
             identity_file: None,
-            workspace: PathBuf::new(),
-            broker_path: default_broker_path(),
-            rhema_path: default_rhema_path(),
             session_id: None,
             socket_path: None,
         }
@@ -154,21 +129,9 @@ impl RemoteEnvironment {
         if self.port == Some(0) {
             bail!("The SSH port must be between 1 and 65535.");
         }
-        if !self.workspace.as_os_str().is_empty() && !self.workspace.is_absolute() {
-            bail!("The default remote workspace must be an absolute path.");
-        }
-        if self.broker_path.trim().is_empty() {
-            bail!("Enter the remote rhema-broker executable path.");
-        }
-        if self.rhema_path.trim().is_empty() {
-            bail!("Enter the remote rhema executable path.");
-        }
         for (label, value) in [
             ("host", self.host.as_str()),
-            ("broker path", self.broker_path.as_str()),
-            ("rhema path", self.rhema_path.as_str()),
             ("session id", self.session_id.as_deref().unwrap_or_default()),
-            ("workspace", self.workspace.to_string_lossy().as_ref()),
         ] {
             if value
                 .chars()
@@ -199,17 +162,10 @@ pub fn shell_quote(value: &str) -> String {
 /// The idempotent remote launcher. Starting a second broker while one is
 /// live is harmless: the listener keeps its socket and the new process exits.
 /// The launcher prints the remote home and the absolute socket path.
-/// Bare names use the remote PATH in order. The installed default broker is
-/// only a fallback when PATH has no broker with that name.
+/// Both executables are found on the remote PATH in order. The installed
+/// broker at ~/.local/bin is only a fallback when PATH has no rhema-broker.
 fn launcher_script(environment: &RemoteEnvironment) -> String {
-    let broker = shell_quote(&environment.broker_path);
-    let rhema = shell_quote(&environment.rhema_path);
     let acp_args = shell_quote("acp --protocol v2");
-    let workspace = if environment.workspace.as_os_str().is_empty() {
-        "\"$HOME\"".to_owned()
-    } else {
-        shell_quote(&environment.workspace.to_string_lossy())
-    };
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
     let log_name = shell_quote(&format!("{}.log", environment.name));
     let expected_version = shell_quote(&crate::broker::version_string());
@@ -224,25 +180,15 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
          printf 'RHEMA_DESKTOP_HOME=%s\\n' \"$HOME\"\n\
          PATH=\"${{PATH:-/usr/bin:/bin}}\"\n\
          export PATH\n\
-         broker={broker}\n\
-         case \"$broker\" in\n\
-           */*)\n\
-             if [ ! -x \"$broker\" ]; then\n\
-               printf 'remote broker is not executable: %s\\n' \"$broker\" >&2\n\
-               exit {BROKER_NOT_INSTALLED}\n\
-             fi\n\
-             ;;\n\
-           *)\n\
-             if command -v \"$broker\" >/dev/null 2>&1; then\n\
-               broker=$(command -v \"$broker\")\n\
-             elif [ \"$broker\" = 'rhema-broker' ] && [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
-               broker=\"$HOME/.local/bin/rhema-broker\"\n\
-             else\n\
-               printf 'remote broker is not installed: %s\\n' \"$broker\" >&2\n\
-               exit {BROKER_NOT_INSTALLED}\n\
-             fi\n\
-             ;;\n\
-         esac\n\
+         broker='rhema-broker'\n\
+         if command -v \"$broker\" >/dev/null 2>&1; then\n\
+           broker=$(command -v \"$broker\")\n\
+         elif [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
+           broker=\"$HOME/.local/bin/rhema-broker\"\n\
+         else\n\
+           printf 'remote broker is not installed: %s\\n' \"$broker\" >&2\n\
+           exit {BROKER_NOT_INSTALLED}\n\
+         fi\n\
          installed=$(\"$broker\" --version 2>/dev/null || true)\n\
          if [ \"$installed\" != {expected_version} ]; then\n\
            printf 'remote broker is outdated: %s (expected %s)\\n' \"$installed\" {expected_version} >&2\n\
@@ -256,24 +202,14 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
            printf '%s\\n' \"$socket\"\n\
            exit 0\n\
          fi\n\
-         rhema_command={rhema}\n\
-         case \"$rhema_command\" in\n\
-           */*)\n\
-             if [ ! -x \"$rhema_command\" ]; then\n\
-               printf 'remote rhema is not executable: %s\\n' \"$rhema_command\" >&2\n\
-               exit 1\n\
-             fi\n\
-             ;;\n\
-           *)\n\
-             if command -v \"$rhema_command\" >/dev/null 2>&1; then\n\
-               rhema_command=$(command -v \"$rhema_command\")\n\
-             else\n\
-               printf 'remote rhema is not installed: %s\\n' \"$rhema_command\" >&2\n\
-               exit 1\n\
-             fi\n\
-             ;;\n\
-         esac\n\
-         nohup env RHEMA_DESKTOP_ACP_COMMAND=\"$rhema_command\" RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace {workspace}{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
+         rhema_command='rhema'\n\
+         if command -v \"$rhema_command\" >/dev/null 2>&1; then\n\
+           rhema_command=$(command -v \"$rhema_command\")\n\
+         else\n\
+           printf 'remote rhema is not installed: %s\\n' \"$rhema_command\" >&2\n\
+           exit 1\n\
+         fi\n\
+         nohup env RHEMA_DESKTOP_ACP_COMMAND=\"$rhema_command\" RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace \"$HOME\"{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
          broker_pid=$!\n\
          i=0\n\
          while ! \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1; do\n\
@@ -574,13 +510,6 @@ fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
 }
 
 fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) -> Result<()> {
-    if environment.broker_path != default_broker_path() {
-        bail!(
-            "the remote broker '{}' is missing or outdated. Automatic installation only manages \
-             the default 'rhema-broker' path; install this custom path manually or use the default",
-            environment.broker_path
-        );
-    }
     let (path, version) = local_broker()?;
     upload_broker(ssh, environment, &path, &version)
 }
@@ -1435,9 +1364,6 @@ mod tests {
             host: "dev@example.com".to_owned(),
             port: Some(2222),
             identity_file: None,
-            workspace: PathBuf::from("/work/project"),
-            broker_path: "rhema-broker".to_owned(),
-            rhema_path: "rhema".to_owned(),
             session_id: None,
             socket_path: None,
         }
@@ -1796,30 +1722,20 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     }
 
     #[test]
-    fn automatic_install_does_not_replace_a_custom_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let ssh = fake_ssh(temp.path(), &temp.path().join("home"));
-        let mut environment = environment();
-        environment.broker_path = "/opt/rhema/bin/rhema-broker".to_owned();
-        let error = install_broker_using(&ssh, &environment)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("custom path"), "{error}");
-    }
-
-    #[test]
-    fn saved_desktop_paths_remain_readable() {
+    fn saved_records_with_removed_fields_remain_readable() {
         let saved = br#"{
             "name": "box-1",
             "host": "dev@example.com",
             "workspace": "/work/project",
-            "desktop_path": "/opt/rhema-desktop"
+            "desktop_path": "/opt/rhema-desktop",
+            "rhema_path": "/opt/rhema"
         }"#;
         let environment: RemoteEnvironment = serde_json::from_slice(saved).unwrap();
-        assert_eq!(environment.broker_path, "/opt/rhema-desktop");
+        environment.validate().unwrap();
         let encoded = serde_json::to_value(&environment).unwrap();
-        assert_eq!(encoded["desktop_path"], "/opt/rhema-desktop");
-        assert!(encoded.get("broker_path").is_none());
+        assert!(encoded.get("desktop_path").is_none());
+        assert!(encoded.get("workspace").is_none());
+        assert!(encoded.get("rhema_path").is_none());
         assert_eq!(environment.icon, DEFAULT_ENVIRONMENT_ICON);
         assert!(encoded.get("icon").is_none());
     }
@@ -1848,7 +1764,6 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             "host": "dev@example.com"
         }))
         .unwrap();
-        assert!(env.workspace.as_os_str().is_empty());
         env.validate().unwrap();
         let script = launcher_script(&env);
         assert!(script.contains("--workspace \"$HOME\""));
@@ -1869,9 +1784,6 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(env.validate().is_err());
         let mut env = environment();
         env.name = "bad;touch /tmp/no".to_owned();
-        assert!(env.validate().is_err());
-        let mut env = environment();
-        env.workspace = PathBuf::from("relative");
         assert!(env.validate().is_err());
         let mut env = environment();
         env.port = Some(0);
