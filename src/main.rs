@@ -108,6 +108,23 @@ fn main() {
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::Environments;
         }),
+        ("environment-edit", |s: &mut App| {
+            let environment = crate::remote::RemoteEnvironment {
+                name: "k6".to_owned(),
+                icon: "square-terminal".to_owned(),
+                host: "dev@example.com".to_owned(),
+                workspace: "/home/dev/prjs/rhema".into(),
+                ..crate::remote::RemoteEnvironment::empty()
+            };
+            s.prefs.active_environment = Some(environment.name.clone());
+            s.prefs.environments = vec![environment.clone()];
+            s.cfg.workspace = environment.workspace.clone();
+            s.workspace_home = Some("/home/dev".into());
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Environments;
+            s.settings.environment_add =
+                Some(crate::state::AddEnvironment::from_environment(&environment));
+        }),
         ("appearance", |s: &mut App| {
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::Appearance;

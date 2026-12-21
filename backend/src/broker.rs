@@ -652,6 +652,10 @@ mod tests {
         assert!(!remote_command(&Cmd::SelectEnvironment(None)));
         assert!(!remote_command(&Cmd::RebuildBackend));
         assert!(!remote_command(&Cmd::PrefsChanged(Box::default())));
+        assert!(!remote_command(&Cmd::EditEnvironment {
+            original_name: "box".to_owned(),
+            environment: crate::remote::RemoteEnvironment::empty(),
+        }));
     }
 
     #[test]

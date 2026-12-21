@@ -127,10 +127,13 @@ impl AddProvider {
     }
 }
 
-/// The add-environment dialog's editable fields.
+/// The environment dialog's editable fields. `original_name` is set when
+/// the form edits a saved record instead of adding a new one.
 #[derive(Debug, Clone)]
 pub struct AddEnvironment {
+    pub original_name: Option<String>,
     pub name: TextEdit,
+    pub icon: String,
     pub host: TextEdit,
     pub port: TextEdit,
     pub identity_file: TextEdit,
@@ -147,7 +150,9 @@ impl Default for AddEnvironment {
         let mut rhema_path = TextEdit::default();
         rhema_path.text = "rhema".to_owned();
         Self {
+            original_name: None,
             name: TextEdit::default(),
+            icon: rhema_desktop_backend::remote::DEFAULT_ENVIRONMENT_ICON.to_owned(),
             host: TextEdit::default(),
             port: TextEdit::default(),
             identity_file: TextEdit::default(),
@@ -156,6 +161,81 @@ impl Default for AddEnvironment {
             rhema_path,
             error: None,
         }
+    }
+}
+
+impl AddEnvironment {
+    /// Opens the same form with every saved field populated for editing.
+    pub fn from_environment(environment: &crate::remote::RemoteEnvironment) -> Self {
+        fn field(value: impl Into<String>) -> TextEdit {
+            let mut edit = TextEdit::default();
+            edit.text = value.into();
+            edit
+        }
+
+        let icon = if rhema_desktop_backend::remote::ENVIRONMENT_ICONS
+            .contains(&environment.icon.as_str())
+        {
+            environment.icon.clone()
+        } else {
+            rhema_desktop_backend::remote::DEFAULT_ENVIRONMENT_ICON.to_owned()
+        };
+        Self {
+            original_name: Some(environment.name.clone()),
+            name: field(environment.name.clone()),
+            icon,
+            host: field(environment.host.clone()),
+            port: field(
+                environment
+                    .port
+                    .map(|port| port.to_string())
+                    .unwrap_or_default(),
+            ),
+            identity_file: field(
+                environment
+                    .identity_file
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+            workspace: field(environment.workspace.to_string_lossy()),
+            broker_path: field(environment.broker_path.clone()),
+            rhema_path: field(environment.rhema_path.clone()),
+            error: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod environment_form_tests {
+    use super::*;
+
+    #[test]
+    fn editing_populates_every_saved_environment_field() {
+        let environment = crate::remote::RemoteEnvironment {
+            name: "box-1".to_owned(),
+            icon: "square-terminal".to_owned(),
+            host: "dev@example.com".to_owned(),
+            port: Some(2222),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            workspace: "/work/project".into(),
+            broker_path: "/opt/rhema-broker".to_owned(),
+            rhema_path: "/opt/rhema".to_owned(),
+            session_id: Some("worker-owned".to_owned()),
+            socket_path: Some("/tmp/worker-owned.sock".to_owned()),
+        };
+
+        let form = AddEnvironment::from_environment(&environment);
+
+        assert_eq!(form.original_name.as_deref(), Some("box-1"));
+        assert_eq!(form.name.text, "box-1");
+        assert_eq!(form.icon, "square-terminal");
+        assert_eq!(form.host.text, "dev@example.com");
+        assert_eq!(form.port.text, "2222");
+        assert_eq!(form.identity_file.text, "~/.ssh/id_ed25519");
+        assert_eq!(form.workspace.text, "/work/project");
+        assert_eq!(form.broker_path.text, "/opt/rhema-broker");
+        assert_eq!(form.rhema_path.text, "/opt/rhema");
     }
 }
 

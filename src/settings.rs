@@ -602,9 +602,8 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
         "environment-local".to_owned(),
         "This machine".to_owned(),
         "Local rhema process".to_owned(),
-        None,
         s.prefs.active_environment.is_none(),
-        false,
+        None,
     ));
     for (index, environment) in s.prefs.environments.iter().enumerate() {
         let name = environment.name.clone();
@@ -615,9 +614,8 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
             format!("environment-{index}"),
             name.clone(),
             environment.host.clone(),
-            Some(name.clone()),
             s.prefs.active_environment.as_deref() == Some(name.as_str()),
-            true,
+            Some(environment.clone()),
         ));
     }
     pane
@@ -631,12 +629,22 @@ fn environment_row(
     key: String,
     name: String,
     secondary: String,
-    target: Option<String>,
     selected: bool,
-    removable: bool,
+    environment: Option<crate::remote::RemoteEnvironment>,
 ) -> El {
     let connected = selected && !s.environment_connecting && s.backend.is_some();
     let connecting = selected && !connected && s.environment_connecting;
+    let target = environment
+        .as_ref()
+        .map(|environment| environment.name.clone());
+    let removable = environment.is_some();
+    let glyph = environment.as_ref().map(|environment| {
+        icon(
+            icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
+            16.0,
+        )
+        .color(t.text3)
+    });
     let remove_name = name.clone();
     let mut actions = row().gap(space::S2).center_y();
     if connected {
@@ -665,7 +673,18 @@ fn environment_row(
                 .build(k),
         );
     }
-    if removable {
+    if let Some(edit) = environment {
+        actions = actions.child(
+            Button::new("Edit")
+                .variant(ButtonVariant::Ghost)
+                .icon(&icons::FILE_PEN)
+                .on_press(move |s: &mut App| {
+                    s.settings.environment_error = None;
+                    s.settings.environment_add =
+                        Some(crate::state::AddEnvironment::from_environment(&edit));
+                })
+                .build(k),
+        );
         actions = actions.child(
             Button::new("Remove")
                 .variant(ButtonVariant::Ghost)
@@ -673,6 +692,28 @@ fn environment_row(
                 .build(k),
         );
     }
+    let identity = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(name).truncate().font(type_::LABEL).color(t.text))
+        .child(
+            text(secondary)
+                .truncate()
+                .font(crate::view::mono_ui())
+                .color(t.text3),
+        );
+    let identity = if let Some(glyph) = glyph {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(space::S2)
+            .center_y()
+            .child(glyph)
+            .child(identity)
+    } else {
+        identity
+    };
     row()
         .key(key)
         .w_full()
@@ -682,19 +723,7 @@ fn environment_row(
         .radius(radius::MD)
         .fill(t.surface)
         .border(1.0, t.border)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(name).truncate().font(type_::LABEL).color(t.text))
-                .child(
-                    text(secondary)
-                        .truncate()
-                        .font(crate::view::mono_ui())
-                        .color(t.text3),
-                ),
-        )
+        .child(identity)
         .child(actions)
 }
 
@@ -743,6 +772,7 @@ fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let Some(add) = &s.settings.environment_add else {
         return;
     };
+    let editing = add.original_name.is_some();
     let mut form = col()
         .key("environment-form")
         .w_full()
@@ -751,6 +781,7 @@ fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .child(environment_field("Name", &add.name, "dev-box", t, |add| {
             &mut add.name
         }))
+        .child(environment_icon_field(&add.icon, t))
         .child(environment_field(
             "SSH destination",
             &add.host,
@@ -821,14 +852,66 @@ fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     .build(k),
             ),
     );
-    Dialog::new("add-environment-dialog", "Add environment")
-        .open(true)
-        .width(560.0)
-        .fit()
-        .body_scrollable(true)
-        .on_close(|s: &mut App| s.settings.environment_add = None)
-        .child(form)
-        .build(k, layer);
+    Dialog::new(
+        "add-environment-dialog",
+        if editing {
+            "Edit environment"
+        } else {
+            "Add environment"
+        },
+    )
+    .open(true)
+    .width(560.0)
+    .fit()
+    .body_scrollable(true)
+    .on_close(|s: &mut App| s.settings.environment_add = None)
+    .child(form)
+    .build(k, layer);
+}
+
+fn environment_icon_field(selected: &str, t: &Theme) -> El {
+    col()
+        .key("environment-icon-field")
+        .w_full()
+        .gap(space::S2)
+        .child(text("Title bar icon").font(type_::LABEL).color(t.text2))
+        .child(
+            row()
+                .gap(space::S2)
+                .children(crate::remote::ENVIRONMENT_ICONS.iter().map(|name| {
+                    let icon_name = (*name).to_owned();
+                    let label_name = icon_name.clone();
+                    let is_selected = selected == icon_name;
+                    el().key(format!("environment-icon-{icon_name}"))
+                        .role("button")
+                        .label(format!("Use {label_name} icon"))
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(radius::SM)
+                        .fill(if is_selected {
+                            t.accent
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(if is_selected { t.accent } else { t.elevated })
+                        .on_press(move |s: &mut App| {
+                            if let Some(add) = s.settings.environment_add.as_mut() {
+                                add.icon = icon_name.clone();
+                            }
+                        })
+                        .child(
+                            icon(
+                                icons::environment_icon(name).expect("the icon list has a glyph"),
+                                17.0,
+                            )
+                            .color(if is_selected {
+                                t.on_accent
+                            } else {
+                                t.text2
+                            }),
+                        )
+                })),
+        )
 }
 
 fn environment_field(
@@ -859,6 +942,7 @@ fn save_environment(s: &mut App) {
             .environment_add
             .as_ref()
             .expect("the save button only exists in the form");
+        let original_name = add.original_name.clone();
         let name = add.name.text.trim().to_owned();
         let host = add.host.text.trim().to_owned();
         let port = add.port.text.trim().to_owned();
@@ -888,6 +972,7 @@ fn save_environment(s: &mut App) {
         };
         let environment = crate::remote::RemoteEnvironment {
             name,
+            icon: add.icon.clone(),
             host,
             port,
             identity_file: (!identity_file.is_empty())
@@ -898,17 +983,21 @@ fn save_environment(s: &mut App) {
             ..crate::remote::RemoteEnvironment::empty()
         };
         environment.validate().map_err(|error| error.to_string())?;
-        validate_environment_uniqueness(s, &environment)?;
-        Ok(environment)
+        validate_environment_uniqueness(s, &environment, original_name.as_deref())?;
+        Ok((original_name, environment))
     })();
     match result {
-        Ok(environment) => {
-            s.prefs.environments.push(environment);
-            let updated = s.prefs.environments.clone();
-            if s.cmds
-                .send(crate::state::Cmd::EnvironmentsChanged(updated))
-                .is_err()
-            {
+        Ok((original_name, environment)) => {
+            let command = if let Some(original_name) = original_name {
+                crate::state::Cmd::EditEnvironment {
+                    original_name,
+                    environment,
+                }
+            } else {
+                s.prefs.environments.push(environment);
+                crate::state::Cmd::EnvironmentsChanged(s.prefs.environments.clone())
+            };
+            if s.cmds.send(command).is_err() {
                 if let Some(add) = s.settings.environment_add.as_mut() {
                     add.error = Some("The agent connection is closed.".to_owned());
                 }
@@ -927,19 +1016,18 @@ fn save_environment(s: &mut App) {
 fn validate_environment_uniqueness(
     s: &App,
     environment: &crate::remote::RemoteEnvironment,
+    original_name: Option<&str>,
 ) -> Result<(), String> {
-    if s.prefs
-        .environments
-        .iter()
-        .any(|existing| existing.name == environment.name)
-    {
+    if s.prefs.environments.iter().any(|existing| {
+        Some(existing.name.as_str()) != original_name && existing.name == environment.name
+    }) {
         return Err("An environment with that name already exists.".to_owned());
     }
-    if s.prefs
-        .environments
-        .iter()
-        .any(|existing| existing.host == environment.host && existing.port == environment.port)
-    {
+    if s.prefs.environments.iter().any(|existing| {
+        Some(existing.name.as_str()) != original_name
+            && existing.host == environment.host
+            && existing.port == environment.port
+    }) {
         return Err("An environment for that SSH host and port already exists.".to_owned());
     }
     Ok(())

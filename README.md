@@ -110,10 +110,15 @@ new sessions is optional. The host uses OpenSSH syntax such as
 `user@example.com`. Port and identity file are optional. SSH keys and agent
 forwarding stay in OpenSSH's own configuration and stores. Bare executable
 names are resolved with `command -v` using the remote SSH session's `PATH`, in
-its existing order. A path containing `/` is used directly. The automatically
-installed `~/.local/bin/rhema-broker` is a fallback when the default broker name
-is absent from `PATH`. Interactive shell profiles do not always run for SSH
-commands, so make the executable directory available to the remote SSH `PATH`
+its existing order. A path containing `/` is used directly. Each saved
+environment has an Edit button for all of these fields and its title-bar icon.
+Icon and default-workspace edits keep the current attachment. Name, SSH,
+identity-file, and executable-path edits reconnect an active environment; a
+new name or SSH destination does not inherit the old endpoint's saved session.
+The automatically installed `~/.local/bin/rhema-broker` is a fallback when the
+default broker name is absent from `PATH`. Interactive shell profiles do not
+always run for SSH commands, so make the executable directory available to the
+remote SSH `PATH`
 or enter an explicit path.
 
 The environment belongs to the SSH host and port, not to one project. Duplicate

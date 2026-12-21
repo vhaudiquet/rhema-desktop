@@ -130,20 +130,34 @@ fn theme_of(s: &App) -> Theme {
 
 fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
-    let workspace_label = match s.active_environment() {
-        Some(environment) => format!(
-            "{} · {}",
-            environment.name,
-            folder_label(&prefix, &parents, &folder)
-        ),
-        None => folder_label(&prefix, &parents, &folder),
+    let folder = folder_label(&prefix, &parents, &folder);
+    let workspace_title = match s.active_environment() {
+        Some(environment) => row()
+            .key("workspace-title")
+            .max_w(420.0)
+            .gap(space::S2)
+            .center_y()
+            .child(
+                icon(
+                    icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
+                    14.0,
+                )
+                .color(t.text2),
+            )
+            .child(
+                text(format!("{} · {}", environment.name, folder))
+                    .font(mono_ui())
+                    .color(t.text2)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        None => text(folder)
+            .key("workspace-title")
+            .font(mono_ui())
+            .color(t.text2)
+            .truncate()
+            .max_w(420.0),
     };
-    let workspace_title = text(workspace_label)
-        .key("workspace-title")
-        .font(mono_ui())
-        .color(t.text2)
-        .truncate()
-        .max_w(420.0);
 
     row()
         .key("titlebar")

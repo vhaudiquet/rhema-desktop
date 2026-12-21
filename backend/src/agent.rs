@@ -225,6 +225,62 @@ fn merge_environments(
         .collect()
 }
 
+/// The validated result of replacing one saved environment.
+#[derive(Debug)]
+struct EnvironmentEdit {
+    environments: Vec<RemoteEnvironment>,
+    environment: RemoteEnvironment,
+    reconnect: bool,
+}
+
+/// Edits a record without letting stale UI metadata overwrite the worker's
+/// live session. A different broker endpoint must not inherit the old session.
+fn edit_environment(
+    current: &[RemoteEnvironment],
+    original_name: &str,
+    mut incoming: RemoteEnvironment,
+) -> Result<EnvironmentEdit, String> {
+    let Some(index) = current
+        .iter()
+        .position(|environment| environment.name == original_name)
+    else {
+        return Err(format!(
+            "environment {original_name:?} is not in the saved list"
+        ));
+    };
+    incoming.validate().map_err(|error| error.to_string())?;
+    let previous = current[index].clone();
+    let same_broker = previous.name == incoming.name
+        && previous.host == incoming.host
+        && previous.port == incoming.port;
+    if same_broker {
+        incoming.session_id = previous.session_id.clone();
+        incoming.socket_path = previous.socket_path.clone();
+    } else {
+        incoming.session_id = None;
+        incoming.socket_path = None;
+    }
+    let reconnect = !same_broker
+        || previous.identity_file != incoming.identity_file
+        || previous.broker_path != incoming.broker_path
+        || previous.rhema_path != incoming.rhema_path;
+    let mut environments = current.to_vec();
+    environments[index] = incoming.clone();
+    if let Some(name) = duplicate_environment_name(&environments) {
+        return Err(format!("an environment named {name:?} already exists"));
+    }
+    if let Some(name) = duplicate_environment_destination(&environments) {
+        return Err(format!(
+            "environment {name:?} repeats another SSH host and port"
+        ));
+    }
+    Ok(EnvironmentEdit {
+        environments,
+        environment: incoming,
+        reconnect,
+    })
+}
+
 fn duplicate_environment_name(environments: &[RemoteEnvironment]) -> Option<&str> {
     let mut names = std::collections::HashSet::new();
     environments.iter().find_map(|environment| {
@@ -503,6 +559,13 @@ impl Worker {
                 self.environments_changed(rt.handle(), environments);
                 return;
             }
+            Cmd::EditEnvironment {
+                original_name,
+                environment,
+            } => {
+                self.environment_edited(rt.handle(), original_name, environment);
+                return;
+            }
             Cmd::ResetEnvironmentSession(name) => {
                 self.reset_environment_session(rt.handle(), name);
                 return;
@@ -560,6 +623,7 @@ impl Worker {
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
+                | Cmd::EditEnvironment { .. }
                 | Cmd::ResetEnvironmentSession(_)
                 | Cmd::PrefsChanged(_) => {
                     unreachable!(
@@ -593,6 +657,7 @@ impl Worker {
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
+                | Cmd::EditEnvironment { .. }
                 | Cmd::ResetEnvironmentSession(_)
                 | Cmd::PrefsChanged(_) => {
                     unreachable!("environment and prefs commands are handled before ACP dispatch")
@@ -627,6 +692,7 @@ impl Worker {
             Cmd::RebuildBackend => self.restart_acp(rt),
             Cmd::SelectEnvironment(_)
             | Cmd::EnvironmentsChanged(_)
+            | Cmd::EditEnvironment { .. }
             | Cmd::ResetEnvironmentSession(_)
             | Cmd::PrefsChanged(_) => {
                 unreachable!("environment and prefs commands are handled before ACP dispatch")
@@ -982,6 +1048,71 @@ impl Worker {
         // rows, so an early "connected" state cannot expose them as local.
         let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
         self.refresh_sessions();
+        wake(&self.waker);
+    }
+
+    /// Applies one settings edit. Connection changes to the active record
+    /// fence and detach the old generation before attaching to the new one.
+    fn environment_edited(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        original_name: String,
+        environment: RemoteEnvironment,
+    ) {
+        self.flush_environment_metadata();
+        let was_active = self.prefs.active_environment.as_deref() == Some(original_name.as_str());
+        let edit = match edit_environment(&self.prefs.environments, &original_name, environment) {
+            Ok(edit) => edit,
+            Err(error) => {
+                let _ = self
+                    .events
+                    .send(UiEvent::Notice(error, crate::state::NoticeKind::Error));
+                let _ = self.events.send(UiEvent::EnvironmentsChanged(
+                    self.prefs.environments.clone(),
+                ));
+                wake(&self.waker);
+                return;
+            }
+        };
+        self.prefs.environments = edit.environments;
+        self.prefs_dirty = true;
+        if was_active && edit.reconnect {
+            if let Some(old) = self.acp.take() {
+                old.shutdown();
+            }
+            self.broker_socket_path = None;
+            self.generation += 1;
+            let generation = self.generation;
+            let active = Some(edit.environment.name.clone());
+            self.prefs.active_environment = active.clone();
+            // The remote home is learned during the handshake. Until then,
+            // keep the old display path only as temporary title text.
+            let workspace = if edit.environment.workspace.as_os_str().is_empty() {
+                self.cfg.workspace.clone()
+            } else {
+                edit.environment.workspace.clone()
+            };
+            self.cfg.workspace = workspace.clone();
+            self.save_prefs();
+            let _ = self.events.send(UiEvent::BackendGeneration(generation));
+            let _ = self.events.send(UiEvent::EnvironmentsChanged(
+                self.prefs.environments.clone(),
+            ));
+            let _ = self.events.send(UiEvent::EnvironmentChanged {
+                active: active.clone(),
+                workspace,
+                workspace_home: None,
+            });
+            self.select_environment(handle, active);
+        } else {
+            if was_active {
+                self.prefs.active_environment = Some(edit.environment.name.clone());
+            }
+            self.save_prefs();
+            let _ = self.events.send(UiEvent::EnvironmentsChanged(
+                self.prefs.environments.clone(),
+            ));
+        }
         wake(&self.waker);
     }
 
@@ -1823,6 +1954,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn environment_edit_preserves_live_metadata_for_non_connection_changes() {
+        let mut current = environment("box");
+        current.session_id = Some("live-session".to_owned());
+        current.socket_path = Some("/tmp/live.sock".to_owned());
+        let mut incoming = environment("box");
+        incoming.icon = "plane".to_owned();
+        incoming.workspace = PathBuf::from("/work/other");
+
+        let edit = edit_environment(&[current], "box", incoming).unwrap();
+
+        assert!(!edit.reconnect);
+        assert_eq!(edit.environment.icon, "plane");
+        assert_eq!(edit.environment.workspace, PathBuf::from("/work/other"));
+        assert_eq!(edit.environment.session_id.as_deref(), Some("live-session"));
+        assert_eq!(
+            edit.environment.socket_path.as_deref(),
+            Some("/tmp/live.sock")
+        );
+    }
+
+    #[test]
+    fn environment_edit_reconnects_for_executable_changes_without_losing_the_session() {
+        let mut current = environment("box");
+        current.session_id = Some("live-session".to_owned());
+        let mut incoming = environment("box");
+        incoming.broker_path = "/opt/rhema/bin/rhema-broker".to_owned();
+
+        let edit = edit_environment(&[current], "box", incoming).unwrap();
+
+        assert!(edit.reconnect);
+        assert_eq!(edit.environment.session_id.as_deref(), Some("live-session"));
+    }
+
+    #[test]
+    fn environment_edit_clears_metadata_when_the_broker_endpoint_changes() {
+        let mut current = environment("box");
+        current.session_id = Some("old-session".to_owned());
+        current.socket_path = Some("/tmp/old.sock".to_owned());
+        let mut renamed = environment("box");
+        renamed.name = "new-box".to_owned();
+
+        let edit = edit_environment(&[current.clone()], "box", renamed).unwrap();
+
+        assert!(edit.reconnect);
+        assert_eq!(edit.environment.name, "new-box");
+        assert_eq!(edit.environment.session_id, None);
+        assert_eq!(edit.environment.socket_path, None);
+
+        let mut moved = environment("box");
+        moved.host = "other@example.com".to_owned();
+        let edit = edit_environment(&[current], "box", moved).unwrap();
+        assert!(edit.reconnect);
+        assert_eq!(edit.environment.session_id, None);
+        assert_eq!(edit.environment.socket_path, None);
+    }
+
+    #[test]
+    fn environment_edit_excludes_the_original_record_from_uniqueness_checks() {
+        let mut other = environment("other");
+        other.host = "other@example.com".to_owned();
+        let current = vec![environment("box"), other];
+
+        let unchanged = edit_environment(&current, "box", environment("box")).unwrap();
+        assert!(!unchanged.reconnect);
+
+        let mut duplicate_name = environment("other");
+        duplicate_name.host = "new@example.com".to_owned();
+        assert!(
+            edit_environment(&current, "box", duplicate_name)
+                .unwrap_err()
+                .contains("already exists")
+        );
+
+        let mut duplicate_destination = environment("box");
+        duplicate_destination.host = "other@example.com".to_owned();
+        assert!(
+            edit_environment(&current, "box", duplicate_destination)
+                .unwrap_err()
+                .contains("repeats")
+        );
+    }
+
     #[cfg(feature = "embedded")]
     mod embedded_tests {
         use super::super::*;
@@ -1881,6 +2095,38 @@ mod tests {
                 },
                 event_rx,
             )
+        }
+
+        #[test]
+        fn an_icon_edit_keeps_the_active_environment_without_reconnecting() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) =
+                worker(dir.path(), Some("box".to_owned()), LocalBackend::Acp);
+            worker.prefs.environments = vec![super::environment("box")];
+            let mut incoming = super::environment("box");
+            incoming.icon = "plane".to_owned();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            worker.environment_edited(rt.handle(), "box".to_owned(), incoming);
+
+            assert_eq!(worker.prefs.active_environment.as_deref(), Some("box"));
+            assert_eq!(worker.prefs.environments[0].icon, "plane");
+            let events: Vec<UiEvent> = events.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::EnvironmentsChanged(_)))
+            );
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                UiEvent::EnvironmentChanged { .. } | UiEvent::EnvironmentConnecting(_)
+            )));
+            let saved = config::load_prefs(&worker.cfg.home);
+            assert_eq!(saved.active_environment.as_deref(), Some("box"));
+            assert_eq!(saved.environments[0].icon, "plane");
         }
 
         #[test]

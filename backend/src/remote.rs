@@ -28,12 +28,40 @@ const BROKER_NOT_INSTALLED: i32 = 42;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The Lucide names offered by the desktop's environment editor.
+pub const ENVIRONMENT_ICONS: &[&str] = &[
+    "globe",
+    "square-terminal",
+    "code",
+    "git-branch",
+    "folder-open",
+    "cpu",
+    "bot",
+    "plane",
+];
+/// The icon used by environments saved before icons were configurable.
+pub const DEFAULT_ENVIRONMENT_ICON: &str = "globe";
+
+fn default_environment_icon() -> String {
+    DEFAULT_ENVIRONMENT_ICON.to_owned()
+}
+
+fn is_default_environment_icon(icon: &str) -> bool {
+    icon == DEFAULT_ENVIRONMENT_ICON
+}
+
 /// One saved SSH environment. Credentials stay in the user's SSH config,
 /// agent, and key files; none are copied into this record.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RemoteEnvironment {
     /// The desktop's display name and remote socket's file stem.
     pub name: String,
+    /// The Lucide icon shown beside this environment in the title bar.
+    #[serde(
+        default = "default_environment_icon",
+        skip_serializing_if = "is_default_environment_icon"
+    )]
+    pub icon: String,
     /// An OpenSSH destination or config alias, optionally `user@host`.
     pub host: String,
     /// A port override. None uses the destination's SSH config.
@@ -77,6 +105,7 @@ impl RemoteEnvironment {
     pub fn empty() -> Self {
         Self {
             name: String::new(),
+            icon: default_environment_icon(),
             host: String::new(),
             port: None,
             identity_file: None,
@@ -98,6 +127,9 @@ impl RemoteEnvironment {
             bail!(
                 "Use lowercase letters, digits, hyphens, or underscores for the environment name."
             );
+        }
+        if !ENVIRONMENT_ICONS.contains(&self.icon.as_str()) {
+            bail!("Choose an icon from the environment editor.");
         }
         if self.host.trim().is_empty()
             || self.host.starts_with('-')
@@ -1249,6 +1281,7 @@ mod tests {
     fn environment() -> RemoteEnvironment {
         RemoteEnvironment {
             name: "box-1".to_owned(),
+            icon: default_environment_icon(),
             host: "dev@example.com".to_owned(),
             port: Some(2222),
             identity_file: None,
@@ -1590,9 +1623,25 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         }"#;
         let environment: RemoteEnvironment = serde_json::from_slice(saved).unwrap();
         assert_eq!(environment.broker_path, "/opt/rhema-desktop");
-        let encoded = serde_json::to_value(environment).unwrap();
+        let encoded = serde_json::to_value(&environment).unwrap();
         assert_eq!(encoded["desktop_path"], "/opt/rhema-desktop");
         assert!(encoded.get("broker_path").is_none());
+        assert_eq!(environment.icon, DEFAULT_ENVIRONMENT_ICON);
+        assert!(encoded.get("icon").is_none());
+    }
+
+    #[test]
+    fn a_configured_environment_icon_round_trips() {
+        let mut env = environment();
+        env.icon = "square-terminal".to_owned();
+        let encoded = serde_json::to_value(&env).unwrap();
+        assert_eq!(encoded["icon"], "square-terminal");
+        let decoded: RemoteEnvironment = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.icon, "square-terminal");
+        decoded.validate().unwrap();
+
+        env.icon = "not-an-icon".to_owned();
+        assert!(env.validate().is_err());
     }
 
     #[test]

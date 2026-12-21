@@ -52,3 +52,31 @@ lucide!(CPU, "cpu");
 
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");
+
+/// Looks up one of the icons offered by the environment editor.
+pub fn environment_icon(name: &str) -> Option<&'static Icon> {
+    match name {
+        "globe" => Some(&GLOBE),
+        "square-terminal" => Some(&SQUARE_TERMINAL),
+        "code" => Some(&CODE),
+        "git-branch" => Some(&GIT_BRANCH),
+        "folder-open" => Some(&FOLDER_OPEN),
+        "cpu" => Some(&CPU),
+        "bot" => Some(&BOT),
+        "plane" => Some(&PLANE),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_configurable_environment_icon_has_a_lucide_glyph() {
+        for name in rhema_desktop_backend::remote::ENVIRONMENT_ICONS {
+            assert!(environment_icon(name).is_some(), "missing icon {name}");
+        }
+        assert!(environment_icon("not-an-icon").is_none());
+    }
+}

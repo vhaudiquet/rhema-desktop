@@ -528,8 +528,14 @@ pub enum Cmd {
     RebuildBackend,
     /// Attach to a saved environment by name, or None for this machine.
     SelectEnvironment(Option<String>),
-    /// Replace the saved environment list after an add, edit, or remove.
+    /// Replace the saved environment list after an add or remove.
     EnvironmentsChanged(Vec<crate::remote::RemoteEnvironment>),
+    /// Edit one saved record by its original name. This command stays on the
+    /// desktop's local worker channel and is never sent to a remote broker.
+    EditEnvironment {
+        original_name: String,
+        environment: crate::remote::RemoteEnvironment,
+    },
     /// Clear a saved remote session and attach to a fresh one when selected.
     ResetEnvironmentSession(String),
     /// UI-owned appearance and font fields. The worker merges these into its
