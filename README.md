@@ -19,8 +19,9 @@ rendered) instead of a terminal grid.
   come from the same bash-intent-filter crate rhema-code's transcript
   uses; unmodeled commands keep the plain `$ command` form. Every row
   carries its exit code and expands to the full output.
-- **Icons** are Lucide throughout, one SVG set at a 24 view box,
-  stroke drawn, tinted per element.
+- **Icons** use Lucide for controls and environment glyphs, and the
+  provider marks from OpenCode's provider sprite in the add-provider
+  catalog and form. All are SVG, tinted by the element color.
 - **Startup** opens the window immediately on a light config; the
   secret store, backend, and session list resolve in the background
   and fill in.

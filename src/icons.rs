@@ -1,6 +1,7 @@
-//! The icon set: Lucide glyphs, one source for every shape in the
-//! window. Each file is the icon's own SVG, 24 view box, stroke drawn,
-//! tinted by the element's color through `currentColor`.
+//! The icon set: Lucide glyphs for controls and environments, and the
+//! provider marks from OpenCode's provider sprite for the add-provider
+//! catalog. Every file is an SVG tinted by the element's color through
+//! `currentColor`.
 
 use rune::Icon;
 
@@ -49,18 +50,32 @@ lucide!(GIT_BRANCH, "git-branch");
 
 lucide!(PLAY, "play");
 
-lucide!(GEM, "gem");
 lucide!(BOT, "bot");
-lucide!(ROUTE, "route");
-lucide!(WAVES, "waves");
-lucide!(ZAP, "zap");
-lucide!(WIND, "wind");
-lucide!(ACTIVITY, "activity");
 lucide!(PLANE, "plane");
 lucide!(CPU, "cpu");
 
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");
+
+macro_rules! provider {
+    ($name:ident, $file:literal) => {
+        pub static $name: Icon = Icon::svg(
+            stringify!($name),
+            include_str!(concat!("../providers/", $file, ".svg")),
+        );
+    };
+}
+
+provider!(OPENAI, "openai");
+provider!(ANTHROPIC, "anthropic");
+provider!(ZAI, "zai");
+provider!(MISTRAL, "mistral");
+provider!(OPENCODE_GO, "opencode-go");
+provider!(GITHUB_COPILOT, "github-copilot");
+provider!(OPENROUTER, "openrouter");
+provider!(GOOGLE, "google");
+provider!(DEEPSEEK, "deepseek");
+provider!(LLAMA, "llama");
 
 /// Looks up one of the icons offered by the environment editor.
 pub fn environment_icon(name: &str) -> Option<&'static Icon> {
@@ -95,5 +110,27 @@ mod tests {
             assert!(environment_icon(name).is_some(), "missing icon {name}");
         }
         assert!(environment_icon("not-an-icon").is_none());
+    }
+
+    #[test]
+    fn every_provider_mark_has_a_view_box() {
+        for icon in [
+            &OPENAI,
+            &ANTHROPIC,
+            &ZAI,
+            &MISTRAL,
+            &OPENCODE_GO,
+            &GITHUB_COPILOT,
+            &OPENROUTER,
+            &GOOGLE,
+            &DEEPSEEK,
+            &LLAMA,
+        ] {
+            assert!(
+                icon.view_box().is_some(),
+                "provider mark {} has no view box",
+                icon.name
+            );
+        }
     }
 }
