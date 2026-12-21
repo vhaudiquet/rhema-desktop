@@ -135,6 +135,42 @@ fn main() {
             s.settings.font_picker = true;
         }),
         ("resume", resume_scene),
+        ("session-workspaces", |s: &mut App| {
+            demo_rows(s);
+            let now = now_ms();
+            s.workspace_home = Some("/home/dev".into());
+            s.cfg.workspace = "/home/dev/prjs/rhema-desktop".into();
+            s.sessions = vec![
+                state::SessionRow {
+                    path: "local-active".into(),
+                    title: "Add workspace groups to the session sidebar".into(),
+                    saved_ms: now.saturating_sub(65_000),
+                    active: true,
+                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+                },
+                state::SessionRow {
+                    path: "remote-rhema".into(),
+                    title: "Keep the remote broker alive across reconnects".into(),
+                    saved_ms: now.saturating_sub(3_600_000),
+                    active: false,
+                    workspace: Some("/home/dev/prjs/rhema".into()),
+                },
+                state::SessionRow {
+                    path: "local-older".into(),
+                    title: "Space titles after the macOS traffic lights".into(),
+                    saved_ms: now.saturating_sub(86_400_000),
+                    active: false,
+                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+                },
+                state::SessionRow {
+                    path: "remote-krane".into(),
+                    title: "Trace the duplicate session list rows".into(),
+                    saved_ms: now.saturating_sub(172_800_000),
+                    active: false,
+                    workspace: Some("/home/dev/prjs/krane".into()),
+                },
+            ];
+        }),
         ("light", |s: &mut App| {
             s.appearance = palette::Appearance::Light;
         }),

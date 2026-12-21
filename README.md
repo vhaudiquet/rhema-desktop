@@ -26,8 +26,8 @@ rendered) instead of a terminal grid.
   and fill in.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
-  resumes in the terminal and the other way around. The sidebar lists
-  every saved session; click to resume.
+  resumes in the terminal and the other way around. The sidebar groups
+  every saved session under its workspace; click to resume.
 - **Providers** come from the active environment's shared config
   (`~/.config/rhema/config.yaml` on that machine) and its encrypted
   secret store. The "+" button in the settings sheet opens a dialog
@@ -124,11 +124,11 @@ remote SSH `PATH`
 or enter an explicit path.
 
 The environment belongs to the SSH host and port, not to one project. Duplicate
-destinations are rejected. Its sidebar lists sessions from every workspace and
-shows each session's working directory. Resume sends that directory back to
-ACP. After a resume, a new conversation starts in the same workspace. Before
-the first resume, it uses the environment's default workspace or the remote
-home when that field is empty.
+destinations are rejected. Its sidebar groups sessions from every workspace
+under workspace headings. Resume sends the session's directory back to ACP.
+After a resume, a new conversation starts in the same workspace. Before the
+first resume, it uses the environment's default workspace or the remote home
+when that field is empty.
 
 Environments is the first settings section. Providers and Models follow the
 selected environment. Provider edits run through that environment's broker;

@@ -243,13 +243,29 @@ fn sidebar(s: &App, t: &Theme) -> El {
     let mut list = col()
         .key("session-list")
         .w_full()
-        .gap(2.0)
-        .scroll(ScrollSpec::stick_bottom())
+        .gap(space::S3)
+        .scroll(ScrollSpec::default())
         .grow(1.0)
         .min_h(0.0)
         .px(space::S2);
-    for index in 0..s.sessions.len() {
-        list = list.child(session_row(s, t, index));
+    for (group_index, group) in workspace_groups(&s.sessions).iter().enumerate() {
+        let workspace = group.workspace.as_deref();
+        let active_workspace = group.sessions.iter().any(|&index| s.sessions[index].active)
+            || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
+        let mut block = col()
+            .key(format!("workspace-group-{group_index}"))
+            .w_full()
+            .gap(space::S1)
+            .child(workspace_header(
+                t,
+                group_index,
+                &workspace_label(workspace, s.workspace_home.as_deref()),
+                active_workspace,
+            ));
+        for &index in &group.sessions {
+            block = block.child(session_row(s, t, index));
+        }
+        list = list.child(block);
     }
     if s.sessions.is_empty() {
         list = list.child(
@@ -308,16 +324,64 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .child(footer)
 }
 
+/// One workspace's saved sessions, in the order they arrived from the
+/// worker (newest first). Groups follow their newest session, so the
+/// workspace with the latest save leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceGroup {
+    workspace: Option<std::path::PathBuf>,
+    sessions: Vec<usize>,
+}
+
+fn workspace_groups(sessions: &[crate::state::SessionRow]) -> Vec<WorkspaceGroup> {
+    let mut groups: Vec<WorkspaceGroup> = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let workspace = session.workspace.clone();
+        if let Some(group) = groups.iter_mut().find(|group| group.workspace == workspace) {
+            group.sessions.push(index);
+        } else {
+            groups.push(WorkspaceGroup {
+                workspace,
+                sessions: vec![index],
+            });
+        }
+    }
+    groups
+}
+
+fn workspace_label(workspace: Option<&std::path::Path>, home: Option<&std::path::Path>) -> String {
+    let Some(workspace) = workspace else {
+        return "Other workspaces".to_owned();
+    };
+    let (prefix, parents, folder) = footer_folder(workspace, home);
+    folder_label(&prefix, &parents, &folder)
+}
+
+fn workspace_header(t: &Theme, group_index: usize, label: &str, active: bool) -> El {
+    row()
+        .key(format!("workspace-header-{group_index}"))
+        .w_full()
+        .px(space::S2)
+        .pt(space::S1)
+        .gap(space::S2)
+        .center_y()
+        .child(icon(&icons::FOLDER_OPEN, 13.0).color(if active { t.accent_text } else { t.text3 }))
+        .child(
+            text(label.to_owned())
+                .font(type_::LABEL)
+                .color(if active { t.text2 } else { t.text3 })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
 fn session_row(s: &App, t: &Theme, index: usize) -> El {
     let session = &s.sessions[index];
     let path = session.path.clone();
     let active = session.active;
     let title = session.title.clone();
-    let when = ago_text(session.saved_ms);
-    let metadata = session.workspace.as_ref().map_or_else(
-        || when.clone(),
-        |workspace| format!("{when} · {}", workspace.to_string_lossy()),
-    );
+    let metadata = ago_text(session.saved_ms);
     let bg = if active {
         t.elevated
     } else {
@@ -1492,5 +1556,57 @@ mod tests {
         assert_eq!(cost_text(0.0042), "$0.0042");
         assert_eq!(cost_text(0.0134), "$0.01");
         assert_eq!(cost_text(1.234), "$1.23");
+    }
+
+    #[test]
+    fn sessions_group_by_workspace_in_recency_order() {
+        let session = |workspace: Option<&str>, saved_ms: u64| crate::state::SessionRow {
+            path: std::path::PathBuf::from(format!("session-{saved_ms}")),
+            title: format!("Session {saved_ms}"),
+            saved_ms,
+            active: false,
+            workspace: workspace.map(std::path::PathBuf::from),
+        };
+        let sessions = vec![
+            session(Some("/home/u/prjs/rhema-desktop"), 300),
+            session(Some("/home/u/prjs/rhema"), 200),
+            session(Some("/home/u/prjs/rhema-desktop"), 100),
+            session(None, 50),
+        ];
+
+        let groups = workspace_groups(&sessions);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups[0].workspace.as_deref(),
+            Some(std::path::Path::new("/home/u/prjs/rhema-desktop"))
+        );
+        assert_eq!(groups[0].sessions, vec![0, 2]);
+        assert_eq!(
+            groups[1].workspace.as_deref(),
+            Some(std::path::Path::new("/home/u/prjs/rhema"))
+        );
+        assert_eq!(groups[1].sessions, vec![1]);
+        assert_eq!(groups[2].workspace, None);
+        assert_eq!(groups[2].sessions, vec![3]);
+    }
+
+    #[test]
+    fn workspace_labels_keep_same_named_projects_apart() {
+        let home = std::path::Path::new("/home/u");
+        assert_eq!(
+            workspace_label(
+                Some(std::path::Path::new("/home/u/prjs/a/rhema")),
+                Some(home)
+            ),
+            "prjs/a/rhema"
+        );
+        assert_eq!(
+            workspace_label(
+                Some(std::path::Path::new("/home/u/prjs/b/rhema")),
+                Some(home)
+            ),
+            "prjs/b/rhema"
+        );
+        assert_eq!(workspace_label(None, Some(home)), "Other workspaces");
     }
 }
