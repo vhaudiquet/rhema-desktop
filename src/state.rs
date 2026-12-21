@@ -22,6 +22,16 @@ pub struct PendingImage {
     pub preview: rune::Pixels,
 }
 
+impl PendingImage {
+    /// The attachment's decoded bytes; empty when the base64 is invalid.
+    pub fn bytes(&self) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(self.b64.as_bytes())
+            .unwrap_or_default()
+    }
+}
+
 /// The composer's per-session draft, saved while a session is hidden.
 #[derive(Debug, Clone, Default)]
 pub struct ComposerDraft {
@@ -507,6 +517,16 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// Whether session `id` has an unsent composer prompt or attachment.
+    pub fn session_has_draft(&self, id: &str) -> bool {
+        if self.active_session.as_deref() == Some(id) {
+            return !self.composer.text.trim().is_empty() || !self.pending.is_empty();
+        }
+        self.drafts.get(id).is_some_and(|draft| {
+            !draft.composer.text.trim().is_empty() || !draft.pending.is_empty()
+        })
+    }
+
     /// Opens `image` in the full-window preview, fitted.
     pub fn open_image(&mut self, image: ViewingImage) {
         self.image_zoom.reset();

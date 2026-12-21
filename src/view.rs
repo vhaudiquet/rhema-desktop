@@ -618,6 +618,7 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
     let key = session.path.to_string_lossy().into_owned();
     let active = session.active;
     let running = s.session_busy(&key) || (active && s.turn_pending());
+    let drafted = s.session_has_draft(&key);
     let title = one_line(&session.title);
     let metadata = ago_text(session.saved_ms);
     let bg = if active {
@@ -655,6 +656,8 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
         .child(
             if running {
                 text("Running").color(t.running)
+            } else if drafted {
+                text("Drafted").color(t.info)
             } else {
                 text(metadata).color(t.text3)
             }
@@ -1281,6 +1284,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
+        .on_input_change(|s: &mut App, _tx: &mut Tx| crate::persist_drafts(s))
         .on_submit(|s: &mut App, _tx: &mut Tx| submit(s))
         // A pasted image attaches instead of landing in the text;
         // plain text still pastes as usual (false falls through).
@@ -1437,6 +1441,7 @@ fn pending_chip(t: &Theme, image: &crate::state::PendingImage, n: usize) -> El {
         .hover(t.border_strong)
         .on_press(move |s: &mut App| {
             s.pending.remove(n);
+            crate::persist_drafts(s);
         })
         .pixels_fit(&image.preview, rune::SurfaceFit::Fit)
         .child(
@@ -1492,6 +1497,7 @@ fn attach_bytes(s: &mut App, name: &str, bytes: &[u8]) {
         b64,
         preview,
     });
+    crate::persist_drafts(s);
 }
 
 fn submit(s: &mut App) {
@@ -1520,6 +1526,7 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
     }
     let pending = std::mem::take(&mut s.pending);
     s.composer = rune::TextEdit::default();
+    crate::persist_drafts(s);
     // The bubble shows immediately, below the live answer when queued.
     let images: Vec<rhema_core::message::Image> = pending
         .iter()
@@ -1564,6 +1571,22 @@ pub(crate) fn cancel(s: &mut App) {
     // cancelled Running/Idle pair arrives. Otherwise a new prompt can
     // slip in and inherit the old turn's terminal update.
     s.cmds.send(crate::state::Cmd::Cancel).ok();
+}
+
+/// Decodes previews for pending attachments restored from disk, whose
+/// pixel handles start empty.
+pub(crate) fn hydrate_pending_previews(s: &mut App) {
+    let Some(cache) = s.images.clone() else {
+        return;
+    };
+    for image in &mut s.pending {
+        if image.preview.size() == (0, 0) && !image.b64.is_empty() {
+            let bytes = image.bytes();
+            if !bytes.is_empty() {
+                image.preview = cache.load(bytes).pixels().clone();
+            }
+        }
+    }
 }
 
 /// Decodes previews for rows that came back with images and no

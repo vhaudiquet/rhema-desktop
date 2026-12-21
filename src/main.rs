@@ -450,6 +450,72 @@ fn main() {
     }
 }
 
+/// Whether composer text or pending attachments count as an unsent draft.
+fn has_draft_content(text: &str, pending: &[state::PendingImage]) -> bool {
+    !text.trim().is_empty() || !pending.is_empty()
+}
+
+/// Converts one saved draft into the window's composer state.
+fn draft_from_saved(saved: config::SavedDraft) -> state::ComposerDraft {
+    let mut composer = rune::TextEdit::default();
+    composer.replace_text(saved.text);
+    let pending = saved
+        .images
+        .into_iter()
+        .map(|image| state::PendingImage {
+            name: image.name,
+            media: image.media,
+            b64: image.b64,
+            preview: rune::Pixels::new(),
+        })
+        .collect();
+    state::ComposerDraft { composer, pending }
+}
+
+/// Serializes composer text and pending attachments for disk.
+fn saved_from_parts(text: &str, pending: &[state::PendingImage]) -> config::SavedDraft {
+    config::SavedDraft {
+        text: text.to_owned(),
+        images: pending
+            .iter()
+            .map(|image| config::SavedDraftImage {
+                name: image.name.clone(),
+                media: image.media,
+                b64: image.b64.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Every unsent draft the sidebar can show: hidden sessions plus the
+/// active composer under its session id.
+fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraft> {
+    let mut drafts = std::collections::BTreeMap::new();
+    for (id, draft) in &s.drafts {
+        if has_draft_content(&draft.composer.text, &draft.pending) {
+            drafts.insert(
+                id.clone(),
+                saved_from_parts(&draft.composer.text, &draft.pending),
+            );
+        }
+    }
+    if let Some(id) = s.active_session.as_deref()
+        && has_draft_content(&s.composer.text, &s.pending)
+    {
+        drafts.insert(
+            id.to_owned(),
+            saved_from_parts(&s.composer.text, &s.pending),
+        );
+    }
+    drafts
+}
+
+/// Writes the unsent drafts to disk so they survive a restart and
+/// show again when their session is opened.
+pub(crate) fn persist_drafts(s: &App) {
+    config::save_drafts(&s.cfg.home, &saved_drafts(s));
+}
+
 fn initial_state(
     cfg: config::Cfg,
     prefs: config::Prefs,
@@ -461,6 +527,13 @@ fn initial_state(
     let sidebar_open = prefs.sidebar_open.unwrap_or(true);
     let appearance = prefs.appearance.unwrap_or(palette::Appearance::Dark);
     let content_size = prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT);
+    let drafts = config::load_drafts(&cfg.home)
+        .into_iter()
+        .filter_map(|(id, saved)| {
+            let draft = draft_from_saved(saved);
+            has_draft_content(&draft.composer.text, &draft.pending).then_some((id, draft))
+        })
+        .collect();
     let backend_state = state::BackendState::new(cfg, prefs);
     let markdown_images = crate::images::MarkdownImages::new(waker.clone());
     App {
@@ -481,7 +554,7 @@ fn initial_state(
         picker: state::ModelPicker::default(),
         workspace_picker: state::WorkspacePicker::default(),
         pending: Vec::new(),
-        drafts: std::collections::HashMap::new(),
+        drafts,
         images: None,
         previews: std::collections::HashMap::new(),
         markdown_images,
@@ -782,6 +855,7 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
     s.waker.set(move || frame_waker());
     s.images = Some(std::sync::Arc::new(rune::ImageCache::new(waker.clone())));
     crate::view::hydrate_previews(s);
+    crate::view::hydrate_pending_previews(s);
     waker();
 }
 
@@ -876,7 +950,7 @@ fn stash_draft(s: &mut App, id: Option<&str>) {
     let Some(id) = id else {
         return;
     };
-    if s.composer.text.is_empty() && s.pending.is_empty() {
+    if !has_draft_content(&s.composer.text, &s.pending) {
         s.drafts.remove(id);
         return;
     }
@@ -893,6 +967,7 @@ fn restore_draft(s: &mut App, id: Option<&str>) {
     let draft = id.and_then(|id| s.drafts.remove(id)).unwrap_or_default();
     s.composer = draft.composer;
     s.pending = draft.pending;
+    crate::view::hydrate_pending_previews(s);
 }
 
 /// Switches to another already-open session without a worker round trip.
@@ -904,6 +979,7 @@ pub(crate) fn switch_to_open_session(s: &mut App, key: &str) -> bool {
     stash_draft(s, before.as_deref());
     let after = s.active_session.clone();
     restore_draft(s, after.as_deref());
+    persist_drafts(s);
     let _ = s.cmds.send(Cmd::SelectSession(after.clone()));
     if s.settings_open && s.settings.section == state::SettingsSection::Mcp {
         crate::settings::send_mcp(s, crate::mcp::Command::List);
@@ -996,11 +1072,10 @@ fn apply_event(s: &mut App, event: UiEvent) {
         preserve_catalog,
     );
     let after_session = s.active_session.clone();
-    if let (Some(before), Some(after)) = (before_session.as_deref(), after_session.as_deref())
-        && before != after
-    {
-        stash_draft(s, Some(before));
-        restore_draft(s, Some(after));
+    if before_session != after_session {
+        stash_draft(s, before_session.as_deref());
+        restore_draft(s, after_session.as_deref());
+        persist_drafts(s);
     }
     if model_changed && active_target {
         save_ui_prefs(s);
@@ -1067,6 +1142,24 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_drafts_restore_text_and_attachments() {
+        let saved = config::SavedDraft {
+            text: "remember this".to_owned(),
+            images: vec![config::SavedDraftImage {
+                name: "shot.png".to_owned(),
+                media: rhema_core::message::ImageMediaType::Png,
+                b64: "aGVsbG8=".to_owned(),
+            }],
+        };
+        let draft = draft_from_saved(saved.clone());
+
+        assert_eq!(draft.composer.text, "remember this");
+        assert_eq!(draft.pending.len(), 1);
+        assert_eq!(draft.pending[0].name, "shot.png");
+        assert_eq!(saved_from_parts(&draft.composer.text, &draft.pending), saved);
+    }
 
     #[test]
     fn submitted_prompts_keep_their_bubbles_and_queue_order() {

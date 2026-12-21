@@ -463,6 +463,23 @@ pub fn scoped_model(prefs: &Prefs) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// One session's unsent composer content as saved on disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedDraft {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<SavedDraftImage>,
+}
+
+/// One pending composer attachment as saved on disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedDraftImage {
+    pub name: String,
+    pub media: rhema_core::message::ImageMediaType,
+    pub b64: String,
+}
+
 /// Reads the prefs file; missing or unreadable is default.
 pub fn load_prefs(home: &Home) -> Prefs {
     let path = prefs_file(home);
@@ -470,6 +487,15 @@ pub fn load_prefs(home: &Home) -> Prefs {
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .map(sanitize_prefs)
+        .unwrap_or_default()
+}
+
+/// Reads the saved session drafts; missing or unreadable is empty.
+pub fn load_drafts(home: &Home) -> BTreeMap<String, SavedDraft> {
+    let path = drafts_file(home);
+    std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
 }
 
@@ -517,7 +543,15 @@ fn sanitize_prefs(mut prefs: Prefs) -> Prefs {
 /// prevents concurrent windows from colliding, and rename keeps readers from
 /// seeing partial JSON.
 pub fn save_prefs(home: &Home, prefs: &Prefs) {
-    let path = prefs_file(home);
+    write_json_file(&prefs_file(home), prefs);
+}
+
+/// Persists the session drafts; best effort and atomic like the prefs.
+pub fn save_drafts(home: &Home, drafts: &BTreeMap<String, SavedDraft>) {
+    write_json_file(&drafts_file(home), drafts);
+}
+
+fn write_json_file(path: &Path, value: &impl serde::Serialize) {
     let Some(parent) = path.parent() else {
         return;
     };
@@ -527,7 +561,7 @@ pub fn save_prefs(home: &Home, prefs: &Prefs) {
     let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
         return;
     };
-    if serde_json::to_writer_pretty(&mut temporary, prefs).is_err() {
+    if serde_json::to_writer_pretty(&mut temporary, value).is_err() {
         return;
     }
     let _ = temporary.persist(path);
@@ -535,6 +569,10 @@ pub fn save_prefs(home: &Home, prefs: &Prefs) {
 
 fn prefs_file(home: &Home) -> PathBuf {
     home.config.join("desktop.json")
+}
+
+fn drafts_file(home: &Home) -> PathBuf {
+    home.config.join("desktop-drafts.json")
 }
 
 /// Allocates the next session checkpoint path for a workspace, the
@@ -607,6 +645,27 @@ mod prefs_tests {
             sanitize_prefs(prefs).active_environment.as_deref(),
             Some("box-1")
         );
+    }
+
+    #[test]
+    fn drafts_round_trip_through_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under_home(dir.path());
+        let drafts = BTreeMap::from([(
+            "session-a".to_owned(),
+            SavedDraft {
+                text: "unsent prompt".to_owned(),
+                images: vec![SavedDraftImage {
+                    name: "picked.png".to_owned(),
+                    media: rhema_core::message::ImageMediaType::Png,
+                    b64: "aGVsbG8=".to_owned(),
+                }],
+            },
+        )]);
+
+        save_drafts(&home, &drafts);
+
+        assert_eq!(load_drafts(&home), drafts);
     }
 }
 
