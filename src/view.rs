@@ -391,7 +391,7 @@ fn session_row(s: &App, t: &Theme, index: usize) -> El {
     let session = &s.sessions[index];
     let path = session.path.clone();
     let active = session.active;
-    let title = session.title.clone();
+    let title = one_line(&session.title);
     let metadata = ago_text(session.saved_ms);
     let bg = if active {
         t.elevated
