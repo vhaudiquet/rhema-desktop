@@ -148,6 +148,9 @@ struct SessionCore {
     accepted: usize,
     /// Whether the last published live snapshot had rows to clear.
     live_visible: bool,
+    /// The last user or agent message write, in milliseconds since the
+    /// epoch. List refreshes keep a session's older date until one lands.
+    write_ms: u64,
 }
 
 impl SessionCore {
@@ -171,6 +174,10 @@ struct Core {
     current_workspace: Option<PathBuf>,
     /// Every listed session's own directory, keyed by its opaque id.
     session_workspaces: std::collections::HashMap<String, PathBuf>,
+    /// The saved timestamp last emitted per session id. Resuming a
+    /// session can rewrite its file, so the list alone must not move
+    /// its sidebar date.
+    session_saved_ms: std::collections::HashMap<String, u64>,
     /// Rows a `session/resume` replay accumulates, sent once the
     /// response lands (it carries the selects).
     replay: Option<Vec<Row>>,
@@ -471,6 +478,7 @@ impl Acp {
             core.selected = Some(id.clone());
             let session = core.session_mut(&id);
             session.accepted += 1;
+            session.write_ms = crate::reduce::now_ms();
         }
         self.shared.refresh_busy();
         if self
@@ -1444,10 +1452,12 @@ async fn resume_session_request(
         core.replay_tools.clear();
         core.replay_accepted = 0;
         core.replay_session = Some(id.clone());
+        let write_ms = previous.as_ref().map_or(0, |entry| entry.write_ms);
         core.sessions.insert(
             id.clone(),
             SessionCore {
                 workspace: Some(workspace.clone()),
+                write_ms,
                 ..SessionCore::default()
             },
         );
@@ -1694,19 +1704,41 @@ async fn list_sessions(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         .map(|info| {
             let id = id_string(&info.session_id);
             let workspace = info.cwd.0.clone();
+            let reported = info
+                .updated_at
+                .as_deref()
+                .and_then(rfc3339_to_ms)
+                .unwrap_or(0);
+            let saved_ms = {
+                let core = shared.core();
+                let previous = core.session_saved_ms.get(&id).copied();
+                match (core.sessions.get(&id), previous) {
+                    (Some(open), Some(old)) => {
+                        if open.write_ms > 0 {
+                            reported.max(open.write_ms)
+                        } else {
+                            old
+                        }
+                    }
+                    _ => reported,
+                }
+            };
             SessionRow {
                 path: PathBuf::from(&id),
                 title: info.title.unwrap_or_else(|| "Saved session".to_owned()),
-                saved_ms: info
-                    .updated_at
-                    .as_deref()
-                    .and_then(rfc3339_to_ms)
-                    .unwrap_or(0),
+                saved_ms,
                 active: active.as_deref() == Some(id.as_str()),
                 workspace: Some(workspace),
             }
         })
         .collect();
+    {
+        let mut core = shared.core();
+        for row in &rows {
+            core.session_saved_ms
+                .insert(row.path.to_string_lossy().into_owned(), row.saved_ms);
+        }
+    }
     shared.emit(UiEvent::Sessions(rows));
 }
 
@@ -1976,6 +2008,9 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                         let entry = core.session_mut(session);
                         entry.accepted = entry.accepted.max(1);
                     }
+                    if !replaying {
+                        core.session_mut(session).write_ms = crate::reduce::now_ms();
+                    }
                     (automatic, replaying)
                 };
                 shared.refresh_busy();
@@ -1995,6 +2030,9 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                     entry.turn_automatic = automatic;
                     if !replaying && !automatic {
                         entry.accepted = entry.accepted.max(1);
+                    }
+                    if !replaying {
+                        entry.write_ms = crate::reduce::now_ms();
                     }
                 }
                 if replaying && !automatic {
@@ -2050,6 +2088,7 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 let mut core = shared.core();
                 if let Some(entry) = core.sessions.get_mut(session) {
                     entry.accepted = entry.accepted.saturating_sub(consumed);
+                    entry.write_ms = crate::reduce::now_ms();
                 }
             }
             shared.refresh_busy();

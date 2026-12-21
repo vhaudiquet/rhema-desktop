@@ -319,6 +319,15 @@ pub struct SessionView {
     /// The desktop's local cancel flag. Not part of broker snapshots.
     #[serde(skip)]
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The displayed last-write time, in milliseconds since the epoch.
+    /// Opening or switching to the session does not move it; a sent
+    /// prompt or a finished turn does.
+    #[serde(default)]
+    pub saved_ms: u64,
+    /// The last user or agent message write observed by this window.
+    /// Zero until one lands; listing keeps the earlier date while zero.
+    #[serde(default)]
+    pub write_ms: u64,
     pub thinking: ThinkingEffort,
     pub cost: f64,
     pub last_usage: Option<Usage>,
@@ -341,6 +350,8 @@ impl Default for SessionView {
             awaiting_turn: false,
             queued: Vec::new(),
             cancel: None,
+            saved_ms: 0,
+            write_ms: 0,
             thinking: ThinkingEffort::Default,
             cost: 0.0,
             last_usage: None,
@@ -533,6 +544,19 @@ impl BackendState {
         if !self.multi_session {
             return rows;
         }
+        for row in &mut rows {
+            let key = row.path.to_string_lossy().into_owned();
+            let view = if self.active_session.as_deref() == Some(key.as_str()) {
+                Some(&self.active)
+            } else {
+                self.open_sessions.get(&key)
+            };
+            if let Some(view) = view
+                && view.write_ms > 0
+            {
+                row.saved_ms = row.saved_ms.max(view.write_ms);
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_millis() as u64)
@@ -541,7 +565,12 @@ impl BackendState {
             rows.iter().any(|row| row.path.to_string_lossy() == key)
         };
         let mut extra = Vec::new();
-        let synthetic = |key: &str, view: &SessionView, saved_ms: u64| SessionRow {
+        let synthetic = |key: &str, view: &SessionView, fallback_ms: u64| SessionRow {
+            saved_ms: if view.saved_ms > 0 {
+                view.saved_ms
+            } else {
+                fallback_ms
+            },
             path: PathBuf::from(key),
             title: view
                 .title
@@ -556,7 +585,6 @@ impl BackendState {
                 })
                 .filter(|title| !title.is_empty())
                 .unwrap_or_else(|| "New session".to_owned()),
-            saved_ms,
             active: self.active_session.as_deref() == Some(key),
             workspace: (!view.workspace.as_os_str().is_empty()).then(|| view.workspace.clone()),
         };
@@ -591,6 +619,8 @@ impl BackendSnapshot {
             running: state.running,
             awaiting_turn: state.awaiting_turn,
             queued: state.queued.clone(),
+            active_saved_ms: state.saved_ms,
+            active_write_ms: state.write_ms,
             thinking: state.thinking,
             cost: state.cost,
             last_usage: state.last_usage,
@@ -653,6 +683,12 @@ pub struct BackendSnapshot {
     pub running: bool,
     pub awaiting_turn: bool,
     pub queued: Vec<QueuedPrompt>,
+    /// The active view's displayed last-write time. Older brokers omit it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_saved_ms: u64,
+    /// The active view's message write time. Older brokers omit it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub active_write_ms: u64,
     pub thinking: ThinkingEffort,
     pub cost: f64,
     pub last_usage: Option<Usage>,
@@ -680,6 +716,10 @@ pub struct BackendSnapshot {
 
 fn default_restore_model() -> bool {
     true
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl BackendState {

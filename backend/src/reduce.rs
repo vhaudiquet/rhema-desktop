@@ -157,6 +157,8 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         running,
         awaiting_turn,
         queued,
+        active_saved_ms,
+        active_write_ms,
         thinking,
         cost,
         last_usage,
@@ -190,6 +192,8 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         awaiting_turn,
         queued,
         cancel: None,
+        saved_ms: active_saved_ms,
+        write_ms: active_write_ms,
         thinking,
         cost,
         last_usage,
@@ -217,6 +221,9 @@ pub fn record_submission(
     sent: Vec<state::SentImage>,
     defer: bool,
 ) {
+    let now = now_ms();
+    s.active.saved_ms = now;
+    s.active.write_ms = now;
     let active = &mut s.active;
     submit_transcript(
         &mut active.rows,
@@ -283,9 +290,15 @@ fn apply_scoped_event(s: &mut BackendState, session: &str, event: UiEvent, prese
         return;
     }
     if !s.open_sessions.contains_key(session) {
+        let saved_ms = s
+            .sessions
+            .iter()
+            .find(|row| row.path.to_string_lossy() == session)
+            .map_or(0, |row| row.saved_ms);
         let view = SessionView {
             workspace: s.cfg.workspace.clone(),
             thinking: s.active.thinking,
+            saved_ms,
             ..SessionView::default()
         };
         s.open_sessions.insert(session.to_owned(), view);
@@ -311,9 +324,22 @@ fn ensure_active_session(s: &mut BackendState, session: &str) {
     } else {
         s.active = SessionView::default();
     }
-    s.open_sessions.remove(session);
+    let existing = s.open_sessions.remove(session);
+    let mut saved_ms = existing.as_ref().map_or(0, |view| view.saved_ms);
+    let write_ms = existing.as_ref().map_or(0, |view| view.write_ms);
+    if saved_ms == 0 {
+        saved_ms = s
+            .sessions
+            .iter()
+            .find(|row| row.path.to_string_lossy() == session)
+            .map_or(0, |row| row.saved_ms);
+    }
     s.active_session = Some(session.to_owned());
-    s.active = SessionView::default();
+    s.active = SessionView {
+        saved_ms,
+        write_ms,
+        ..SessionView::default()
+    };
 }
 
 /// Applies a session-local event to one stored view, with no global side
@@ -336,10 +362,18 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 sent,
                 defer,
             );
+            let now = now_ms();
+            v.saved_ms = now;
+            v.write_ms = now;
         }
         UiEvent::PromptsCancelled => v.queued.clear(),
         UiEvent::TurnStart => begin_turn(v, false),
-        UiEvent::Steered => steer_turn(v),
+        UiEvent::Steered => {
+            steer_turn(v);
+            let now = now_ms();
+            v.saved_ms = now;
+            v.write_ms = now;
+        }
         UiEvent::AutomaticTurnStart => begin_turn(v, true),
         UiEvent::ResumedTurn { automatic: _, text } => {
             resume_live_turn(
@@ -492,9 +526,17 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 v.live = Some(live);
             }
         }
-        UiEvent::TurnDone { ok, error, cost } => finish_turn(v, ok, error, cost, false),
+        UiEvent::TurnDone { ok, error, cost } => {
+            finish_turn(v, ok, error, cost, false);
+            let now = now_ms();
+            v.saved_ms = now;
+            v.write_ms = now;
+        }
         UiEvent::AutomaticTurnDone { ok, error, cost } => {
             finish_turn(v, ok, error, cost, true);
+            let now = now_ms();
+            v.saved_ms = now;
+            v.write_ms = now;
         }
         UiEvent::ModelChanged(qualified) => {
             let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
@@ -541,6 +583,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             if let Some(workspace) = workspace {
                 v.workspace = workspace;
             }
+            let fresh_session = v.saved_ms == 0 && rows.is_empty();
             v.rows = rows;
             v.activity = state::LiveActivity::default();
             v.live = None;
@@ -552,6 +595,9 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             v.last_usage = usage;
             v.checkpoint = checkpoint;
             v.thinking = thinking;
+            if fresh_session {
+                v.saved_ms = now_ms();
+            }
             if let Some(model) = model
                 && let Some(backend) = v.backend.as_mut()
             {
@@ -766,9 +812,27 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         }
         UiEvent::Sessions(mut rows) => {
             let current = s.cfg.workspace.clone();
+            let previous: std::collections::HashMap<String, u64> = s
+                .sessions
+                .iter()
+                .map(|row| (row.path.to_string_lossy().into_owned(), row.saved_ms))
+                .collect();
             for row in &mut rows {
                 if row.active && row.workspace.is_none() {
                     row.workspace = Some(current.clone());
+                }
+                let key = row.path.to_string_lossy().into_owned();
+                let view = if s.active_session.as_deref() == Some(key.as_str()) {
+                    Some(&s.active)
+                } else {
+                    s.open_sessions.get(&key)
+                };
+                if let Some(view) = view {
+                    if view.write_ms > 0 {
+                        row.saved_ms = row.saved_ms.max(view.write_ms);
+                    } else if let Some(saved_ms) = previous.get(&key) {
+                        row.saved_ms = *saved_ms;
+                    }
                 }
             }
             s.sessions = rows;
@@ -792,18 +856,18 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             sent,
             defer,
         } => {
-            submit_transcript(
-                &mut s.active.rows,
-                &mut s.active.awaiting_turn,
-                &mut s.active.queued,
-                prompt,
-                sent,
-                defer,
+            apply_view_event(
+                &mut s.active,
+                UiEvent::PromptSubmitted {
+                    prompt,
+                    sent,
+                    defer,
+                },
             );
         }
         UiEvent::PromptsCancelled => s.active.queued.clear(),
         UiEvent::TurnStart => begin_turn(&mut s.active, false),
-        UiEvent::Steered => steer_turn(&mut s.active),
+        UiEvent::Steered => apply_view_event(&mut s.active, UiEvent::Steered),
         UiEvent::AutomaticTurnStart => begin_turn(&mut s.active, true),
         UiEvent::ResumedTurn { automatic: _, text } => {
             resume_live_turn(
@@ -1379,5 +1443,79 @@ mod tests {
             state.sessions[0].workspace.as_deref(),
             Some(current.as_path())
         );
+    }
+    #[test]
+    fn opening_a_saved_session_keeps_its_date_until_a_message_lands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let path = dir.path().join("saved.json");
+        let row = |saved_ms: u64| state::SessionRow {
+            path: path.clone(),
+            title: "Saved".into(),
+            saved_ms,
+            active: false,
+            workspace: Some(dir.path().to_path_buf()),
+        };
+        apply_event(&mut state, UiEvent::Sessions(vec![row(1_000)]));
+        let loaded = UiEvent::SessionEvent {
+            session: path.to_string_lossy().into_owned(),
+            event: Box::new(UiEvent::SessionLoaded {
+                rows: vec![Row::User {
+                    text: "old prompt".into(),
+                    images: Vec::new(),
+                }],
+                checkpoint: Some(path.clone()),
+                cost: 0.0,
+                usage: None,
+                model: None,
+                thinking: rhema_core::request::ThinkingEffort::Medium,
+                workspace: Some(dir.path().to_path_buf()),
+            }),
+        };
+        apply_event(&mut state, loaded);
+        // The agent rewrote the file while resuming it; the sidebar
+        // must keep the date of its last real message.
+        let bumped = crate::reduce::now_ms();
+        apply_event(&mut state, UiEvent::Sessions(vec![row(bumped)]));
+        assert_eq!(state.sessions[0].saved_ms, 1_000);
+        let rows = state.sidebar_sessions();
+        assert_eq!(rows[0].saved_ms, 1_000);
+
+        // Sending a prompt is a write and moves the date.
+        let before = crate::reduce::now_ms();
+        record_submission(&mut state, "next".into(), Vec::new(), false);
+        assert!(state.active.saved_ms >= before);
+        let rows = state.sidebar_sessions();
+        assert!(rows[0].saved_ms >= before);
+
+        // The list that follows the turn agrees with the local write.
+        apply_event(&mut state, UiEvent::Sessions(vec![row(bumped)]));
+        assert!(state.sessions[0].saved_ms >= before);
+    }
+
+    #[test]
+    fn an_unsaved_open_session_keeps_a_stable_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "new".into(),
+                event: Box::new(UiEvent::SessionLoaded {
+                    rows: Vec::new(),
+                    checkpoint: None,
+                    cost: 0.0,
+                    usage: None,
+                    model: None,
+                    thinking: rhema_core::request::ThinkingEffort::Medium,
+                    workspace: None,
+                }),
+            },
+        );
+        let first = state.sidebar_sessions();
+        let saved = first[0].saved_ms;
+        assert!(saved > 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(state.sidebar_sessions()[0].saved_ms, saved);
     }
 }

@@ -1949,6 +1949,8 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             running: false,
             awaiting_turn: false,
             queued: Vec::new(),
+            active_saved_ms: 0,
+            active_write_ms: 0,
             thinking: rhema_core::request::ThinkingEffort::Medium,
             cost: 0.0,
             last_usage: None,
