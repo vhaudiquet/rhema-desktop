@@ -2094,13 +2094,13 @@ mod tests {
         current.session_id = Some("live-session".to_owned());
         current.socket_path = Some("/tmp/live.sock".to_owned());
         let mut incoming = environment("box");
-        incoming.icon = "plane".to_owned();
+        incoming.icon = "pc-case".to_owned();
         incoming.workspace = PathBuf::from("/work/other");
 
         let edit = edit_environment(&[current], "box", incoming).unwrap();
 
         assert!(!edit.reconnect);
-        assert_eq!(edit.environment.icon, "plane");
+        assert_eq!(edit.environment.icon, "pc-case");
         assert_eq!(edit.environment.workspace, PathBuf::from("/work/other"));
         assert_eq!(edit.environment.session_id.as_deref(), Some("live-session"));
         assert_eq!(
@@ -2333,7 +2333,7 @@ mod tests {
                 worker(dir.path(), Some("box".to_owned()), LocalBackend::Acp);
             worker.prefs.environments = vec![super::environment("box")];
             let mut incoming = super::environment("box");
-            incoming.icon = "plane".to_owned();
+            incoming.icon = "pc-case".to_owned();
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -2342,7 +2342,7 @@ mod tests {
             worker.environment_edited(rt.handle(), "box".to_owned(), incoming);
 
             assert_eq!(worker.prefs.active_environment.as_deref(), Some("box"));
-            assert_eq!(worker.prefs.environments[0].icon, "plane");
+            assert_eq!(worker.prefs.environments[0].icon, "pc-case");
             let events: Vec<UiEvent> = events.try_iter().collect();
             assert!(
                 events
@@ -2355,7 +2355,7 @@ mod tests {
             )));
             let saved = config::load_prefs(&worker.cfg.home);
             assert_eq!(saved.active_environment.as_deref(), Some("box"));
-            assert_eq!(saved.environments[0].icon, "plane");
+            assert_eq!(saved.environments[0].icon, "pc-case");
         }
 
         #[test]

@@ -4,8 +4,11 @@
 //! under a document glyph; `rm -rf build/` reads as "Removed build/
 //! (recursive, force)" under a trash glyph.
 
+use std::sync::OnceLock;
+
 use bash_intent_filter::{
-    DirIntent, EnvIntent, FileIntent, GitIntent, IntentKind, NetworkIntent, ProcessIntent, analyze,
+    CustomIntent, DirIntent, EnvIntent, FileIntent, FlagSpec, GitIntent, IntentKind, NetworkIntent,
+    ProcessIntent, ProgramCall, Registry, Span, Target, Word, analyze_with, parse_args,
 };
 use rune::Icon;
 
@@ -17,7 +20,7 @@ use crate::icons;
 /// two-effect line can say so. `true` when any effect runs under
 /// `sudo`, `doas`, or `su`, the elevated call rhema-code marks.
 pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
-    let report = analyze(command).ok()?;
+    let report = analyze_with(command, registry()).ok()?;
     let first = report.intents.first()?;
     // A command with no modeled effect ("Ran cargo test") would only
     // repeat the command line beneath it, so it falls back.
@@ -73,8 +76,115 @@ fn icon_for(kind: IntentKind) -> &'static Icon {
             GitIntent::Status | GitIntent::Log | GitIntent::Diff { .. } => &icons::GIT_BRANCH,
             _ => &icons::GIT_BRANCH,
         },
+        IntentKind::Custom(intent) => match intent.action.as_str() {
+            "search" => &icons::SEARCH,
+            "see" | "see_stdin" => &icons::EYE,
+            _ => &icons::SQUARE_TERMINAL,
+        },
         _ => &icons::SQUARE_TERMINAL,
     }
+}
+
+/// The filter registry for Rhema's shell macros. `search` and `see`
+/// are shell functions, so the built-in rules cannot know them.
+fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = Registry::new();
+        registry.register("search", search_intents);
+        registry.register("see", see_intents);
+        registry
+    })
+}
+
+/// One custom intent with its action name, sentence, and targets.
+fn custom(action: &str, text: String, targets: Vec<Target>) -> IntentKind {
+    IntentKind::Custom(CustomIntent::new(action, text).with_targets(targets))
+}
+
+/// The `search` macro: `search [-n N] [--news] QUERY...`.
+fn search_intents(call: &ProgramCall<'_>) -> Vec<IntentKind> {
+    let args = parse_args(
+        call.args,
+        FlagSpec {
+            short_values: &['n'],
+            ..FlagSpec::default()
+        },
+    );
+    if args.operands.is_empty() {
+        return Vec::new();
+    }
+    let query = joined_target(&args.operands);
+    let text = format!("Searched the web for {}", query.text);
+    vec![custom("search", text, vec![query])]
+}
+
+/// The `see` macro: image paths to view, or stdin when called without
+/// one.
+fn see_intents(call: &ProgramCall<'_>) -> Vec<IntentKind> {
+    if call.args.is_empty() {
+        return vec![custom(
+            "see_stdin",
+            "Viewed image from stdin".to_owned(),
+            Vec::new(),
+        )];
+    }
+    call.args
+        .iter()
+        .map(|word| {
+            custom(
+                "see",
+                format!("Viewed image {}", word.text),
+                vec![word.as_target()],
+            )
+        })
+        .collect()
+}
+
+/// Joins shell words into one target, keeping the outer span and whether
+/// any word is a glob or a runtime expansion.
+fn joined_target(words: &[Word]) -> Target {
+    let first = &words[0];
+    let span = words
+        .iter()
+        .fold(first.span, |span, word| Span::join(span, word.span));
+    Target::new(
+        words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        span,
+        words.iter().any(|word| word.glob),
+        words.iter().any(|word| word.dynamic),
+    )
+}
+
+/// A native tool call rendered in the transcript's work-log style.
+/// `zoom` reads as a zoom into older messages, with its range as the
+/// detail instead of the raw JSON arguments.
+pub fn native_summary(name: &str, args: &str) -> Option<(&'static Icon, String)> {
+    if name != "zoom" {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
+    let number_arg = |key: &str| parsed.get(key).and_then(serde_json::Value::as_u64);
+    let mut label = "Zoomed".to_owned();
+    if let Some(id) = number_arg("id") {
+        let n = number_arg("n").unwrap_or(1).max(1);
+        label.push_str(" · ");
+        if n == 1 {
+            label.push_str(&format!("message {id}"));
+        } else {
+            label.push_str(&format!("messages {id}–{} ({n})", id.saturating_add(n - 1)));
+        }
+        if let Some(at) = number_arg("at")
+            && at > 0
+        {
+            label.push_str(&format!(" · at {at}"));
+        }
+    }
+    Some((&icons::ZOOM_IN, label))
 }
 
 #[cfg(test)]
@@ -110,5 +220,54 @@ mod tests {
     #[test]
     fn a_broken_command_falls_back() {
         assert!(summary("if (( ").is_none() || summary("'unclosed").is_none());
+    }
+
+    #[test]
+    fn a_search_macro_reads_as_a_web_search() {
+        let (icon, label, more, _) =
+            summary("search -n 5 --news 'rust 1.90 release'").expect("parses");
+        assert!(std::ptr::eq(icon, &icons::SEARCH));
+        assert_eq!(label, "Searched the web for rust 1.90 release");
+        assert_eq!(more, 0);
+
+        let (icon, label, more, _) =
+            summary(r#"search -n 5 '"Globe" "MacBook"' 2>/dev/null | head -n 80 || true"#)
+                .expect("parses");
+        assert!(std::ptr::eq(icon, &icons::SEARCH));
+        assert_eq!(label, r#"Searched the web for "Globe" "MacBook""#);
+        assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn a_see_macro_reads_as_an_image_view() {
+        let (icon, label, more, _) = summary("see screenshot.png").expect("parses");
+        assert!(std::ptr::eq(icon, &icons::EYE));
+        assert_eq!(label, "Viewed image screenshot.png");
+        assert_eq!(more, 0);
+
+        let (icon, label, more, _) = summary("see").expect("parses");
+        assert!(std::ptr::eq(icon, &icons::EYE));
+        assert_eq!(label, "Viewed image from stdin");
+        assert_eq!(more, 0);
+
+        let (icon, label, more, _) = summary("see a.png b.png").expect("parses");
+        assert!(std::ptr::eq(icon, &icons::EYE));
+        assert_eq!(label, "Viewed image a.png");
+        assert_eq!(more, 1);
+    }
+
+    #[test]
+    fn a_zoom_call_reads_as_a_message_range() {
+        let (icon, label) = native_summary("zoom", r#"{"id": 3}"#).expect("native call");
+        assert!(std::ptr::eq(icon, &icons::ZOOM_IN));
+        assert_eq!(label, "Zoomed · message 3");
+
+        let (_, label) =
+            native_summary("zoom", r#"{"id": 3, "n": 2, "at": 4096}"#).expect("native call");
+        assert_eq!(label, "Zoomed · messages 3–4 (2) · at 4096");
+
+        let (_, label) = native_summary("zoom", "{}").expect("native call");
+        assert_eq!(label, "Zoomed");
+        assert!(native_summary("subagent", "{}").is_none());
     }
 }

@@ -31,6 +31,16 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// The Lucide names offered by the desktop's environment editor.
 pub const ENVIRONMENT_ICONS: &[&str] = &[
     "globe",
+    "server",
+    "cloud",
+    "laptop",
+    "hard-drive",
+    "pc-case",
+    "monitor",
+];
+
+/// Icons saved by earlier versions of the environment editor.
+const LEGACY_ENVIRONMENT_ICONS: &[&str] = &[
     "square-terminal",
     "code",
     "git-branch",
@@ -128,7 +138,9 @@ impl RemoteEnvironment {
                 "Use lowercase letters, digits, hyphens, or underscores for the environment name."
             );
         }
-        if !ENVIRONMENT_ICONS.contains(&self.icon.as_str()) {
+        if !ENVIRONMENT_ICONS.contains(&self.icon.as_str())
+            && !LEGACY_ENVIRONMENT_ICONS.contains(&self.icon.as_str())
+        {
             bail!("Choose an icon from the environment editor.");
         }
         if self.host.trim().is_empty()
@@ -1633,12 +1645,15 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     #[test]
     fn a_configured_environment_icon_round_trips() {
         let mut env = environment();
-        env.icon = "square-terminal".to_owned();
+        env.icon = "server".to_owned();
         let encoded = serde_json::to_value(&env).unwrap();
-        assert_eq!(encoded["icon"], "square-terminal");
+        assert_eq!(encoded["icon"], "server");
         let decoded: RemoteEnvironment = serde_json::from_value(encoded).unwrap();
-        assert_eq!(decoded.icon, "square-terminal");
+        assert_eq!(decoded.icon, "server");
         decoded.validate().unwrap();
+
+        env.icon = "square-terminal".to_owned();
+        env.validate().unwrap();
 
         env.icon = "not-an-icon".to_owned();
         assert!(env.validate().is_err());

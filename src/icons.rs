@@ -31,7 +31,16 @@ lucide!(FOLDER_PLUS, "folder-plus");
 lucide!(FOLDER_OPEN, "folder-open");
 lucide!(FOLDER_SEARCH, "folder-search");
 lucide!(TEXT_SEARCH, "text-search");
+lucide!(SEARCH, "search");
+lucide!(ZOOM_IN, "zoom-in");
+lucide!(EYE, "eye");
 lucide!(GLOBE, "globe");
+lucide!(SERVER, "server");
+lucide!(CLOUD, "cloud");
+lucide!(LAPTOP, "laptop");
+lucide!(HARD_DRIVE, "hard-drive");
+lucide!(PC_CASE, "pc-case");
+lucide!(MONITOR, "monitor");
 lucide!(UPLOAD, "upload");
 lucide!(DOWNLOAD, "download");
 lucide!(VARIABLE, "variable");
@@ -57,6 +66,14 @@ lucide!(COPY, "copy");
 pub fn environment_icon(name: &str) -> Option<&'static Icon> {
     match name {
         "globe" => Some(&GLOBE),
+        "server" => Some(&SERVER),
+        "cloud" => Some(&CLOUD),
+        "laptop" => Some(&LAPTOP),
+        "hard-drive" => Some(&HARD_DRIVE),
+        "pc-case" => Some(&PC_CASE),
+        "monitor" => Some(&MONITOR),
+        // Icons offered before the hardware-style list remain readable in
+        // saved environments.
         "square-terminal" => Some(&SQUARE_TERMINAL),
         "code" => Some(&CODE),
         "git-branch" => Some(&GIT_BRANCH),

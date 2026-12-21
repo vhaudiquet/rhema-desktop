@@ -25,6 +25,7 @@ rhema-core = "0.6.3"
 rhema-provider = "0.6.3"
 rhema-host-agent = { version = "0.6.3", optional = true }
 base64 = "0.22"
+serde_json = "1"
 
 [features]
 default = []

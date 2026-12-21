@@ -214,7 +214,7 @@ mod environment_form_tests {
     fn editing_populates_every_saved_environment_field() {
         let environment = crate::remote::RemoteEnvironment {
             name: "box-1".to_owned(),
-            icon: "square-terminal".to_owned(),
+            icon: "server".to_owned(),
             host: "dev@example.com".to_owned(),
             port: Some(2222),
             identity_file: Some("~/.ssh/id_ed25519".into()),
@@ -229,7 +229,7 @@ mod environment_form_tests {
 
         assert_eq!(form.original_name.as_deref(), Some("box-1"));
         assert_eq!(form.name.text, "box-1");
-        assert_eq!(form.icon, "square-terminal");
+        assert_eq!(form.icon, "server");
         assert_eq!(form.host.text, "dev@example.com");
         assert_eq!(form.port.text, "2222");
         assert_eq!(form.identity_file.text, "~/.ssh/id_ed25519");

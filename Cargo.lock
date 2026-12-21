@@ -4508,6 +4508,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-text",
+ "serde_json",
 ]
 
 [[package]]

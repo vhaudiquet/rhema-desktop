@@ -111,7 +111,7 @@ fn main() {
         ("environment-edit", |s: &mut App| {
             let environment = crate::remote::RemoteEnvironment {
                 name: "k6".to_owned(),
-                icon: "square-terminal".to_owned(),
+                icon: "server".to_owned(),
                 host: "dev@example.com".to_owned(),
                 workspace: "/home/dev/prjs/rhema".into(),
                 ..crate::remote::RemoteEnvironment::empty()
@@ -434,7 +434,7 @@ fn remote_settings_scene(s: &mut App) {
     demo_rows(s);
     let environment = crate::remote::RemoteEnvironment {
         name: "k6".to_owned(),
-        icon: "square-terminal".to_owned(),
+        icon: "server".to_owned(),
         host: "dev@example.com".to_owned(),
         workspace: "/home/dev/prjs/rhema".into(),
         ..crate::remote::RemoteEnvironment::empty()

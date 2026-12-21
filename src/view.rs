@@ -673,27 +673,31 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         .filter(|command| !command.trim().is_empty());
     let title = tool.display_title();
     let (head_icon, mut head_label, label_mono, elevated) =
-        match command.as_deref().and_then(crate::intents::summary) {
-            Some((icon, sentence, more, elevated)) => {
-                let mut label = sentence;
-                if more > 0 {
-                    label.push_str(&format!("  ·  +{more}"));
+        if let Some((icon, label)) = crate::intents::native_summary(&tool.name, &tool.args) {
+            (icon, label, false, false)
+        } else {
+            match command.as_deref().and_then(crate::intents::summary) {
+                Some((icon, sentence, more, elevated)) => {
+                    let mut label = sentence;
+                    if more > 0 {
+                        label.push_str(&format!("  ·  +{more}"));
+                    }
+                    (icon, label, false, elevated)
                 }
-                (icon, label, false, elevated)
-            }
-            None => {
-                let label_mono = command.is_some() || title.is_none();
-                let label = command.unwrap_or_else(|| tool.label());
-                (
-                    &icons::SQUARE_TERMINAL,
-                    if label.trim().is_empty() {
-                        tool.name.clone()
-                    } else {
-                        label
-                    },
-                    label_mono,
-                    false,
-                )
+                None => {
+                    let label_mono = command.is_some() || title.is_none();
+                    let label = command.unwrap_or_else(|| tool.label());
+                    (
+                        &icons::SQUARE_TERMINAL,
+                        if label.trim().is_empty() {
+                            tool.name.clone()
+                        } else {
+                            label
+                        },
+                        label_mono,
+                        false,
+                    )
+                }
             }
         };
     if elevated {
