@@ -11,8 +11,9 @@ rendered) instead of a terminal grid.
   bubbles, and a spinner strip shows the thinking phase with the
   reasoning tail. Text sent during a turn steers the active generation;
   commands and image prompts keep their arrival order. Esc cancels the
-  running turn. Sessions past 400 rows render the tail with a note
-  marking the cut, so huge resumed histories stay at full frame rate.
+  running turn. Resumed sessions keep their full history; the transcript
+  builds and lays out only the rows around the viewport, so scrolling
+  back stays at full frame rate.
 - **Tool calls** read as sentences: `cat README.md` renders as "Read
   file README.md" under a Lucide document glyph, `rg` as "Grepped
   'pattern' in src/", `printf > file` as "Write file x". The labels

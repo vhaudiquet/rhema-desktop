@@ -140,6 +140,9 @@ struct Core {
     /// Protocol message id to replay row. Chunks with one id concatenate;
     /// different ids stay distinct even when their roles match.
     replay_messages: std::collections::HashMap<String, usize>,
+    /// Tool call id to its replay row, so a result finds its call without
+    /// scanning the whole transcript.
+    replay_tools: std::collections::HashMap<String, usize>,
     /// User prompts accepted in the replayed journal and not yet closed.
     replay_accepted: usize,
     /// The last cost the agent reported, cumulative for the session.
@@ -1156,6 +1159,8 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         core.model = model_value(&core.options);
         core.cost = 0.0;
         core.replay = None;
+        core.replay_messages.clear();
+        core.replay_tools.clear();
         core.replay_session = None;
         core.turn_open = false;
         core.turn_automatic = false;
@@ -1201,6 +1206,7 @@ async fn resume_session_request(
         let mut core = shared.core();
         core.replay = Some(Vec::new());
         core.replay_messages.clear();
+        core.replay_tools.clear();
         core.replay_accepted = 0;
         core.replay_session = Some(id.clone());
         core.cost = 0.0;
@@ -1220,6 +1226,7 @@ async fn resume_session_request(
             let mut core = shared.core();
             core.replay = None;
             core.replay_messages.clear();
+            core.replay_tools.clear();
             core.replay_session = None;
             drop(core);
             return Err(err.to_string());
@@ -1230,6 +1237,7 @@ async fn resume_session_request(
         let mut core = shared.core();
         let rows = core.replay.take().unwrap_or_default();
         core.replay_messages.clear();
+        core.replay_tools.clear();
         core.replay_session = None;
         core.session_id = Some(id.clone());
         core.options = response.config_options;
@@ -2093,16 +2101,25 @@ fn replay_tool(
     raw_output: Option<serde_json::Value>,
 ) {
     let mut core = shared.core();
-    let Some(rows) = core.replay.as_mut() else {
+    let Core {
+        replay,
+        replay_tools,
+        ..
+    } = &mut *core;
+    let Some(rows) = replay.as_mut() else {
         return;
     };
-    let row = rows.iter_mut().rev().find_map(|row| match row {
-        Row::Tool(tool) if tool.id == id => Some(tool),
-        _ => None,
-    });
-    let row = match row {
+    let existing = replay_tools
+        .get(id)
+        .copied()
+        .and_then(|index| match rows.get_mut(index) {
+            Some(Row::Tool(row)) if row.id == id => Some(row),
+            _ => None,
+        });
+    let row = match existing {
         Some(row) => row,
         None => {
+            let index = rows.len();
             rows.push(Row::Tool(ToolRow {
                 id: id.to_owned(),
                 name: name
@@ -2116,6 +2133,7 @@ fn replay_tool(
                 error: false,
                 running: false,
             }));
+            replay_tools.insert(id.to_owned(), index);
             let Some(Row::Tool(row)) = rows.last_mut() else {
                 return;
             };

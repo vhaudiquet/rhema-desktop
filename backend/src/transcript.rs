@@ -2,21 +2,19 @@
 //! from the session's own blocks, tool results joined to their calls
 //! by id.
 
+use std::collections::HashMap;
+
 use rhema_core::message::{Content, Role};
 use rhema_core::session::Session;
 
 use crate::state::{Row, ToolRow};
 
 /// Builds the display rows a session's history shows.
-/// Beyond this many rows the tail renders and a note marks the cut.
-/// Building a thousand markdown blocks every frame is the app's
-/// slowest path; the session file still holds everything.
-#[cfg(feature = "embedded")]
-const MAX_RENDERED_ROWS: usize = 400;
-
 #[cfg(feature = "embedded")]
 pub fn rows_from_history(session: &Session) -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
+    // The latest tool row for each call id, so results join in O(1).
+    let mut tool_rows: HashMap<String, usize> = HashMap::new();
     // Results the calls are waiting for, by call id.
     let mut results: Vec<(String, String, bool, Option<i32>)> = Vec::new();
     for message in &session.history {
@@ -64,6 +62,7 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                                     streaming: false,
                                 });
                             }
+                            tool_rows.insert(call.id.clone(), rows.len());
                             rows.push(Row::Tool(ToolRow {
                                 id: call.id.clone(),
                                 name: call.name.clone(),
@@ -111,10 +110,9 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
     }
     // Join results to calls.
     for (id, content, is_error, code) in results {
-        if let Some(row) = rows.iter_mut().rev().find_map(|row| match row {
-            Row::Tool(tool) if tool.id == id => Some(tool),
-            _ => None,
-        }) {
+        if let Some(index) = tool_rows.get(&id)
+            && let Some(Row::Tool(row)) = rows.get_mut(*index)
+        {
             row.output = content;
             row.error = is_error;
             row.exit = code;
@@ -133,16 +131,6 @@ pub fn rows_from_history(session: &Session) -> Vec<Row> {
                 "resumed · {} messages · {} turns",
                 session.history.len(),
                 turns
-            )),
-        );
-    }
-    if rows.len() > MAX_RENDERED_ROWS {
-        let hidden = rows.len() - MAX_RENDERED_ROWS;
-        rows.truncate(MAX_RENDERED_ROWS);
-        rows.insert(
-            0,
-            Row::Meta(format!(
-                "{hidden} earlier messages not shown - open this session in the terminal to page through them"
             )),
         );
     }
@@ -266,6 +254,27 @@ mod tests {
         assert_eq!(tool.pretty_args(), "ls -la");
         assert_eq!(tool.label(), "ls -la");
     }
+
+    #[test]
+    fn a_long_session_keeps_every_row() {
+        let history: Vec<Message> = (0..500)
+            .map(|i| Message::text(Role::User, format!("prompt {i}")))
+            .collect();
+        let rows = rows_from_history(&session(history));
+        assert_eq!(rows.len(), 501);
+        match &rows[0] {
+            Row::Meta(note) => assert!(note.starts_with("resumed"), "unexpected note: {note}"),
+            other => panic!("expected the resume note, got {other:?}"),
+        }
+        match &rows[1] {
+            Row::User { text, .. } => assert_eq!(text, "prompt 0"),
+            other => panic!("expected the oldest prompt, got {other:?}"),
+        }
+        match rows.last() {
+            Some(Row::User { text, .. }) => assert_eq!(text, "prompt 499"),
+            other => panic!("expected the newest prompt, got {other:?}"),
+        }
+    }
 }
 
 #[cfg(all(test, feature = "embedded"))]
@@ -290,21 +299,11 @@ mod real_cache_tests {
                 .iter()
                 .filter(|row| matches!(row, Row::User { .. }))
                 .count();
-            let mut expected = session
+            let expected = session
                 .history
                 .iter()
                 .filter(|m| m.role == Role::User)
                 .count();
-            // Sessions past the render cap keep only the tail: expect
-            // exactly the user messages that fit the window, and the
-            // note that marks the cut.
-            let capped = matches!(
-                rows.first(),
-                Some(Row::Meta(text)) if text.contains("earlier messages")
-            );
-            if capped {
-                expected = expected.min(users);
-            }
             if users != expected {
                 failures.push(format!(
                     "{}: {} user messages, {} user rows",

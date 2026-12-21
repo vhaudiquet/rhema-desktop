@@ -6,7 +6,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
-use rune::{Color, Cx, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Markdown, ScrollBar, Spinner, root};
 
 use crate::icons;
@@ -439,36 +439,32 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .selection_group(true)
         .px(20.0)
         .pt(space::S3)
-        .pb(space::S3)
-        .gap(10.0);
+        .pb(space::S3);
     if s.rows.is_empty() && s.live.is_none() && !s.turn_pending() && s.activity.is_empty() {
         content = content.child(empty_state(s, t, k));
-    }
-    for (index, row) in s.rows.iter().enumerate() {
-        content = content.child(row_view(s, t, k, row, index));
-    }
-    if let Some(live) = &s.live
-        && !live.text.is_empty()
-    {
-        content = content.child(
-            col().key("live-assistant").w_full().child(
-                Markdown::new(live.text.as_str())
-                    .selectable(true)
-                    .wrap_code(true)
-                    .wrap_anywhere(true)
-                    .build(&content_kit(s, k)),
-            ),
-        );
-    }
-    for (index, queued) in s.queued.iter().enumerate() {
-        content = content.child(user_row(
-            s,
-            t,
-            k,
-            &queued.prompt,
-            &queued.sent,
-            s.rows.len() + index,
-        ));
+    } else {
+        let live_shown = s.live.as_ref().is_some_and(|live| !live.text.is_empty());
+        let count = s.rows.len() + usize::from(live_shown) + s.queued.len();
+        if count > 0 {
+            let row_theme = *t;
+            let row_kit = k.clone();
+            content = content.child(
+                col()
+                    .key("transcript-rows")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows_key_with(
+                        count,
+                        72.0,
+                        |_: &App, index, emit| row_key(index, emit),
+                        move |s: &App, index| {
+                            transcript_row(s, &row_theme, &row_kit, index, live_shown)
+                        },
+                    ),
+            );
+        }
     }
 
     // The bar attaches after the content child: it wraps the
@@ -604,6 +600,63 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
 }
 
 // --- Rows ----------------------------------------------------------------
+
+/// A stable key for transcript row `index`, written into a stack buffer so
+/// keying a long history allocates nothing.
+fn row_key(index: usize, emit: &mut dyn FnMut(&str)) {
+    let mut buf = [0u8; 24];
+    buf[0] = b'r';
+    let mut digits = [0u8; 20];
+    let mut n = index;
+    let mut len = 0;
+    loop {
+        digits[len] = b'0' + (n % 10) as u8;
+        len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for (i, digit) in digits[..len].iter().rev().enumerate() {
+        buf[1 + i] = *digit;
+    }
+    if let Ok(key) = std::str::from_utf8(&buf[..1 + len]) {
+        emit(key);
+    }
+}
+
+/// One transcript row: history rows, then the streaming answer, then
+/// queued prompts. `index` addresses the combined list.
+fn transcript_row(s: &App, t: &Theme, k: &rune_kit::Kit, index: usize, live_shown: bool) -> El {
+    if index < s.rows.len() {
+        return row_view(s, t, k, &s.rows[index], index);
+    }
+    let after_rows = index - s.rows.len();
+    if live_shown && after_rows == 0 {
+        let Some(live) = &s.live else {
+            return el();
+        };
+        return col().key("live-assistant").w_full().child(
+            Markdown::new(live.text.as_str())
+                .selectable(true)
+                .wrap_code(true)
+                .wrap_anywhere(true)
+                .build(&content_kit(s, k)),
+        );
+    }
+    let queued_index = after_rows - usize::from(live_shown);
+    let Some(queued) = s.queued.get(queued_index) else {
+        return el();
+    };
+    user_row(
+        s,
+        t,
+        k,
+        &queued.prompt,
+        &queued.sent,
+        s.rows.len() + queued_index,
+    )
+}
 
 fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize) -> El {
     let _ = s;
