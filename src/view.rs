@@ -739,78 +739,83 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         .then(|| tool.pretty_args())
         .filter(|command| !command.trim().is_empty());
     let title = tool.display_title();
-    let (head_icon, mut head_label, label_mono, elevated) =
-        if let Some((icon, label)) = crate::intents::native_summary(&tool.name, &tool.args) {
-            (icon, label, false, false)
-        } else {
-            match command.as_deref().and_then(crate::intents::summary) {
-                Some((icon, sentence, more, elevated)) => {
-                    let mut label = sentence;
-                    if more > 0 {
-                        label.push_str(&format!("  ·  +{more}"));
-                    }
-                    (icon, label, false, elevated)
-                }
-                None => {
-                    let label_mono = command.is_some() || title.is_none();
-                    let label = command.unwrap_or_else(|| tool.label());
-                    (
-                        &icons::SQUARE_TERMINAL,
-                        if label.trim().is_empty() {
-                            tool.name.clone()
-                        } else {
-                            label
-                        },
-                        label_mono,
-                        false,
-                    )
-                }
-            }
-        };
-    if elevated {
-        head_label.push_str("  ·  elevated");
-    }
-    let label_style = if label_mono {
-        mono_ui()
-    } else if elevated {
-        TextStyle {
-            weight: 700.0,
-            ..type_::LABEL
-        }
+    let lines: Vec<(&'static rune::Icon, String, bool)>;
+    let label_mono;
+    if let Some((icon, label)) = crate::intents::native_summary(&tool.name, &tool.args) {
+        lines = vec![(icon, label, false)];
+        label_mono = false;
+    } else if let Some(interpretations) =
+        command.as_deref().and_then(crate::intents::interpretations)
+    {
+        lines = interpretations
+            .into_iter()
+            .map(|interpretation| {
+                (
+                    interpretation.icon,
+                    interpretation.label,
+                    interpretation.elevated,
+                )
+            })
+            .collect();
+        label_mono = false;
     } else {
-        type_::LABEL
-    };
-
-    let mut head = row()
-        .key(format!("tool-head-{index}"))
-        .w_full()
-        .gap(10.0)
-        .center_y()
-        .child(icon(head_icon, 12.0).color(if elevated { t.warn } else { t.text3 }))
-        .child(
-            text(head_label.replace('\n', " "))
-                .font(label_style)
-                .color(if elevated {
-                    t.warn
-                } else if tool.running {
-                    t.running
-                } else {
-                    t.text2
-                })
-                .min_w(0.0)
-                .truncate(),
-        );
-    if failed {
-        head = head.child(text("Failed.").font(type_::LABEL).color(t.error));
+        label_mono = command.is_some() || title.is_none();
+        let label = command.clone().unwrap_or_else(|| tool.label());
+        let label = if label.trim().is_empty() {
+            tool.name.clone()
+        } else {
+            label
+        };
+        lines = vec![(&icons::SQUARE_TERMINAL, label, false)];
     }
 
-    col()
+    let line_count = lines.len();
+
+    let mut column = col()
         .key(format!("tool-{index}"))
         .w_full()
         .pl(26.0)
         .py(2.0)
-        .gap(2.0)
-        .child(head)
+        .gap(2.0);
+    for (n, (line_icon, mut line_label, elevated)) in lines.into_iter().enumerate() {
+        if elevated {
+            line_label.push_str("  ·  elevated");
+        }
+        let label_style = if label_mono {
+            mono_ui()
+        } else if elevated {
+            TextStyle {
+                weight: 700.0,
+                ..type_::LABEL
+            }
+        } else {
+            type_::LABEL
+        };
+        let mut line_row = row()
+            .key(format!("tool-line-{index}-{n}"))
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(icon(line_icon, 12.0).color(if elevated { t.warn } else { t.text3 }))
+            .child(
+                text(line_label.replace('\n', " "))
+                    .font(label_style)
+                    .color(if elevated {
+                        t.warn
+                    } else if tool.running {
+                        t.running
+                    } else {
+                        t.text2
+                    })
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if failed && n + 1 == line_count {
+            line_row = line_row.child(text("Failed.").font(type_::LABEL).color(t.error));
+        }
+        column = column.child(line_row);
+    }
+    column
 }
 
 // --- Running strip + composer -------------------------------------------

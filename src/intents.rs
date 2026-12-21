@@ -14,12 +14,19 @@ use rune::Icon;
 
 use crate::icons;
 
-/// The sentence and icon for a bash command's effects. `None` when the
-/// command line does not parse; the caller falls back to the raw
-/// command. The count covers the effects past the first, so a
-/// two-effect line can say so. `true` when any effect runs under
-/// `sudo`, `doas`, or `su`, the elevated call rhema-code marks.
-pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
+/// One modeled effect of a bash command: its icon, sentence, and
+/// whether it runs under `sudo`, `doas`, or `su`.
+#[derive(Debug, Clone)]
+pub struct Interpretation {
+    pub icon: &'static Icon,
+    pub label: String,
+    pub elevated: bool,
+}
+
+/// Every modeled effect of a bash command, in command order. `None`
+/// when the command line does not parse or names no modeled effect;
+/// the caller falls back to the raw command.
+pub fn interpretations(command: &str) -> Option<Vec<Interpretation>> {
     let report = analyze_with(command, registry()).ok()?;
     let first = report.intents.first()?;
     // A command with no modeled effect ("Ran cargo test") would only
@@ -27,10 +34,30 @@ pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
     if let IntentKind::Unknown(_) = first.kind {
         return None;
     }
-    let icon = icon_for(first.kind.clone());
-    let more = report.intents.len() - 1;
-    let elevated = report.intents.iter().any(|intent| intent.elevated);
-    Some((icon, first.describe(), more, elevated))
+    Some(
+        report
+            .intents
+            .iter()
+            .map(|intent| Interpretation {
+                icon: icon_for(intent.kind.clone()),
+                label: intent.describe(),
+                elevated: intent.elevated,
+            })
+            .collect(),
+    )
+}
+
+/// The first sentence and icon for a bash command's effects. The count
+/// covers the effects past the first, so a two-effect line can say so.
+/// `true` when any effect runs under `sudo`, `doas`, or `su`, the
+/// elevated call rhema-code marks.
+#[cfg(test)]
+pub fn summary(command: &str) -> Option<(&'static Icon, String, usize, bool)> {
+    let all = interpretations(command)?;
+    let first = all.first()?;
+    let more = all.len() - 1;
+    let elevated = all.iter().any(|intent| intent.elevated);
+    Some((first.icon, first.label.clone(), more, elevated))
 }
 
 /// The icon for one intent's kind.
@@ -210,6 +237,16 @@ mod tests {
         let (_, _, more, _) =
             summary("printf 'ahoy' > hello.txt && git add hello.txt").expect("parses");
         assert_eq!(more, 1);
+    }
+
+    #[test]
+    fn a_sequence_keeps_every_interpretation() {
+        let all =
+            interpretations("printf 'ahoy' > hello.txt && git add hello.txt").expect("parses");
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].label, "Write file hello.txt");
+        assert!(std::ptr::eq(all[0].icon, &icons::FILE_PLUS));
+        assert!(std::ptr::eq(all[1].icon, &icons::GIT_BRANCH));
     }
 
     #[test]
