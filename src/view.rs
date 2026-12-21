@@ -168,8 +168,6 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .gap(space::S2)
         .center_y()
         .window_drag()
-        .child(workspace_title)
-        .child(spacer())
         .child(title_button(
             s,
             "tb-sidebar",
@@ -180,16 +178,8 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
                 s.sidebar_open = !s.sidebar_open;
             },
         ))
-        .child(title_button(
-            s,
-            "tb-new",
-            "New conversation (Ctrl+N)",
-            &icons::PLUS,
-            t,
-            |s: &mut App| {
-                s.cmds.send(crate::state::Cmd::NewSession).ok();
-            },
-        ))
+        .child(workspace_title)
+        .child(spacer())
         .child(title_button(
             s,
             "tb-settings",
@@ -200,7 +190,6 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
                 s.settings_open = true;
             },
         ))
-        .child(spacer_in(24.0))
 }
 
 fn title_button(
@@ -1321,10 +1310,6 @@ pub(crate) fn hydrate_previews(s: &mut App) {
 
 fn spacer() -> El {
     el().grow(1.0).min_w(0.0)
-}
-
-fn spacer_in(w: f32) -> El {
-    el().w(w)
 }
 
 fn folder_label(prefix: &str, parents: &[String], folder: &str) -> String {
