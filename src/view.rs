@@ -1014,8 +1014,12 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
             .collect();
         label_mono = false;
     } else {
-        label_mono = command.is_some() || title.is_none();
-        let label = command.clone().unwrap_or_else(|| tool.label());
+        label_mono = command.is_none() && title.is_none();
+        let label = if let Some(command) = command.as_deref() {
+            format!("Ran command {command}")
+        } else {
+            tool.label()
+        };
         let label = if label.trim().is_empty() {
             tool.name.clone()
         } else {

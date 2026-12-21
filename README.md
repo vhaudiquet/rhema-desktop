@@ -22,7 +22,7 @@ rendered) instead of a terminal grid.
   file README.md" under a Lucide document glyph, `rg` as "Grepped
   'pattern' in src/", `printf > file` as "Write file x". The labels
   come from the same bash-intent-filter crate rhema-code's transcript
-  uses; unmodeled commands keep the plain `$ command` form. Every row
+  uses; unmodeled commands render as "Ran command <command>". Every row
   carries its exit code and expands to the full output.
 - **Icons** use Lucide for controls and environment glyphs. Provider
   marks come from OpenCode's provider sprite, except the llama.cpp mark
