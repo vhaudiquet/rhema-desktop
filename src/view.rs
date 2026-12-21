@@ -594,7 +594,8 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
     row()
         .key(format!("session-{index}"))
         .w_full()
-        .px(space::S2)
+        .pl(space::S2 + 14.0 + space::S2)
+        .pr(space::S2)
         .py(6.0)
         .gap(space::S2)
         .center_y()
@@ -609,13 +610,6 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
                 s.cmds.send(crate::state::Cmd::Resume(path.clone())).ok();
             }
         })
-        .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(if running {
-            t.running
-        } else if active {
-            t.accent_text
-        } else {
-            t.text3
-        }))
         .child(
             text(title)
                 .font(type_::LABEL)
