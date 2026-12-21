@@ -135,33 +135,17 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         Some(environment) => row()
             .key("workspace-title")
             .max_w(420.0)
-            .gap(space::S6)
+            .gap(space::S2)
             .center_y()
             .child(
                 icon(
                     icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
                     14.0,
                 )
-                .key("environment-title-icon")
                 .color(t.text2),
             )
             .child(
-                text(environment.name.clone())
-                    .key("environment-title-name")
-                    .font(mono_ui())
-                    .color(t.text2)
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text("·")
-                    .key("environment-title-separator")
-                    .font(mono_ui())
-                    .color(t.text3),
-            )
-            .child(
-                text(folder)
-                    .key("environment-title-folder")
+                text(format!("{} · {}", environment.name, folder))
                     .font(mono_ui())
                     .color(t.text2)
                     .min_w(0.0)
