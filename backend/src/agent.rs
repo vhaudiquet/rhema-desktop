@@ -1040,6 +1040,7 @@ impl Worker {
     fn prefs_changed(&mut self, incoming: config::Prefs) {
         let changed = self.prefs.appearance != incoming.appearance
             || self.prefs.sidebar_open != incoming.sidebar_open
+            || self.prefs.collapsed_workspaces != incoming.collapsed_workspaces
             || self.prefs.window_size != incoming.window_size
             || self.prefs.content_font != incoming.content_font
             || self.prefs.content_size != incoming.content_size
@@ -1047,6 +1048,7 @@ impl Worker {
             || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
+        self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
         self.prefs.window_size = incoming.window_size;
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;

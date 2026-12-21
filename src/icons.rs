@@ -29,6 +29,7 @@ lucide!(FILE_PLUS, "file-plus");
 lucide!(FILE_PEN, "file-pen");
 lucide!(TRASH_2, "trash-2");
 lucide!(FOLDER_PLUS, "folder-plus");
+lucide!(FOLDER, "folder");
 lucide!(FOLDER_OPEN, "folder-open");
 lucide!(FOLDER_SEARCH, "folder-search");
 lucide!(TEXT_SEARCH, "text-search");
@@ -49,6 +50,8 @@ lucide!(CODE, "code");
 lucide!(GIT_BRANCH, "git-branch");
 
 lucide!(PLAY, "play");
+lucide!(CHEVRON_RIGHT, "chevron-right");
+lucide!(CHEVRON_DOWN, "chevron-down");
 
 lucide!(BOT, "bot");
 lucide!(PLANE, "plane");

@@ -464,6 +464,32 @@ impl DerefMut for App {
     }
 }
 
+impl App {
+    /// True when the session group for `key` is folded in the sidebar.
+    pub fn workspace_collapsed(&self, key: &str) -> bool {
+        self.prefs
+            .collapsed_workspaces
+            .iter()
+            .any(|entry| entry == key)
+    }
+
+    /// Folds or unfolds one workspace's session group and saves the
+    /// choice with the other UI preferences.
+    pub fn toggle_workspace_collapsed(&mut self, key: &str) {
+        if let Some(index) = self
+            .prefs
+            .collapsed_workspaces
+            .iter()
+            .position(|entry| entry == key)
+        {
+            self.prefs.collapsed_workspaces.remove(index);
+        } else {
+            self.prefs.collapsed_workspaces.push(key.to_owned());
+        }
+        crate::save_ui_prefs(self);
+    }
+}
+
 #[cfg(test)]
 mod settings_section_tests {
     use super::*;

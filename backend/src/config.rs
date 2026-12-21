@@ -418,6 +418,9 @@ pub struct Prefs {
     pub appearance: Option<Appearance>,
     #[serde(default)]
     pub sidebar_open: Option<bool>,
+    /// Workspace keys whose session groups are collapsed in the sidebar.
+    #[serde(default)]
+    pub collapsed_workspaces: Vec<String>,
     #[serde(default)]
     pub window_size: Option<(f32, f32)>,
     /// Family for user and model message text (None = the UI face).

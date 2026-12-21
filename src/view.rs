@@ -264,6 +264,8 @@ fn sidebar(s: &App, t: &Theme) -> El {
         let workspace = group.workspace.as_deref();
         let active_workspace = group.sessions.iter().any(|&index| sessions[index].active)
             || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
+        let key = workspace_key(workspace);
+        let collapsed = s.workspace_collapsed(&key);
         let mut block = col()
             .key(format!("workspace-group-{group_index}"))
             .w_full()
@@ -271,11 +273,15 @@ fn sidebar(s: &App, t: &Theme) -> El {
             .child(workspace_header(
                 t,
                 group_index,
+                &key,
                 &workspace_label(workspace, s.workspace_home.as_deref()),
                 active_workspace,
+                collapsed,
             ));
-        for &index in &group.sessions {
-            block = block.child(session_row(s, t, &sessions, index));
+        if !collapsed {
+            for &index in &group.sessions {
+                block = block.child(session_row(s, t, &sessions, index));
+            }
         }
         list = list.child(block);
     }
@@ -369,15 +375,63 @@ fn workspace_label(workspace: Option<&std::path::Path>, home: Option<&std::path:
     folder_label(&prefix, &parents, &folder)
 }
 
-fn workspace_header(t: &Theme, group_index: usize, label: &str, active: bool) -> El {
+/// The stable id a workspace group uses in the collapsed list. Sessions
+/// with no saved workspace share the empty key.
+fn workspace_key(workspace: Option<&std::path::Path>) -> String {
+    match workspace {
+        Some(workspace) => workspace.to_string_lossy().into_owned(),
+        None => String::new(),
+    }
+}
+
+fn workspace_header(
+    t: &Theme,
+    group_index: usize,
+    key: &str,
+    label: &str,
+    active: bool,
+    collapsed: bool,
+) -> El {
+    let toggle_key = key.to_owned();
     row()
         .key(format!("workspace-header-{group_index}"))
+        .role("button")
+        .label(format!(
+            "{} workspace {}",
+            if collapsed { "Expand" } else { "Collapse" },
+            label
+        ))
         .w_full()
         .px(space::S2)
-        .pt(space::S1)
+        .py(2.0)
+        .radius(radius::SM)
         .gap(space::S2)
         .center_y()
-        .child(icon(&icons::FOLDER_OPEN, 13.0).color(if active { t.accent_text } else { t.text3 }))
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(move |s: &mut App| s.toggle_workspace_collapsed(&toggle_key))
+        .child(
+            icon(
+                if collapsed {
+                    &icons::CHEVRON_RIGHT
+                } else {
+                    &icons::CHEVRON_DOWN
+                },
+                13.0,
+            )
+            .color(t.text3),
+        )
+        .child(
+            icon(
+                if collapsed {
+                    &icons::FOLDER
+                } else {
+                    &icons::FOLDER_OPEN
+                },
+                13.0,
+            )
+            .color(if active { t.accent_text } else { t.text3 }),
+        )
         .child(
             text(label.to_owned())
                 .font(type_::LABEL)
@@ -1673,6 +1727,17 @@ mod tests {
         assert_eq!(groups[1].sessions, vec![1]);
         assert_eq!(groups[2].workspace, None);
         assert_eq!(groups[2].sessions, vec![3]);
+    }
+
+    #[test]
+    fn workspace_keys_separate_saved_paths_from_the_ungrouped_bucket() {
+        let key = |workspace: Option<&str>| workspace_key(workspace.map(std::path::Path::new));
+        assert_eq!(key(Some("/home/u/prjs/rhema")), "/home/u/prjs/rhema");
+        assert_eq!(
+            key(Some("/home/u/prjs/rhema-desktop")),
+            "/home/u/prjs/rhema-desktop"
+        );
+        assert_eq!(key(None), "");
     }
 
     #[test]
