@@ -1,6 +1,6 @@
 //! The settings sheet: a window in the window, the TUI's settings
 //! screen carried to a floating panel with its own sidebar. Sections:
-//! Providers, Models, MCP, Appearance, About.
+//! Providers, Models, Environments, MCP, Appearance, About.
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
@@ -42,6 +42,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
     // The add dialogs stack over the sheet when open.
     add_dialog(s, t, k, layer);
+    environment_dialog(s, t, k, layer);
     mcp_dialog(s, t, k, layer);
 }
 
@@ -118,6 +119,7 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
     let pane = match s.settings.section {
         SettingsSection::Providers => providers_pane(s, t, k),
         SettingsSection::Models => models_pane(s, t, k),
+        SettingsSection::Environments => environments_pane(s, t, k),
         SettingsSection::Mcp => mcp_pane(s, t, k),
         SettingsSection::Appearance => appearance_pane(s, t, k),
         SettingsSection::About => about_pane(s, t),
@@ -163,6 +165,26 @@ fn page_header(title: &str, hint: &str, t: &Theme) -> El {
 // --- Providers -----------------------------------------------------------
 
 fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    if let Some(environment) = s.active_environment() {
+        return col()
+            .key("providers-pane")
+            .w_full()
+            .gap(space::S3)
+            .child(page_header(
+                "Providers",
+                "Providers belong to the remote rhema profile.",
+                t,
+            ))
+            .child(
+                text(format!(
+                    "Manage provider instances in the rhema config on {}. Models and MCP settings remain available here.",
+                    environment.host
+                ))
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+            );
+    }
     let mut pane = col().key("providers-pane").w_full().gap(space::S3).child(
         row()
             .key("providers-header")
@@ -530,6 +552,388 @@ fn save_provider(s: &mut App) {
         s.cmds.send(crate::state::Cmd::RebuildBackend).ok();
     } else if let Some(add) = s.settings.add.as_mut() {
         add.error = Some("Saving failed; is the config writable?".to_owned());
+    }
+}
+
+// --- Environments --------------------------------------------------------
+
+fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let mut header = row()
+        .key("environments-header")
+        .w_full()
+        .center_y()
+        .gap(space::S2)
+        .child(
+            page_header(
+                "Environments",
+                "Attach over SSH. Closing the window detaches; remote turns and jobs keep running.",
+                t,
+            )
+            .grow(1.0),
+        );
+    if s.environment_connecting {
+        header = header.child(text("Connecting…").font(type_::LABEL).color(t.text3));
+    }
+    header = header.child(
+        el().key("add-environment")
+            .role("button")
+            .label("Add environment")
+            .size(28.0, 28.0)
+            .center()
+            .radius(radius::SM)
+            .hover(t.elevated)
+            .on_press(|s: &mut App| {
+                s.settings.environment_add = Some(crate::state::AddEnvironment::default());
+            })
+            .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+    );
+    let mut pane = col()
+        .key("environments-pane")
+        .w_full()
+        .gap(space::S3)
+        .child(header);
+    if let Some(error) = &s.settings.environment_error {
+        pane = pane.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    pane = pane.child(environment_row(
+        s,
+        t,
+        k,
+        "environment-local".to_owned(),
+        "This machine".to_owned(),
+        "Local rhema process".to_owned(),
+        None,
+        s.prefs.active_environment.is_none(),
+        false,
+    ));
+    for (index, environment) in s.prefs.environments.iter().enumerate() {
+        let name = environment.name.clone();
+        pane = pane.child(environment_row(
+            s,
+            t,
+            k,
+            format!("environment-{index}"),
+            name.clone(),
+            format!(
+                "{} · {}",
+                environment.host,
+                environment.workspace.to_string_lossy()
+            ),
+            Some(name.clone()),
+            s.prefs.active_environment.as_deref() == Some(name.as_str()),
+            true,
+        ));
+    }
+    pane
+}
+
+#[allow(clippy::too_many_arguments)]
+fn environment_row(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    key: String,
+    name: String,
+    secondary: String,
+    target: Option<String>,
+    selected: bool,
+    removable: bool,
+) -> El {
+    let connected = selected && !s.environment_connecting && s.backend.is_some();
+    let connecting = selected && !connected && s.environment_connecting;
+    let remove_name = name.clone();
+    let mut actions = row().gap(space::S2).center_y();
+    if connected {
+        actions = actions.child(text("Connected").font(type_::LABEL).color(t.ok));
+    } else if connecting {
+        actions = actions.child(text("Connecting…").font(type_::LABEL).color(t.text3));
+    } else if selected {
+        actions = actions.child(text("Not connected").font(type_::LABEL).color(t.error));
+    }
+    if !connected {
+        actions = actions.child(
+            Button::new("Attach")
+                .variant(ButtonVariant::Outline)
+                .disabled(s.environment_connecting)
+                .on_press(move |s: &mut App| select_environment(s, target.clone()))
+                .build(k),
+        );
+    }
+    if removable && selected {
+        let reset_name = name.clone();
+        actions = actions.child(
+            Button::new("Start new")
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.environment_connecting)
+                .on_press(move |s: &mut App| reset_environment_session(s, &reset_name))
+                .build(k),
+        );
+    }
+    if removable {
+        actions = actions.child(
+            Button::new("Remove")
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut App| remove_environment(s, &remove_name))
+                .build(k),
+        );
+    }
+    row()
+        .key(key)
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .radius(radius::MD)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(name).truncate().font(type_::LABEL).color(t.text))
+                .child(
+                    text(secondary)
+                        .truncate()
+                        .font(crate::view::mono_ui())
+                        .color(t.text3),
+                ),
+        )
+        .child(actions)
+}
+
+fn select_environment(s: &mut App, target: Option<String>) {
+    if s.environment_connecting {
+        return;
+    }
+    s.environment_connecting = true;
+    s.settings.environment_error = None;
+    if s.cmds
+        .send(crate::state::Cmd::SelectEnvironment(target))
+        .is_err()
+    {
+        s.environment_connecting = false;
+        s.settings.environment_error = Some("The agent connection is closed.".to_owned());
+    }
+}
+
+fn reset_environment_session(s: &mut App, name: &str) {
+    if s.environment_connecting {
+        return;
+    }
+    s.settings.environment_error = None;
+    if s.cmds
+        .send(crate::state::Cmd::ResetEnvironmentSession(name.to_owned()))
+        .is_err()
+    {
+        s.settings.environment_error = Some("The agent connection is closed.".to_owned());
+    }
+}
+
+fn remove_environment(s: &mut App, name: &str) {
+    let mut updated = s.prefs.environments.clone();
+    updated.retain(|environment| environment.name.as_str() != name);
+    s.prefs.environments = updated.clone();
+    s.settings.environment_error = None;
+    if s.cmds
+        .send(crate::state::Cmd::EnvironmentsChanged(updated))
+        .is_err()
+    {
+        s.settings.environment_error = Some("The agent connection is closed.".to_owned());
+    }
+}
+
+fn environment_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.environment_add else {
+        return;
+    };
+    let mut form = col()
+        .key("environment-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(environment_field("Name", &add.name, "dev-box", t, |add| {
+            &mut add.name
+        }))
+        .child(environment_field(
+            "SSH destination",
+            &add.host,
+            "user@example.com",
+            t,
+            |add| &mut add.host,
+        ))
+        .child(environment_field(
+            "Port (optional)",
+            &add.port,
+            "22",
+            t,
+            |add| &mut add.port,
+        ))
+        .child(environment_field(
+            "Remote workspace",
+            &add.workspace,
+            "/home/user/project",
+            t,
+            |add| &mut add.workspace,
+        ))
+        .child(environment_field(
+            "Remote rhema-broker executable",
+            &add.broker_path,
+            "rhema-broker",
+            t,
+            |add| &mut add.broker_path,
+        ))
+        .child(environment_field(
+            "Remote rhema executable",
+            &add.rhema_path,
+            "rhema",
+            t,
+            |add| &mut add.rhema_path,
+        ))
+        .child(environment_field(
+            "Identity file (optional)",
+            &add.identity_file,
+            "~/.ssh/id_ed25519",
+            t,
+            |add| &mut add.identity_file,
+        ))
+        .child(
+            text("SSH uses your existing config, agent, and keys. No password is stored.")
+                .font(type_::LABEL)
+                .color(t.text3)
+                .wrap(),
+        );
+    if let Some(error) = &add.error {
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(rune::el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.environment_add = None)
+                    .build(k),
+            )
+            .child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| save_environment(s))
+                    .build(k),
+            ),
+    );
+    Dialog::new("add-environment-dialog", "Add environment")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut App| s.settings.environment_add = None)
+        .child(form)
+        .build(k, layer);
+}
+
+fn environment_field(
+    label: &'static str,
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    t: &Theme,
+    on_edit: fn(&mut crate::state::AddEnvironment) -> &mut rune::TextEdit,
+) -> El {
+    TextField::new(label, edit)
+        .placeholder(placeholder)
+        .on_edit(move |s: &mut App| {
+            on_edit(
+                s.settings
+                    .environment_add
+                    .as_mut()
+                    .expect("the environment form is open"),
+            )
+        })
+        .build(&palette::kit(*t))
+        .w_full()
+}
+
+fn save_environment(s: &mut App) {
+    let result = (|| {
+        let add = s
+            .settings
+            .environment_add
+            .as_ref()
+            .expect("the save button only exists in the form");
+        let name = add.name.text.trim().to_owned();
+        let host = add.host.text.trim().to_owned();
+        let port = add.port.text.trim().to_owned();
+        let workspace = add.workspace.text.trim().to_owned();
+        let broker_path = add.broker_path.text.trim().to_owned();
+        let rhema_path = add.rhema_path.text.trim().to_owned();
+        let identity_file = add.identity_file.text.trim().to_owned();
+        if name.is_empty() {
+            return Err("Enter an environment name.".to_owned());
+        }
+        if host.is_empty() {
+            return Err("Enter an SSH destination.".to_owned());
+        }
+        if workspace.is_empty() {
+            return Err("Enter the remote workspace.".to_owned());
+        }
+        if broker_path.is_empty() {
+            return Err("Enter the remote rhema-broker executable path.".to_owned());
+        }
+        if rhema_path.is_empty() {
+            return Err("Enter the remote rhema executable path.".to_owned());
+        }
+        let port = if port.is_empty() {
+            None
+        } else {
+            Some(
+                port.parse::<u16>()
+                    .map_err(|_| "Enter a valid port number.".to_owned())?,
+            )
+        };
+        let environment = crate::remote::RemoteEnvironment {
+            name,
+            host,
+            port,
+            identity_file: (!identity_file.is_empty())
+                .then(|| std::path::PathBuf::from(identity_file)),
+            workspace: std::path::PathBuf::from(workspace),
+            broker_path,
+            rhema_path,
+            ..crate::remote::RemoteEnvironment::empty()
+        };
+        environment.validate().map_err(|error| error.to_string())?;
+        if s.prefs
+            .environments
+            .iter()
+            .any(|existing| existing.name == environment.name)
+        {
+            return Err("An environment with that name already exists.".to_owned());
+        }
+        Ok(environment)
+    })();
+    match result {
+        Ok(environment) => {
+            s.prefs.environments.push(environment);
+            let updated = s.prefs.environments.clone();
+            if s.cmds
+                .send(crate::state::Cmd::EnvironmentsChanged(updated))
+                .is_err()
+            {
+                if let Some(add) = s.settings.environment_add.as_mut() {
+                    add.error = Some("The agent connection is closed.".to_owned());
+                }
+            } else {
+                s.settings.environment_add = None;
+            }
+        }
+        Err(error) => {
+            if let Some(add) = s.settings.environment_add.as_mut() {
+                add.error = Some(error);
+            }
+        }
     }
 }
 
@@ -1124,7 +1528,7 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
                         let mut prefs = s.prefs.clone();
                         prefs.appearance = Some(choice);
                         s.prefs = prefs.clone();
-                        crate::config::save_prefs(&s.cfg.home, &prefs);
+                        crate::save_ui_prefs(s);
                     },
                     |s: &App, value| {
                         s.appearance
@@ -1163,7 +1567,7 @@ fn save_content_font(s: &mut App, name: Option<String>) {
             .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
     );
     s.prefs = prefs.clone();
-    crate::config::save_prefs(&s.cfg.home, &prefs);
+    crate::save_ui_prefs(s);
 }
 
 /// The typography card: the face row, a size spinner, and a preview
@@ -1262,7 +1666,7 @@ fn save_content_size(s: &mut App, value: Option<f64>) {
     let mut prefs = s.prefs.clone();
     prefs.content_size = Some(px as f32);
     s.prefs = prefs.clone();
-    crate::config::save_prefs(&s.cfg.home, &prefs);
+    crate::save_ui_prefs(s);
 }
 
 /// The font picker: a filter over every installed family, each row drawn

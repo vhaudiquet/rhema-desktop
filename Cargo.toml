@@ -5,6 +5,11 @@ edition = "2024"
 description = "Rhema Code as a desktop app: the same agent on the Rune UI framework."
 license = "MIT"
 
+[workspace]
+members = ["backend"]
+default-members = ["."]
+resolver = "2"
+
 [[bin]]
 name = "rhema-desktop"
 path = "src/main.rs"
@@ -15,65 +20,20 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe7
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b", features = ["markdown"] }
 rune-text = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
 
-# The shared base: settings, profiles, the model metadata the picker
-# renders, and the message types the transcript is built from.
+rhema-desktop-backend = { path = "backend" }
 rhema-core = "0.6.3"
-rhema-config = "0.6.3"
 rhema-provider = "0.6.3"
-
-# The embedded agent's crates (the `embedded` feature): the same
-# wiring rhema-code uses, built in-process. The default build is
-# ACP-only — it drives a `rhema acp --protocol v2` subprocess.
 rhema-host-agent = { version = "0.6.3", optional = true }
-rhema-provider-registry = { version = "0.6.3", optional = true }
-rhema-session-store-file = { version = "0.6.3", optional = true }
-rhema-session-store = { version = "0.6.3", optional = true }
-rhema-transcript = { version = "0.6.3", optional = true }
-rhema-bash = { version = "0.6.3", optional = true }
-rhema-subagents = { version = "0.6.3", optional = true }
-rhema-websearch = { version = "0.6.3", optional = true }
-rhema-websearch-registry = { version = "0.6.3", optional = true }
-rhema-decision = { version = "0.6.3", optional = true }
-rhema-decision-registry = { version = "0.6.3", optional = true }
-
 base64 = "0.22"
-rand = "0.10"
-tempfile = { version = "3", optional = true }
-
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-# The default backend drives a `rhema acp` subprocess. v2's schema is
-# unstable in the SDK, gated like the agent's own adapter gates it.
-agent-client-protocol = { version = "5.6", features = [
-    "process",
-    "unstable_protocol_v2",
-    "unstable_session_cursors",
-    "unstable_session_status",
-] }
-serde_json = "1"
-serde = { version = "1", features = ["derive"] }
-anyhow = "1"
-
-[dev-dependencies]
-tempfile = "3"
 
 [features]
 default = []
-# The in-process agent: src/wire.rs's session assembly (jobs, MCP,
-# skills, subagents, websearch, decisions) and the worker's turn
-# engine. Without it the desktop is a pure ACP frontend.
+# The in-process agent uses the backend crate's session assembly
+# (jobs, MCP, skills, subagents, websearch, decisions) and turn engine.
+# Without it the desktop is a pure ACP frontend.
 embedded = [
-    "dep:tempfile",
     "dep:rhema-host-agent",
-    "dep:rhema-provider-registry",
-    "dep:rhema-session-store-file",
-    "dep:rhema-session-store",
-    "dep:rhema-transcript",
-    "dep:rhema-bash",
-    "dep:rhema-subagents",
-    "dep:rhema-websearch",
-    "dep:rhema-websearch-registry",
-    "dep:rhema-decision",
-    "dep:rhema-decision-registry",
+    "rhema-desktop-backend/embedded",
 ]
 [profile.release]
 opt-level = 2

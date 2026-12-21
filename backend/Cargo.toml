@@ -1,0 +1,62 @@
+[package]
+name = "rhema-desktop-backend"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+name = "rhema_desktop_backend"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rhema-broker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+rand = { version = "0.10", optional = true }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# The default backend drives a `rhema acp` subprocess. v2's schema is
+# unstable in the SDK, gated like the agent's own adapter gates it.
+agent-client-protocol = { version = "5.6", features = [
+    "process",
+    "unstable_protocol_v2",
+    "unstable_session_cursors",
+    "unstable_session_status",
+] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+rhema-core = "0.6.3"
+rhema-config = "0.6.3"
+rhema-provider = "0.6.3"
+rhema-host-agent = { version = "0.6.3", optional = true }
+rhema-provider-registry = { version = "0.6.3", optional = true }
+rhema-session-store-file = { version = "0.6.3", optional = true }
+rhema-session-store = { version = "0.6.3", optional = true }
+rhema-transcript = { version = "0.6.3", optional = true }
+rhema-bash = { version = "0.6.3", optional = true }
+rhema-subagents = { version = "0.6.3", optional = true }
+rhema-websearch = { version = "0.6.3", optional = true }
+rhema-websearch-registry = { version = "0.6.3", optional = true }
+rhema-decision = { version = "0.6.3", optional = true }
+rhema-decision-registry = { version = "0.6.3", optional = true }
+
+[features]
+default = []
+embedded = [
+    "dep:rand",
+    "dep:rhema-host-agent",
+    "dep:rhema-provider-registry",
+    "dep:rhema-session-store-file",
+    "dep:rhema-session-store",
+    "dep:rhema-transcript",
+    "dep:rhema-bash",
+    "dep:rhema-subagents",
+    "dep:rhema-websearch",
+    "dep:rhema-websearch-registry",
+    "dep:rhema-decision",
+    "dep:rhema-decision-registry",
+]

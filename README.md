@@ -63,6 +63,12 @@ rendered) instead of a terminal grid.
   message face can be swapped for any font installed on the machine
   (a filterable picker, each name shown in its own face) with any
   whole-pixel size from 10 to 28, both live.
+- **Remote environments** attach over SSH to a persistent, standalone
+  broker. The broker owns the remote `rhema acp` subprocess and keeps
+  the conversation state between window attachments. Settings stores
+  the host, workspace, executable paths, and learned session without
+  storing SSH secrets. Closing the window detaches only its SSH forward;
+  the remote turn and its jobs keep running.
 - **Native chrome**: on macOS the traffic lights keep the leading edge
   of the titlebar (Rune's chrome insets); the full-screen menu bar
   push-down is honored too.
@@ -96,6 +102,51 @@ one:
 
     cargo run --release -- ~/Documents/prjs/some-project
 
+## Remote environments
+
+Open **Settings**, then **Environments**, and add a name, SSH host, remote
+workspace, and the remote `rhema-broker` and `rhema` executable paths.
+The host uses OpenSSH syntax such as `user@example.com`. Port and
+identity file are optional. SSH keys and agent forwarding stay in
+OpenSSH's own configuration and stores.
+
+Build the server binary without the desktop or Rune:
+
+    cargo build --release -p rhema-desktop-backend --bin rhema-broker
+
+Copy `target/release/rhema-broker` and a compatible `rhema` binary to
+the server. The desktop app is not needed there. Use the same Rhema
+Desktop release for the local app and remote broker. Environments saved
+by older versions remain readable, but edit their executable path to
+point at `rhema-broker`.
+
+The desktop starts a broker with the equivalent of:
+
+    rhema-broker \
+      --socket "$HOME/.cache/rhema/desktop/<name>.sock" \
+      --workspace /remote/worktree
+
+The broker starts `rhema acp --protocol v2` itself. It owns that agent,
+the session state, and the live event stream. A window attaches to the
+broker through a private Unix socket forwarded by SSH. The broker wire
+protocol is internal to Rhema Desktop; ACP still runs only between the
+broker and `rhema`.
+
+The launcher probes the socket before starting a process, so reopening
+an environment reuses its live broker. When no broker is running, it
+passes the learned session id with `--resume-session`; the new broker
+restores that transcript before the window attaches. Attaching to a
+live broker never sends another resume into its running turn. The
+socket directory is private, and the desktop passes an explicit forward
+that SSH config cannot clear. Closing the window closes only the SSH
+client. The remote broker keeps the session, running turn, and jobs
+alive; reopening the environment attaches to the current transcript,
+including its prompts, partial answer, and running indicator. **Start
+new** clears a stale learned session and attaches a fresh one. Removing
+the active environment returns to this machine. Quitting a local window
+still stops its local agent subprocess. The desktop waits for the worker
+and transport to close before exiting.
+
 ## Keys
 
 | Key | Action |
@@ -108,17 +159,25 @@ one:
 
 ## Layout
 
+`backend/` contains the headless worker, transcript reducer, SSH
+transport, broker protocol, and the `rhema-broker` binary. It has no
+Rune dependency. `src/` contains the Rune window, settings, and image
+preview cache, and uses `backend/` as a library.
+
 The agent runs on a worker thread behind one interface: it drains a
 command channel (`Cmd`) and streams `UiEvent`s
 back over an unbounded mpsc channel, waking the UI thread per event;
 the UI polls the channel at the start of every frame and never blocks
 on the worker. The ACP connection lives on the same runtime. Permission
 requests are answered on the SDK's dispatch loop without waiting for UI
-input, and the embedded backend uses `AllowAll`.
+input, and the embedded backend uses `AllowAll`. A remote window runs
+the same worker against a broker attachment instead of a local ACP
+transport. The remote broker runs a second worker that owns the local
+ACP connection on that machine.
 
 ## Status
 
 The default ACP backend owns providers, sessions, MCP, jobs, subagents,
 vision, search, and decision wiring. The desktop renders their streamed
-updates. Remote SSH attachment is not implemented
-yet; quitting the window stops the local agent subprocess.
+updates. Remote SSH attachment uses the persistent broker described
+above; quitting the window stops only a local agent subprocess.

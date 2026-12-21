@@ -10,7 +10,13 @@ use rhema_config::Profile;
 use rhema_config::ProviderInstance;
 use rhema_config::SettingsDocument;
 
-use crate::palette::Appearance;
+/// Which appearance the desktop window paints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Appearance {
+    #[default]
+    Dark,
+    Light,
+}
 
 /// The config the app runs under: the discovered home, the loaded
 /// document, the profile name this workspace resolves to.
@@ -405,6 +411,12 @@ pub struct Prefs {
     /// Message text size in px (None = the UI body size).
     #[serde(default)]
     pub content_size: Option<f32>,
+    /// Saved SSH environments. Secrets remain in SSH's own stores.
+    #[serde(default)]
+    pub environments: Vec<crate::remote::RemoteEnvironment>,
+    /// None selects this machine. A name selects a saved environment.
+    #[serde(default)]
+    pub active_environment: Option<String>,
 }
 
 /// Reads the prefs file; missing or unreadable is default.
@@ -413,18 +425,42 @@ pub fn load_prefs(home: &Home) -> Prefs {
     std::fs::read(&path)
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .map(sanitize_prefs)
         .unwrap_or_default()
 }
 
-/// Persists the prefs; best effort.
+/// A removed or hand-edited environment must not leave the worker trying
+/// to attach to a target the UI cannot display.
+fn sanitize_prefs(mut prefs: Prefs) -> Prefs {
+    if prefs.active_environment.as_ref().is_some_and(|active| {
+        !prefs
+            .environments
+            .iter()
+            .any(|environment| &environment.name == active)
+    }) {
+        prefs.active_environment = None;
+    }
+    prefs
+}
+
+/// Persists the prefs; best effort. A unique same-directory temporary file
+/// prevents concurrent windows from colliding, and rename keeps readers from
+/// seeing partial JSON.
 pub fn save_prefs(home: &Home, prefs: &Prefs) {
     let path = prefs_file(home);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
     }
-    if let Ok(json) = serde_json::to_string_pretty(prefs) {
-        let _ = std::fs::write(path, json);
+    let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
+        return;
+    };
+    if serde_json::to_writer_pretty(&mut temporary, prefs).is_err() {
+        return;
     }
+    let _ = temporary.persist(path);
 }
 
 fn prefs_file(home: &Home) -> PathBuf {
@@ -441,6 +477,43 @@ pub fn next_session_path(base: &Path, workspace: &Path) -> Result<PathBuf> {
         .next_id()
         .map_err(|err| anyhow::anyhow!("cannot allocate a session id: {err}"))?;
     Ok(store.path_for(&id))
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+
+    fn environment(name: &str) -> crate::remote::RemoteEnvironment {
+        crate::remote::RemoteEnvironment {
+            name: name.to_owned(),
+            host: "dev@example.com".to_owned(),
+            workspace: PathBuf::from("/work/project"),
+            ..crate::remote::RemoteEnvironment::empty()
+        }
+    }
+
+    #[test]
+    fn a_missing_active_environment_falls_back_to_this_machine() {
+        let prefs = Prefs {
+            environments: vec![environment("box-1")],
+            active_environment: Some("removed".to_owned()),
+            ..Prefs::default()
+        };
+        assert_eq!(sanitize_prefs(prefs).active_environment, None);
+    }
+
+    #[test]
+    fn a_saved_active_environment_remains_selected() {
+        let prefs = Prefs {
+            environments: vec![environment("box-1")],
+            active_environment: Some("box-1".to_owned()),
+            ..Prefs::default()
+        };
+        assert_eq!(
+            sanitize_prefs(prefs).active_environment.as_deref(),
+            Some("box-1")
+        );
+    }
 }
 
 #[cfg(test)]

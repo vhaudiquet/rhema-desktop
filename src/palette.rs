@@ -99,13 +99,7 @@ pub fn light() -> Theme {
     }
 }
 
-/// Which appearance the window paints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-pub enum Appearance {
-    #[default]
-    Dark,
-    Light,
-}
+pub use rhema_desktop_backend::config::Appearance;
 
 /// The kit's tokens, derived from the palette's three seeds and nudged
 /// onto the Jadeite borders and accents.

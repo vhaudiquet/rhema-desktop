@@ -130,6 +130,15 @@ fn theme_of(s: &App) -> Theme {
 
 fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, &s.cfg.home.home);
+    let environment = s.active_environment().cloned();
+    let workspace_label = match &environment {
+        Some(environment) => format!(
+            "{} · {}",
+            environment.name,
+            folder_label(&prefix, &parents, &folder)
+        ),
+        None => folder_label(&prefix, &parents, &folder),
+    };
     let workspace_chip = row()
         .key("workspace-chip")
         .h(24.0)
@@ -138,11 +147,23 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .center_y()
         .radius(radius::SM)
         .fill(t.surface)
-        .child(icon(&icons::FOLDER, 13.0).color(t.text3))
         .child(
-            text(folder_label(&prefix, &parents, &folder))
+            icon(
+                if environment.is_some() {
+                    &icons::GLOBE
+                } else {
+                    &icons::FOLDER
+                },
+                13.0,
+            )
+            .color(t.text3),
+        )
+        .child(
+            text(workspace_label)
                 .font(mono_ui())
-                .color(t.text2),
+                .color(t.text2)
+                .truncate()
+                .max_w(420.0),
         );
 
     row()
@@ -262,7 +283,10 @@ fn sidebar(s: &App, t: &Theme) -> El {
         );
     }
 
-    let profile = s.cfg.profile_name.clone();
+    let profile = match s.active_environment() {
+        Some(environment) => format!("{} · {}", environment.name, environment.host),
+        None => s.cfg.profile_name.clone(),
+    };
     let footer = row()
         .key("sidebar-footer")
         .w_full()
@@ -271,7 +295,17 @@ fn sidebar(s: &App, t: &Theme) -> El {
         .gap(space::S2)
         .center_y()
         .fill(t.surface)
-        .child(icon(&icons::SPARKLES, 13.0).color(t.accent_text))
+        .child(
+            icon(
+                if s.active_environment().is_some() {
+                    &icons::GLOBE
+                } else {
+                    &icons::SPARKLES
+                },
+                13.0,
+            )
+            .color(t.accent_text),
+        )
         .child(
             text(profile)
                 .font(type_::LABEL)
@@ -431,7 +465,9 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
 /// The transcript's first screen: the welcome, or the onboarding when
 /// no provider is usable yet.
 fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
-    let onboarding = s.backend.is_none();
+    let environment = s.active_environment().cloned();
+    let onboarding = s.backend.is_none() && environment.is_none();
+    let remote_disconnected = s.backend.is_none() && environment.is_some();
     let mut parts: Vec<El> = Vec::new();
     parts.push(el().key("empty-mark").size(72.0, 72.0).pixels(&logo()));
     let project = s
@@ -450,6 +486,20 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
         .font(headline)
         .color(t.text),
     );
+    if remote_disconnected {
+        let environment = environment.expect("remote_disconnected implies an environment");
+        parts.push(
+            text(if s.environment_connecting {
+                format!("Connecting to {}…", environment.host)
+            } else {
+                "The remote broker is not connected. Open Settings, then Environments, to retry."
+                    .to_owned()
+            })
+            .font(type_::BODY)
+            .color(t.text2)
+            .wrap(),
+        );
+    }
     if onboarding {
         parts.push(
             text(
@@ -556,14 +606,16 @@ fn user_row(
     if !images.is_empty() {
         let mut strip = row().key(format!("user-images-{index}")).gap(space::S2);
         for (n, image) in images.iter().enumerate() {
-            strip = strip.child(
-                el().key(format!("user-image-{index}-{n}"))
-                    .size(132.0, 96.0)
-                    .radius(radius::SM)
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .pixels_fit(&image.preview, rune::SurfaceFit::Fit),
-            );
+            let mut tile = el()
+                .key(format!("user-image-{index}-{n}"))
+                .size(132.0, 96.0)
+                .radius(radius::SM)
+                .fill(t.surface)
+                .border(1.0, t.border);
+            if let Some(preview) = s.previews.get(&image.b64) {
+                tile = tile.pixels_fit(preview, rune::SurfaceFit::Fit);
+            }
+            strip = strip.child(tile);
         }
         bubble = bubble.child(strip.px(space::S3).pt(space::S2));
     }
@@ -1144,9 +1196,14 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
     if prompt.is_empty() && s.pending.is_empty() {
         return;
     }
-    if s.backend.is_none() {
+    if s.backend.is_none() || s.environment_connecting {
+        let text = if s.environment_connecting {
+            "Wait for the environment switch to finish before sending."
+        } else {
+            "The agent is not connected."
+        };
         s.notices.push(crate::state::Notice {
-            text: "The agent is still connecting.".to_owned(),
+            text: text.to_owned(),
             kind: crate::state::NoticeKind::Info,
         });
         return;
@@ -1160,27 +1217,19 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
         .collect();
     let sent: Vec<crate::state::SentImage> = pending
         .into_iter()
-        .map(|image| crate::state::SentImage {
-            b64: image.b64,
-            preview: image.preview,
+        .map(|image| {
+            s.previews.insert(image.b64.clone(), image.preview);
+            crate::state::SentImage::pending(image.b64)
         })
         .collect();
     let defer = s.turn_pending();
-    let queued = crate::state::QueuedPrompt {
-        prompt: prompt.clone(),
-        sent,
-    };
-    if defer {
-        s.queued.push(queued);
-    } else {
-        s.rows.push(Row::User {
-            text: queued.prompt,
-            images: queued.sent,
-        });
-        s.awaiting_turn = true;
-    }
+    crate::record_submission(s, prompt.clone(), sent, defer);
     if s.cmds
-        .send(crate::state::Cmd::Submit { prompt, images })
+        .send(crate::state::Cmd::Submit {
+            prompt,
+            images,
+            generation: Some(s.backend_generation),
+        })
         .is_err()
     {
         if defer {
@@ -1212,17 +1261,24 @@ pub(crate) fn hydrate_previews(s: &mut App) {
     let Some(cache) = s.images.as_ref() else {
         return;
     };
-    for row in &mut s.rows {
-        let Row::User { images, .. } = row else {
-            continue;
-        };
-        for image in images {
-            if image.preview.size() == (0, 0) {
-                let bytes = image.bytes();
-                if !bytes.is_empty() {
-                    image.preview = cache.load(bytes).pixels().clone();
-                }
-            }
+    let row_images = s
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::User { images, .. } => Some(images),
+            _ => None,
+        })
+        .flat_map(|images| images.iter());
+    let queued_images = s.queued.iter().flat_map(|queued| queued.sent.iter());
+    let missing = row_images
+        .chain(queued_images)
+        .filter(|image| !s.previews.contains_key(&image.b64))
+        .map(|image| (image.b64.clone(), image.bytes()))
+        .collect::<Vec<_>>();
+    for (b64, bytes) in missing {
+        if !bytes.is_empty() {
+            let pixels = cache.load(bytes).pixels().clone();
+            s.previews.insert(b64, pixels);
         }
     }
 }

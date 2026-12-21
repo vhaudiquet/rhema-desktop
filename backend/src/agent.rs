@@ -1,0 +1,1982 @@
+//! The worker thread: owns the `HostAgent` and its tokio runtime,
+//! drains the command channel, streams `UiEvent`s back over a plain
+//! mpsc channel, and wakes the UI thread per event. The UI never
+//! blocks on the worker and the worker never touches the UI's state.
+
+use std::path::PathBuf;
+#[cfg(feature = "embedded")]
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+#[cfg(feature = "embedded")]
+use anyhow::{Context, Result};
+
+use crate::config;
+use crate::config::Cfg;
+use crate::remote::RemoteEnvironment;
+#[cfg(feature = "embedded")]
+use crate::state::BackendInfo;
+use crate::state::{Cmd, UiEvent, wake};
+
+// The embedded agent's pieces: the crates behind the `embedded`
+// feature. Without the feature the worker drives the ACP subprocess
+// and carries none of them.
+#[cfg(feature = "embedded")]
+use crate::wire;
+#[cfg(feature = "embedded")]
+use rhema_core::EventSink;
+#[cfg(feature = "embedded")]
+use rhema_core::output::Usage;
+#[cfg(feature = "embedded")]
+use rhema_core::request::ThinkingEffort;
+#[cfg(feature = "embedded")]
+use rhema_core::{Event, ModelProvider, Session};
+#[cfg(feature = "embedded")]
+use rhema_host_agent::{AllowAll, HostAgent};
+#[cfg(feature = "embedded")]
+use rhema_provider::Pricing;
+#[cfg(feature = "embedded")]
+use rhema_provider_registry as registry;
+
+/// The worker thread's whole state.
+pub struct Worker {
+    cfg: Cfg,
+    prefs: config::Prefs,
+    /// The workspace this desktop process started in. Remote workspaces never
+    /// replace it for local config boot or a later local attachment.
+    local_workspace: PathBuf,
+    /// The broker socket learned for the current remote attachment.
+    broker_socket_path: Option<String>,
+    /// Prefs changed by a command or by live remote session metadata.
+    prefs_dirty: bool,
+    cmds: std::sync::mpsc::Receiver<Cmd>,
+    events: Sender<UiEvent>,
+    waker: crate::state::Waker,
+    /// The ACP backend, when the spawn is enabled and survived the
+    /// handshake. Local boot can fall back to the embedded agent when the
+    /// build carries it; a remote target never does.
+    acp: Option<Connection>,
+    /// The local backend to use when This machine is selected. Remote
+    /// attachments leave this unchanged so a local ACP fallback remains
+    /// embedded after a round trip through a remote environment.
+    #[cfg(feature = "embedded")]
+    local_backend: LocalBackend,
+    /// Monotonic id for ACP candidates; the UI accepts only the latest
+    /// published generation.
+    generation: u64,
+    /// A saved session restored by a newly started headless broker.
+    resume_on_start: Option<String>,
+    // The embedded backend's state: present only when the binary
+    // carries the `embedded` feature.
+    #[cfg(feature = "embedded")]
+    home: rhema_config::Home,
+    #[cfg(feature = "embedded")]
+    checkpoint: Option<PathBuf>,
+    #[cfg(feature = "embedded")]
+    sessions_base: PathBuf,
+    #[cfg(feature = "embedded")]
+    agent: Option<HostAgent>,
+    #[cfg(feature = "embedded")]
+    provider: Option<Arc<dyn ModelProvider>>,
+    #[cfg(feature = "embedded")]
+    listing: Option<Arc<dyn rhema_provider::ModelListing>>,
+    #[cfg(feature = "embedded")]
+    pricing: Option<Pricing>,
+    #[cfg(feature = "embedded")]
+    context_window: Option<u64>,
+    #[cfg(feature = "embedded")]
+    reasoning_levels: Vec<ThinkingEffort>,
+    #[cfg(feature = "embedded")]
+    vision: Option<bool>,
+    #[cfg(feature = "embedded")]
+    catalog_cards: Vec<rhema_provider::ModelCard>,
+    #[cfg(feature = "embedded")]
+    model: String,
+    #[cfg(feature = "embedded")]
+    thinking: ThinkingEffort,
+    #[cfg(feature = "embedded")]
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(feature = "embedded")]
+    queued: Vec<(String, Vec<rhema_core::message::Image>)>,
+    #[cfg(feature = "embedded")]
+    busy: bool,
+    /// The session wiring: the jobs subscription, the subagent
+    /// registry, and the endpoint keepalives, held beside the agent.
+    #[cfg(feature = "embedded")]
+    wiring: Option<wire::SessionWiring>,
+}
+
+/// Channels for a headless scene capture. No subprocess or network worker
+/// runs; the scene itself supplies the displayed state.
+pub fn offline() -> (
+    std::sync::mpsc::Sender<Cmd>,
+    std::sync::mpsc::Receiver<UiEvent>,
+) {
+    let (cmd_tx, _cmd_rx) = std::sync::mpsc::channel();
+    let (_event_tx, event_rx) = std::sync::mpsc::channel();
+    (cmd_tx, event_rx)
+}
+
+/// The operating-system worker thread. Joining it after the window closes
+/// guarantees the final prefs flush and ACP transport shutdown have finished.
+pub struct WorkerHandle(std::thread::JoinHandle<()>);
+
+impl WorkerHandle {
+    pub fn join(self) {
+        if self.0.join().is_err() {
+            eprintln!("rhema-desktop: the agent worker panicked during shutdown");
+        }
+    }
+}
+
+/// Starts the worker thread; returns the UI-side ends and its join handle.
+pub fn start(
+    cfg: Cfg,
+    prefs: config::Prefs,
+    waker: crate::state::Waker,
+    resume_on_start: Option<String>,
+) -> (
+    std::sync::mpsc::Sender<Cmd>,
+    std::sync::mpsc::Receiver<UiEvent>,
+    WorkerHandle,
+) {
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
+    let local_workspace = cfg.workspace.clone();
+    #[cfg(feature = "embedded")]
+    let worker = Worker {
+        cmds: cmd_rx,
+        events: event_tx.clone(),
+        waker: waker.clone(),
+        acp: None,
+        local_backend: if crate::acp::enabled() {
+            LocalBackend::Acp
+        } else {
+            LocalBackend::Embedded
+        },
+        generation: 0,
+        resume_on_start,
+        prefs,
+        local_workspace,
+        broker_socket_path: None,
+        prefs_dirty: false,
+        home: cfg.home.clone(),
+        sessions_base: config::sessions_base(&cfg.home),
+        cfg,
+        checkpoint: None,
+        agent: None,
+        provider: None,
+        listing: None,
+        pricing: None,
+        context_window: None,
+        reasoning_levels: Vec::new(),
+        vision: None,
+        catalog_cards: Vec::new(),
+        model: String::new(),
+        thinking: ThinkingEffort::Medium,
+        cancel_flag: None,
+        queued: Vec::new(),
+        busy: false,
+        wiring: None,
+    };
+    #[cfg(not(feature = "embedded"))]
+    let worker = Worker {
+        cmds: cmd_rx,
+        events: event_tx.clone(),
+        waker: waker.clone(),
+        acp: None,
+        generation: 0,
+        resume_on_start,
+        prefs,
+        local_workspace,
+        broker_socket_path: None,
+        prefs_dirty: false,
+        cfg,
+    };
+    let handle = std::thread::Builder::new()
+        .name("rhema-agent".into())
+        .spawn(move || worker.run())
+        .expect("spawn the agent worker");
+    (cmd_tx, event_rx, WorkerHandle(handle))
+}
+
+/// Merges a settings edit by name. Empty metadata fields in the incoming
+/// record must not erase a newer live session or socket held by the worker.
+fn merge_environments(
+    current: &[RemoteEnvironment],
+    incoming: Vec<RemoteEnvironment>,
+) -> Vec<RemoteEnvironment> {
+    incoming
+        .into_iter()
+        .map(|mut environment| {
+            if let Some(previous) = current
+                .iter()
+                .find(|previous| previous.name == environment.name)
+            {
+                if environment.session_id.is_none() {
+                    environment.session_id = previous.session_id.clone();
+                }
+                if environment.socket_path.is_none() {
+                    environment.socket_path = previous.socket_path.clone();
+                }
+            }
+            environment
+        })
+        .collect()
+}
+
+fn duplicate_environment_name(environments: &[RemoteEnvironment]) -> Option<&str> {
+    let mut names = std::collections::HashSet::new();
+    environments.iter().find_map(|environment| {
+        if names.insert(environment.name.as_str()) {
+            None
+        } else {
+            Some(environment.name.as_str())
+        }
+    })
+}
+
+#[cfg(feature = "embedded")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalBackend {
+    Acp,
+    Embedded,
+}
+
+enum Connection {
+    Acp(crate::acp::Acp),
+    Remote(crate::remote::RemoteConnection),
+}
+
+impl Connection {
+    fn is_busy(&self) -> bool {
+        match self {
+            Self::Acp(connection) => connection.busy.load(std::sync::atomic::Ordering::Relaxed),
+            Self::Remote(connection) => connection.busy.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    fn session_id(&self) -> Option<String> {
+        match self {
+            Self::Acp(connection) => connection.session_id(),
+            Self::Remote(connection) => connection.session_id(),
+        }
+    }
+
+    fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
+        match self {
+            Self::Acp(connection) => connection.submit(prompt, images),
+            Self::Remote(connection) => connection.submit(prompt, images),
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Acp(connection) => connection.cancel(),
+            Self::Remote(connection) => connection.cancel(),
+        }
+    }
+
+    fn resume(&self, id: String) {
+        match self {
+            Self::Acp(connection) => connection.resume(id),
+            Self::Remote(connection) => connection.resume(id),
+        }
+    }
+
+    fn new_session(&self) {
+        match self {
+            Self::Acp(connection) => connection.new_session(),
+            Self::Remote(connection) => connection.new_session(),
+        }
+    }
+
+    fn set_model(&self, model: String) {
+        match self {
+            Self::Acp(connection) => connection.set_model(model),
+            Self::Remote(connection) => connection.set_model(model),
+        }
+    }
+
+    fn catalog(&self) {
+        match self {
+            Self::Acp(connection) => connection.catalog(),
+            Self::Remote(connection) => connection.catalog(),
+        }
+    }
+
+    fn mcp(&self, command: crate::mcp::Command) {
+        match self {
+            Self::Acp(connection) => connection.mcp(command),
+            Self::Remote(connection) => connection.mcp(command),
+        }
+    }
+
+    fn activate(&self) {
+        match self {
+            Self::Acp(connection) => connection.activate(),
+            Self::Remote(connection) => connection.activate(),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Acp(connection) => connection.shutdown(),
+            Self::Remote(connection) => connection.shutdown(),
+        }
+    }
+}
+
+struct AcpCandidate {
+    acp: Connection,
+    active: Option<String>,
+    workspace: PathBuf,
+    socket_path: Option<String>,
+    generation: u64,
+}
+
+impl Worker {
+    // The default build ends after the ACP command loop; the embedded
+    // build falls through to its in-process fallback.
+    #[cfg_attr(not(feature = "embedded"), allow(clippy::needless_return))]
+    fn run(mut self) {
+        // The ACP connection and the agent's own turn tasks share the
+        // runtime when the subprocess backend runs.
+        let workers = if crate::acp::enabled() { 4 } else { 2 };
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot start the async runtime: {err}"),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+                return;
+            }
+        };
+
+        // Local config always comes from the desktop's original workspace,
+        // including when prefs select a remote environment.
+        match crate::config::Cfg::boot(&self.local_workspace) {
+            Ok(cfg) => {
+                let _ = self.events.send(UiEvent::Booted(Box::new(cfg.clone())));
+                self.cfg = cfg;
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("config: {err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+
+        let remote_selected = self.remote_selected();
+        if crate::acp::enabled() || remote_selected {
+            match self.start_acp(rt.handle()) {
+                Ok(()) => {
+                    self.command_loop(&rt);
+                    return;
+                }
+                Err(err) if remote_selected => {
+                    // A remote target never falls back to the embedded local
+                    // agent. Keep draining so SelectEnvironment can retry.
+                    let _ = self.events.send(UiEvent::EnvironmentFailed {
+                        target: self.prefs.active_environment.clone(),
+                        error: format!("{err:#}"),
+                    });
+                    let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+                    self.command_loop(&rt);
+                    return;
+                }
+                Err(err) => {
+                    #[cfg(feature = "embedded")]
+                    {
+                        self.local_backend = LocalBackend::Embedded;
+                    }
+                    let _ = self.events.send(UiEvent::Notice(
+                        format!("ACP agent unavailable ({err:#})"),
+                        crate::state::NoticeKind::Error,
+                    ));
+                    #[cfg(not(feature = "embedded"))]
+                    {
+                        let _ = self.events.send(UiEvent::BackendFailed(format!(
+                            "the ACP agent cannot start ({err:#}); this build has no \
+                             embedded agent"
+                        )));
+                        self.command_loop(&rt);
+                        return;
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "embedded")]
+        {
+            let _ = self.events.send(UiEvent::BackendGeneration(0));
+            match self.resolve_backend() {
+                Ok(info) => {
+                    let _ = self.events.send(UiEvent::BackendReady(info));
+                }
+                Err(err) => {
+                    let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                }
+            }
+            self.refresh_sessions();
+            wake(&self.waker);
+            self.command_loop(&rt);
+        }
+    }
+
+    /// Drains commands until the UI disconnects. Live remote metadata is
+    /// checkpointed after every command and idle tick, and once more at exit.
+    fn command_loop(&mut self, rt: &tokio::runtime::Runtime) {
+        loop {
+            match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
+                Ok(cmd) => self.dispatch(rt, cmd),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            self.flush_environment_metadata();
+            #[cfg(feature = "embedded")]
+            self.drain_jobs();
+            wake(&self.waker);
+        }
+        self.flush_environment_metadata();
+        if let Some(acp) = self.acp.take() {
+            // The acknowledgment arrives after the transport and its SSH
+            // forward have dropped. The runtime can then shut down cleanly.
+            acp.shutdown();
+        }
+        wake(&self.waker);
+    }
+
+    /// One command's handling, the loop body.
+    fn dispatch(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
+        // A prompt queued behind an environment handshake belongs to the
+        // generation that submitted it, not to the connection published after
+        // the handshake. The generation is desktop-only and is absent on
+        // commands received by a headless broker.
+        if let Cmd::Submit {
+            prompt,
+            generation: Some(generation),
+            ..
+        } = &cmd
+            && *generation != self.generation
+        {
+            // PublishCandidate has already queued the new generation event.
+            // Scope the refusal to the submit's old generation so it cannot
+            // append an error to the new environment's empty transcript.
+            let _ = self.events.send(UiEvent::ScopedBackendEvent(
+                *generation,
+                Box::new(UiEvent::PromptFailed {
+                    prompt: prompt.clone(),
+                    error: "the environment changed before this prompt could be sent".to_owned(),
+                }),
+            ));
+            wake(&self.waker);
+            return;
+        }
+        // Environment commands precede the embedded fallback. In particular,
+        // a failed remote boot with no ACP handle can still be retried.
+        match cmd {
+            Cmd::SelectEnvironment(target) => {
+                self.select_environment(rt.handle(), target);
+                return;
+            }
+            Cmd::EnvironmentsChanged(environments) => {
+                self.environments_changed(rt.handle(), environments);
+                return;
+            }
+            Cmd::ResetEnvironmentSession(name) => {
+                self.reset_environment_session(rt.handle(), name);
+                return;
+            }
+            Cmd::PrefsChanged(incoming) => {
+                self.prefs_changed(*incoming);
+                return;
+            }
+            _ => {}
+        }
+        // Without the embedded feature the ACP backend is the only
+        // one; a failed spawn still routes here (it no-ops).
+        #[cfg(not(feature = "embedded"))]
+        let _ = rt;
+        // A live ACP backend takes every command; the embedded engine
+        // serves only when the subprocess is absent.
+        #[cfg(feature = "embedded")]
+        if self.embedded_local_active() {
+            match cmd {
+                Cmd::Submit { prompt, images, .. } => {
+                    self.queued.push((prompt, images));
+                    // Every queued prompt is its own turn, in order.
+                    while let Some((prompt, images)) = self.next_prompt() {
+                        self.run_turn(rt, prompt, images);
+                    }
+                }
+                Cmd::Cancel => {
+                    self.queued.clear();
+                    if let Some(cancel) = self.cancel_flag.clone() {
+                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                Cmd::Resume(path) => self.resume(path),
+                Cmd::NewSession => self.new_session(),
+                Cmd::SetModel(model) => self.set_model(model),
+                Cmd::FetchCatalog => self.fetch_catalog(rt),
+                Cmd::Mcp(command) => {
+                    let _ = self.events.send(UiEvent::McpFailed {
+                        error: "MCP settings need the ACP backend in this build".to_owned(),
+                        action: command.action(),
+                    });
+                }
+                Cmd::RebuildBackend => {
+                    self.queued.clear();
+                    let _ = self.events.send(UiEvent::BackendGeneration(0));
+                    match self.resolve_backend() {
+                        Ok(info) => {
+                            let _ = self.events.send(UiEvent::BackendReady(info));
+                        }
+                        Err(err) => {
+                            let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                        }
+                    }
+                    self.refresh_sessions();
+                }
+                Cmd::SelectEnvironment(_)
+                | Cmd::EnvironmentsChanged(_)
+                | Cmd::ResetEnvironmentSession(_)
+                | Cmd::PrefsChanged(_) => {
+                    unreachable!(
+                        "environment and prefs commands are handled before embedded dispatch"
+                    )
+                }
+            }
+            return;
+        }
+        self.dispatch_acp(rt, cmd);
+    }
+
+    /// A command on the ACP backend: forward it. The agent parks
+    /// prompts, and the UI renders their bubbles below the live answer.
+    /// Actions the embedded path refuses mid-turn stay refused here.
+    fn dispatch_acp(&mut self, rt: &tokio::runtime::Runtime, cmd: Cmd) {
+        let Some(acp) = self.acp.as_ref() else {
+            match cmd {
+                Cmd::Mcp(command) => {
+                    let _ = self.events.send(UiEvent::McpFailed {
+                        error: "the ACP agent is not connected".to_owned(),
+                        action: command.action(),
+                    });
+                }
+                Cmd::Submit { .. } => {
+                    let _ = self.events.send(UiEvent::TurnDone {
+                        ok: false,
+                        error: Some("the ACP agent is not connected".to_owned()),
+                        cost: 0.0,
+                    });
+                }
+                Cmd::SelectEnvironment(_)
+                | Cmd::EnvironmentsChanged(_)
+                | Cmd::ResetEnvironmentSession(_)
+                | Cmd::PrefsChanged(_) => {
+                    unreachable!("environment and prefs commands are handled before ACP dispatch")
+                }
+                _ => {
+                    let _ = self.events.send(UiEvent::Notice(
+                        "the ACP agent is not connected".to_owned(),
+                        crate::state::NoticeKind::Error,
+                    ));
+                }
+            }
+            wake(&self.waker);
+            return;
+        };
+        match cmd {
+            Cmd::Submit { prompt, images, .. } => acp.submit(prompt, images),
+            Cmd::Cancel => acp.cancel(),
+            Cmd::Resume(_) | Cmd::NewSession | Cmd::SetModel(_) | Cmd::RebuildBackend
+                if self.busy_running() =>
+            {
+                let _ = self.events.send(UiEvent::Notice(
+                    "wait for the current turn before changing the session or model".to_owned(),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+            }
+            Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
+            Cmd::NewSession => acp.new_session(),
+            Cmd::SetModel(qualified) => acp.set_model(qualified),
+            Cmd::FetchCatalog => acp.catalog(),
+            Cmd::Mcp(command) => acp.mcp(command),
+            Cmd::RebuildBackend => self.restart_acp(rt),
+            Cmd::SelectEnvironment(_)
+            | Cmd::EnvironmentsChanged(_)
+            | Cmd::ResetEnvironmentSession(_)
+            | Cmd::PrefsChanged(_) => {
+                unreachable!("environment and prefs commands are handled before ACP dispatch")
+            }
+        }
+    }
+
+    /// Whether a turn is live: the worker's own marker on the
+    /// embedded path, the connection's Running/Idle mirror on ACP.
+    fn busy_running(&self) -> bool {
+        match self.acp.as_ref() {
+            Some(connection) => connection.is_busy(),
+            #[cfg(feature = "embedded")]
+            None => self.embedded_local_active() && self.busy,
+            #[cfg(not(feature = "embedded"))]
+            None => false,
+        }
+    }
+
+    fn remote_selected(&self) -> bool {
+        self.prefs.active_environment.is_some()
+    }
+
+    #[cfg(feature = "embedded")]
+    fn embedded_local_active(&self) -> bool {
+        self.acp.is_none()
+            && !self.remote_selected()
+            && self.local_backend == LocalBackend::Embedded
+    }
+
+    fn target_environment(
+        &self,
+        target: &Option<String>,
+    ) -> std::result::Result<Option<RemoteEnvironment>, anyhow::Error> {
+        let Some(name) = target.as_deref() else {
+            return Ok(None);
+        };
+        self.prefs
+            .environments
+            .iter()
+            .find(|environment| environment.name == name)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("environment {name:?} is not in the saved list"))
+    }
+
+    /// Starts and handshakes a candidate while the current connection stays
+    /// live. Its scoped events remain buffered until `publish_candidate`.
+    fn start_candidate(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        target: Option<String>,
+    ) -> std::result::Result<AcpCandidate, anyhow::Error> {
+        let environment = self.target_environment(&target)?;
+        // Candidate events use the next generation, but a failed handshake
+        // must leave the published generation unchanged for the old backend.
+        let generation = self.generation + 1;
+        let (acp, workspace, socket_path) = match environment {
+            Some(environment) => {
+                let workspace = environment.workspace.clone();
+                let (connection, socket_path) = crate::remote::connect(
+                    &environment,
+                    self.events.clone(),
+                    self.waker.clone(),
+                    generation,
+                )?;
+                (Connection::Remote(connection), workspace, Some(socket_path))
+            }
+            None => {
+                let connection = crate::acp::Acp::start_generated(
+                    handle,
+                    self.local_workspace.clone(),
+                    self.events.clone(),
+                    self.waker.clone(),
+                    generation,
+                    self.resume_on_start.take(),
+                )?;
+                (
+                    Connection::Acp(connection),
+                    self.local_workspace.clone(),
+                    None,
+                )
+            }
+        };
+        Ok(AcpCandidate {
+            acp,
+            active: target,
+            workspace,
+            socket_path,
+            generation,
+        })
+    }
+
+    /// Commits a handshaken candidate. The generation and environment events
+    /// precede activation, so buffered handshake events cannot overtake them.
+    fn publish_candidate(
+        &mut self,
+        candidate: AcpCandidate,
+        announce_environment: bool,
+        connecting: bool,
+    ) {
+        let AcpCandidate {
+            acp,
+            active,
+            workspace,
+            socket_path,
+            generation,
+        } = candidate;
+        self.generation = generation;
+        #[cfg(feature = "embedded")]
+        {
+            if self.embedded_local_active() {
+                self.save_session();
+            }
+            self.retire_embedded_local();
+            if active.is_none() {
+                self.local_backend = LocalBackend::Acp;
+            }
+        }
+        if announce_environment {
+            if self.prefs.active_environment != active {
+                self.prefs_dirty = true;
+            }
+            self.prefs.active_environment = active.clone();
+            self.cfg.workspace = workspace.clone();
+        }
+        // The selected target is durable before the UI observes the switch.
+        // Live session/socket metadata is captured after the new handle lands.
+        if self.prefs_dirty {
+            self.save_prefs();
+        }
+        self.broker_socket_path = socket_path;
+        let _ = self.events.send(UiEvent::BackendGeneration(generation));
+        if announce_environment {
+            let _ = self
+                .events
+                .send(UiEvent::EnvironmentChanged { active, workspace });
+        }
+        if let Some(old) = self.acp.replace(acp) {
+            // For SSH this closes only the local forward. The remote broker
+            // and its running work stay alive.
+            old.shutdown();
+        }
+        self.flush_environment_metadata();
+        if let Some(current) = self.acp.as_ref() {
+            current.activate();
+        }
+        if connecting {
+            // Activation flushes the candidate's snapshot or handshake first.
+            let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+        }
+        wake(&self.waker);
+    }
+
+    /// Boots the prefs-selected target. Local config has already booted from
+    /// `local_workspace`; only the ACP candidate uses the target workspace.
+    fn start_acp(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+    ) -> std::result::Result<(), anyhow::Error> {
+        let target = self.prefs.active_environment.clone();
+        let candidate = self.start_candidate(handle, target)?;
+        self.publish_candidate(candidate, true, false);
+        Ok(())
+    }
+
+    /// Attempts a user-selected target without disturbing the current ACP.
+    fn select_environment(&mut self, handle: &tokio::runtime::Handle, target: Option<String>) {
+        #[cfg(feature = "embedded")]
+        if target.is_none() && self.local_backend == LocalBackend::Embedded {
+            self.select_embedded_local();
+            return;
+        }
+        #[cfg(feature = "embedded")]
+        let returning_from_remote = self.remote_selected();
+        // Capture the old remote session before any candidate work or shutdown.
+        self.flush_environment_metadata();
+        let _ = self.events.send(UiEvent::EnvironmentConnecting(true));
+        if !self.remote_selected() && self.busy_running() {
+            let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+            let _ = self.events.send(UiEvent::Notice(
+                "wait for the current turn before switching away from this machine".to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        match self.start_candidate(handle, target.clone()) {
+            Ok(candidate) => {
+                // The old connection remained live during the candidate
+                // handshake. Capture its latest id once more before replacing it.
+                self.flush_environment_metadata();
+                self.publish_candidate(candidate, true, true);
+            }
+            Err(err) => {
+                #[cfg(feature = "embedded")]
+                if target.is_none() && returning_from_remote {
+                    self.local_backend = LocalBackend::Embedded;
+                    self.select_embedded_local();
+                    // SessionLoaded replaces the transcript. Publish the
+                    // fallback reason afterwards so the reset cannot erase it.
+                    let _ = self.events.send(UiEvent::Notice(
+                        format!("ACP agent unavailable ({err:#}); using the embedded agent"),
+                        crate::state::NoticeKind::Error,
+                    ));
+                    wake(&self.waker);
+                    return;
+                }
+                let _ = self.events.send(UiEvent::EnvironmentFailed {
+                    target,
+                    error: format!("{err:#}"),
+                });
+                let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+                wake(&self.waker);
+            }
+        }
+    }
+
+    /// Clears a stale saved session. If this environment is attached, the
+    /// old connection is detached before a fresh candidate starts so its id
+    /// cannot be captured back into the cleared record.
+    fn reset_environment_session(&mut self, handle: &tokio::runtime::Handle, name: String) {
+        if !self
+            .prefs
+            .environments
+            .iter()
+            .any(|environment| environment.name == name)
+        {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("environment {name:?} is not in the saved list"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        let active = self.prefs.active_environment.as_deref() == Some(name.as_str());
+        if active && self.busy_running() {
+            let _ = self.events.send(UiEvent::Notice(
+                "wait for the current turn before starting a new session".to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        if active {
+            // The broker reads this command before the detach that follows.
+            // A live broker therefore starts a real new session; a dead one
+            // is replaced by select_environment without the cleared id.
+            if let Some(current) = self.acp.as_ref() {
+                current.new_session();
+            }
+            if let Some(old) = self.acp.take() {
+                old.shutdown();
+            }
+            self.broker_socket_path = None;
+        }
+        if let Some(environment) = self
+            .prefs
+            .environments
+            .iter_mut()
+            .find(|environment| environment.name == name)
+        {
+            environment.session_id = None;
+        }
+        self.prefs_dirty = true;
+        self.save_prefs();
+        let _ = self.events.send(UiEvent::EnvironmentsChanged(
+            self.prefs.environments.clone(),
+        ));
+        if active {
+            self.select_environment(handle, Some(name));
+        }
+        wake(&self.waker);
+    }
+
+    /// Applies only UI-owned fields. Environment selection and learned
+    /// session/socket metadata belong to the worker and never come from a
+    /// potentially stale settings clone.
+    fn prefs_changed(&mut self, incoming: config::Prefs) {
+        let changed = self.prefs.appearance != incoming.appearance
+            || self.prefs.sidebar_open != incoming.sidebar_open
+            || self.prefs.window_size != incoming.window_size
+            || self.prefs.content_font != incoming.content_font
+            || self.prefs.content_size != incoming.content_size;
+        self.prefs.appearance = incoming.appearance;
+        self.prefs.sidebar_open = incoming.sidebar_open;
+        self.prefs.window_size = incoming.window_size;
+        self.prefs.content_font = incoming.content_font;
+        self.prefs.content_size = incoming.content_size;
+        if changed {
+            self.prefs_dirty = true;
+            self.save_prefs();
+        }
+    }
+
+    /// Restores the embedded local backend recorded for This machine.
+    #[cfg(feature = "embedded")]
+    fn select_embedded_local(&mut self) {
+        if !self.remote_selected() && self.busy_running() {
+            let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+            let _ = self.events.send(UiEvent::Notice(
+                "wait for the current turn before changing the local session".to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        if self.embedded_local_active() {
+            self.save_session();
+        }
+        self.flush_environment_metadata();
+        if let Some(old) = self.acp.take() {
+            old.shutdown();
+        }
+        self.broker_socket_path = None;
+        self.local_backend = LocalBackend::Embedded;
+        self.generation += 1;
+        let generation = self.generation;
+        self.prefs.active_environment = None;
+        self.cfg.workspace = self.local_workspace.clone();
+        self.prefs_dirty = true;
+        self.save_prefs();
+        let _ = self.events.send(UiEvent::BackendGeneration(generation));
+        let _ = self.events.send(UiEvent::EnvironmentChanged {
+            active: None,
+            workspace: self.local_workspace.clone(),
+        });
+        match self.reset_embedded_local() {
+            Ok(info) => {
+                let _ = self.events.send(UiEvent::BackendReady(info));
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+            }
+        }
+        // Keep input fenced until the local transcript and backend have both
+        // been replaced. EnvironmentChanged has already cleared the remote
+        // rows, so an early "connected" state cannot expose them as local.
+        let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+        self.refresh_sessions();
+        wake(&self.waker);
+    }
+
+    /// Applies a settings-list edit, then falls back to a local candidate if
+    /// the edit removed the active remote environment.
+    fn environments_changed(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        environments: Vec<RemoteEnvironment>,
+    ) {
+        if let Some(name) = duplicate_environment_name(&environments) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("environment names must be unique; {name:?} appears more than once"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        // Capture live metadata before merging records from the UI.
+        self.flush_environment_metadata();
+        self.prefs.environments = merge_environments(&self.prefs.environments, environments);
+        self.prefs_dirty = true;
+        self.save_prefs();
+        let _ = self.events.send(UiEvent::EnvironmentsChanged(
+            self.prefs.environments.clone(),
+        ));
+        let active_removed = self
+            .prefs
+            .active_environment
+            .as_ref()
+            .is_some_and(|active| {
+                !self
+                    .prefs
+                    .environments
+                    .iter()
+                    .any(|environment| &environment.name == active)
+            });
+        if active_removed {
+            self.select_environment(handle, None);
+        }
+        wake(&self.waker);
+    }
+
+    /// Copies the live remote session and learned socket into prefs. The
+    /// caller saves only when this or another prefs command marked a change.
+    fn capture_environment_metadata(&mut self) -> bool {
+        let Some(name) = self.prefs.active_environment.clone() else {
+            return false;
+        };
+        let Some(acp) = self.acp.as_ref() else {
+            return false;
+        };
+        let session_id = acp.session_id();
+        let socket_path = self.broker_socket_path.clone();
+        let Some(environment) = self
+            .prefs
+            .environments
+            .iter_mut()
+            .find(|environment| environment.name == name)
+        else {
+            return false;
+        };
+        let mut changed = false;
+        if environment.session_id != session_id {
+            environment.session_id = session_id;
+            changed = true;
+        }
+        if environment.socket_path != socket_path {
+            environment.socket_path = socket_path;
+            changed = true;
+        }
+        changed
+    }
+
+    fn save_prefs(&mut self) {
+        config::save_prefs(&self.cfg.home, &self.prefs);
+        self.prefs_dirty = false;
+    }
+
+    fn flush_environment_metadata(&mut self) {
+        let metadata_changed = self.capture_environment_metadata();
+        if metadata_changed {
+            self.prefs_dirty = true;
+        }
+        if self.prefs_dirty {
+            self.save_prefs();
+        }
+        if metadata_changed {
+            let _ = self.events.send(UiEvent::EnvironmentsChanged(
+                self.prefs.environments.clone(),
+            ));
+        }
+    }
+
+    /// Rebuilds only a local backend. Remote providers belong to the remote
+    /// rhema, so a local provider CRUD command must not spawn a local agent
+    /// with a remote workspace or reboot the remote attachment.
+    fn restart_acp(&mut self, rt: &tokio::runtime::Runtime) {
+        self.flush_environment_metadata();
+        if self.remote_selected() {
+            let _ = self.events.send(UiEvent::Notice(
+                concat!(
+                    "provider settings for a remote environment are owned by its remote rhema; ",
+                    "the local provider rebuild was skipped"
+                )
+                .to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        match self.start_candidate(rt.handle(), None) {
+            Ok(candidate) => self.publish_candidate(candidate, false, false),
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("ACP agent restart failed ({err:#}); keeping the current session"),
+                    crate::state::NoticeKind::Error,
+                ));
+                wake(&self.waker);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "embedded")]
+impl Worker {
+    /// Drops the local session's event sources before another backend takes
+    /// over. The checkpoint stays put until a local return explicitly resets
+    /// or reloads it.
+    fn retire_embedded_local(&mut self) {
+        self.wiring.take();
+        self.agent.take();
+        self.queued.clear();
+        self.cancel_flag = None;
+        self.busy = false;
+    }
+
+    /// Starts a fresh local conversation after a remote attachment. Resolving
+    /// the provider cannot reuse the old checkpoint, and SessionLoaded clears
+    /// the remote transcript before any build notices or BackendReady arrive.
+    fn reset_embedded_local(&mut self) -> Result<BackendInfo> {
+        self.retire_embedded_local();
+        self.checkpoint = None;
+        self.provider = None;
+        self.listing = None;
+        let resolved = self.resolve_provider();
+        self.allocate_checkpoint();
+        let model = if resolved.is_ok() && !self.model.is_empty() {
+            Some(self.model.clone())
+        } else {
+            None
+        };
+        let _ = self.events.send(UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: self.checkpoint.clone(),
+            cost: 0.0,
+            usage: None,
+            model,
+            thinking: self.thinking,
+        });
+        let info = resolved?;
+        self.build_agent(None)?;
+        Ok(info)
+    }
+
+    /// Pushes finished-job notices to the UI, whatever turn is
+    /// running; the lines stay pending for the steering drain until a
+    /// take retires them. While a turn runs, notification lines
+    /// belong to the driver's steering, so only the notices land
+    /// here.
+    fn drain_jobs(&mut self) {
+        if !self.embedded_local_active() {
+            return;
+        }
+        let finished = self
+            .wiring
+            .as_ref()
+            .and_then(|wiring| wiring.jobs.as_ref())
+            .map(|jobs| jobs.take_finished())
+            .unwrap_or_default();
+        self.emit_finished_job_notices(finished);
+    }
+
+    fn emit_finished_job_notices(&self, finished: Vec<wire::JobFinished>) {
+        if !self.embedded_local_active() {
+            return;
+        }
+        for finished in finished {
+            let kind = match finished.exit_code {
+                Some(0) => crate::state::NoticeKind::Info,
+                _ => crate::state::NoticeKind::Error,
+            };
+            let _ = self.events.send(UiEvent::Notice(finished.line, kind));
+        }
+    }
+
+    fn next_prompt(&mut self) -> Option<(String, Vec<rhema_core::message::Image>)> {
+        if self.busy {
+            return None;
+        }
+        if self.agent.is_none() && self.build_agent(None).is_err() {
+            let err = "no usable provider; open Settings → Providers".to_owned();
+            let _ = self
+                .events
+                .send(UiEvent::Notice(err, crate::state::NoticeKind::Error));
+            self.queued.clear();
+            return None;
+        }
+        if self.queued.is_empty() {
+            None
+        } else {
+            Some(self.queued.remove(0))
+        }
+    }
+
+    fn run_turn(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        mut prompt: String,
+        images: Vec<rhema_core::message::Image>,
+    ) {
+        // The idle path for finished background jobs: their
+        // notification lines ride as this turn's prompt (the take
+        // retires them, so the steering drain will not repeat them
+        // mid-turn). While a turn runs, steering owns the lines.
+        if let Some(lines) = self
+            .wiring
+            .as_ref()
+            .and_then(|w| w.jobs.as_ref())
+            .map(|jobs| jobs.take_notifications())
+            .filter(|lines| !lines.is_empty())
+        {
+            prompt = format!("{}\n\n{}", lines.join("\n"), prompt);
+        }
+        self.busy = true;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancel_flag = Some(cancel.clone());
+        let _ = self.events.send(UiEvent::TurnStart);
+        let waker = self.waker.clone();
+        let events = self.events.clone();
+        let agent = self.agent.as_mut().expect("agent built before a turn");
+        let result = rt.block_on(async {
+            let mut sink = Sink {
+                events,
+                waker: waker.clone(),
+            };
+            if images.is_empty() {
+                agent.turn_with_cancel(prompt, &mut sink, cancel).await
+            } else {
+                let message = rhema_core::message::Message::text_with_images(
+                    rhema_core::message::Role::User,
+                    prompt,
+                    images,
+                );
+                agent
+                    .turn_message_with_cancel(message, &mut sink, cancel)
+                    .await
+            }
+        });
+        self.busy = false;
+        self.cancel_flag = None;
+        let (ok, error) = match result {
+            Ok(_output) => (true, None),
+            Err(err) => (false, Some(format!("{err}"))),
+        };
+        let cost = self
+            .agent
+            .as_ref()
+            .map(|agent| agent.session().cost_usd)
+            .unwrap_or(0.0);
+        // Durable before the UI learns of the finish.
+        self.save_session();
+        let _ = self.events.send(UiEvent::TurnDone { ok, error, cost });
+        self.refresh_sessions();
+        wake(&self.waker);
+    }
+
+    /// Resolves the profile's active instance into a built backend.
+    /// The agent build stays with the caller, which decides whether
+    /// the running session carries over.
+    fn resolve_provider(&mut self) -> Result<BackendInfo> {
+        let profile = self.cfg.profile();
+        let kind = config::profile_can_serve(&profile, Some(self.secrets().as_ref()))
+            .context("no provider with usable credentials; open Settings → Providers")?;
+        let key = profile.api_key(&kind, Some(self.secrets().as_ref()));
+        let llama_url = profile.llama_cpp_url();
+        let (base_url, api, upstream) = match profile.instance_for_provider(&kind) {
+            Some((_, instance)) => (
+                profile.instance_url(instance),
+                instance.api.as_ref().map(|api| api.as_str()),
+                instance
+                    .upstream
+                    .as_ref()
+                    .and_then(|up| up.provider_object()),
+            ),
+            None => (None, None, None),
+        };
+        let model = profile.model.clone().unwrap_or_default();
+        let thinking = match profile.thinking_effort() {
+            ThinkingEffort::Default => ThinkingEffort::Medium,
+            other => other,
+        };
+        let built = registry::build(
+            &kind,
+            key.as_deref(),
+            Some(&llama_url),
+            base_url.as_deref(),
+            api,
+            upstream.as_ref(),
+        )
+        .context("cannot build the provider")?;
+        self.provider = Some(Arc::new(rhema_provider::Retrying::new(built.provider)));
+        self.listing = Some(built.listing);
+        self.model = model.clone();
+        self.thinking = thinking;
+        self.pricing = None;
+        self.context_window = None;
+        self.reasoning_levels = Vec::new();
+        self.vision = None;
+        self.catalog_cards.clear();
+        // Fresh knowledge, then the agent on top of it.
+        if let Some(listing) = self.listing.clone() {
+            let fetched = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()
+                .and_then(|rt| rt.block_on(listing.list_models()).ok());
+            if let Some(cards) = fetched {
+                self.catalog_cards = cards.clone();
+                let card = cards.iter().find(|c| c.id == self.model).cloned();
+                if let Some(card) = card {
+                    self.context_window = card.input_token_limit;
+                    self.vision = card.supports_vision;
+                    self.reasoning_levels = card.reasoning_levels.clone();
+                    self.pricing = card.pricing;
+                }
+            }
+        }
+        Ok(BackendInfo {
+            kind,
+            instance: profile.instance.clone(),
+            model: (!model.is_empty()).then_some(model),
+            vision: self.vision,
+        })
+    }
+
+    /// Resolves the profile's provider into a built backend and
+    /// rebuilds the agent over it, a fresh conversation.
+    fn resolve_backend(&mut self) -> Result<BackendInfo> {
+        let info = self.resolve_provider()?;
+        self.build_agent(None)?;
+        self.allocate_checkpoint();
+        Ok(info)
+    }
+
+    fn secrets(&self) -> Arc<dyn rhema_config::secrets::SecretStore> {
+        self.home.secret_store()
+    }
+
+    /// Builds the agent over the current provider and model, on the
+    /// full session wiring: jobs, vision, search, decision, MCP, the
+    /// environment probe, USER.md, and the subagent tool with the
+    /// steering chain. `session` replaces the fresh conversation when
+    /// resuming. The wiring is rebuilt whole each time, so a model
+    /// switch or a resume rewires the session exactly like the TUI's
+    /// own session assembly, and the previous wiring's handles drop
+    /// (the old jobs stream closes, the old endpoint socket goes).
+    fn build_agent(&mut self, session: Option<Session>) -> Result<()> {
+        let provider = self
+            .provider
+            .clone()
+            .context("no provider resolved; nothing to build the agent on")?;
+        // The checkpoint exists before the wiring reads its tag, so
+        // the jobs tag and the sticky-routing id are stable from the
+        // first build.
+        self.allocate_checkpoint();
+        let tag = self
+            .checkpoint
+            .as_deref()
+            .and_then(wire::tag_from_path)
+            .unwrap_or_else(wire::fallback_tag);
+        let (config, wiring) = wire::session_wire(wire::SessionSpec {
+            provider,
+            model: self.model.clone(),
+            workspace: self.cfg.workspace.clone(),
+            approval: Arc::new(AllowAll),
+            thinking: self.thinking,
+            reasoning_levels: self.reasoning_levels.clone(),
+            supports_vision: self.vision,
+            session_id: self.session_id(),
+            tag,
+            disabled_skills: self.cfg.doc.settings.skills_disabled.clone(),
+            disabled_mcp: self.cfg.doc.settings.disabled_mcp_servers.clone(),
+            subagent_jobs: self.cfg.doc.settings.subagent_jobs,
+            profile: self.cfg.profile(),
+            secrets: Some(self.secrets()),
+            events: self.events.clone(),
+            waker: self.waker.clone(),
+        });
+        let agent = match session {
+            Some(session) => HostAgent::from_session(config, session)
+                .context("cannot rebuild the agent over the resumed session")?,
+            None => HostAgent::new(config).context("cannot build the agent")?,
+        };
+        self.agent = Some(agent);
+        self.wiring = Some(wiring);
+        Ok(())
+    }
+
+    fn session_id(&self) -> Option<String> {
+        self.checkpoint
+            .as_ref()
+            .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+    }
+
+    /// Allocates the checkpoint path before the first turn, so a
+    /// session that speaks has a home and the sticky-routing id is
+    /// stable from the first request.
+    fn allocate_checkpoint(&mut self) {
+        if self.checkpoint.is_none() {
+            self.checkpoint =
+                config::next_session_path(&self.sessions_base, &self.cfg.workspace).ok();
+        }
+    }
+
+    fn set_model(&mut self, qualified: String) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; the model switches after it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        let profile = self.cfg.profile().clone();
+        let Some((instance, kind, bare)) = split_qualified(&profile, &qualified) else {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("{qualified} names no logged-in instance"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        };
+        if self.cfg.set_active_model(&instance, &kind, &bare).is_err() {
+            let _ = self.events.send(UiEvent::Notice(
+                "cannot save the model choice".into(),
+                crate::state::NoticeKind::Error,
+            ));
+        }
+        // The provider rebuild keeps the running session: the
+        // conversation is the user's, the model is a dial.
+        let session = self.agent.as_ref().map(|agent| agent.session().clone());
+        self.provider = None;
+        self.listing = None;
+        let built = self
+            .resolve_provider()
+            .and_then(|info| self.build_agent(session).map(|()| info));
+        let switched = built.is_ok();
+        let _ = self.events.send(match built {
+            Ok(info) => UiEvent::BackendReady(info),
+            Err(err) => UiEvent::Notice(
+                format!("cannot switch to {qualified}: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ),
+        });
+        if switched {
+            let _ = self.events.send(UiEvent::ModelChanged(qualified));
+        }
+        wake(&self.waker);
+    }
+
+    fn fetch_catalog(&mut self, rt: &tokio::runtime::Runtime) {
+        let profile = self.cfg.profile().clone();
+        if profile.instances.is_empty() {
+            let _ = self
+                .events
+                .send(UiEvent::CatalogFailed("no provider is logged in".into()));
+            wake(&self.waker);
+            return;
+        }
+        let current = format!(
+            "{}/{}",
+            profile.instance.as_deref().unwrap_or(""),
+            profile.model.as_deref().unwrap_or("")
+        );
+        let llama_url = profile.llama_cpp_url();
+        let secrets = self.secrets();
+        let mut rows: Vec<crate::state::ModelRow> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for (name, instance) in &profile.instances {
+            let key = instance.api_key.clone().or_else(|| {
+                instance
+                    .secret_ref
+                    .as_deref()
+                    .and_then(|id| secrets.get(id).ok().flatten())
+            });
+            let upstream = instance
+                .upstream
+                .as_ref()
+                .and_then(|up| up.provider_object());
+            let built = registry::build(
+                &instance.provider,
+                key.as_deref(),
+                Some(&llama_url),
+                instance.base_url.as_deref(),
+                instance.api.as_ref().map(|api| api.as_str()),
+                upstream.as_ref(),
+            );
+            let listing = match built {
+                Ok(built) => built.listing,
+                Err(err) => {
+                    failures.push(format!("{name}: {err:#}"));
+                    continue;
+                }
+            };
+            match rt.block_on(listing.list_models()) {
+                Ok(cards) => {
+                    for card in cards {
+                        let selected = current == format!("{name}/{}", card.id);
+                        rows.push(crate::state::ModelRow {
+                            card,
+                            instance: name.clone(),
+                            selected,
+                        });
+                    }
+                }
+                Err(err) => failures.push(format!("{name}: {err:#}")),
+            }
+        }
+        rows.sort_by(|a, b| {
+            (&a.instance, &a.card.display_name).cmp(&(&b.instance, &b.card.display_name))
+        });
+        if rows.is_empty() {
+            let text = if failures.is_empty() {
+                "no models came back".to_owned()
+            } else {
+                failures.join("; ")
+            };
+            let _ = self.events.send(UiEvent::CatalogFailed(text));
+        } else {
+            let _ = self.events.send(UiEvent::Catalog(rows));
+        }
+        wake(&self.waker);
+    }
+
+    fn refresh_sessions(&self) {
+        let active = self.checkpoint.clone();
+        let rows = config::list_sessions(&self.sessions_base)
+            .into_iter()
+            .map(|file| {
+                let active_here = active
+                    .as_ref()
+                    .map(|mine| mine == &file.path)
+                    .unwrap_or(false);
+                crate::state::SessionRow {
+                    path: file.path,
+                    title: file.title.unwrap_or_else(|| "Saved session".into()),
+                    saved_ms: file.saved_ms,
+                    active: active_here,
+                }
+            })
+            .collect();
+        let _ = self.events.send(UiEvent::Sessions(rows));
+    }
+
+    fn resume(&mut self, path: PathBuf) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; wait for it or cancel it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        match HostAgent::load_session_from(&path) {
+            Ok(session) => {
+                let cost = session.cost_usd;
+                let usage = last_usage_of(&session);
+                self.checkpoint = Some(path.clone());
+                match self.build_agent(Some(session)) {
+                    Ok(()) => {
+                        let rows = crate::transcript::rows_from_history(
+                            self.agent.as_ref().expect("built").session(),
+                        );
+                        let _ = self.events.send(UiEvent::SessionLoaded {
+                            rows,
+                            checkpoint: Some(path),
+                            cost,
+                            usage,
+                            model: (!self.model.is_empty()).then(|| self.model.clone()),
+                            thinking: self.thinking,
+                        });
+                        self.refresh_sessions();
+                    }
+                    Err(err) => {
+                        self.checkpoint = None;
+                        let _ = self.events.send(UiEvent::Notice(
+                            format!("resume failed: {err:#}"),
+                            crate::state::NoticeKind::Error,
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot resume {}: {err}", path.display()),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+    }
+
+    fn new_session(&mut self) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; wait for it or cancel it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        self.checkpoint = None;
+        if self.provider.is_some() {
+            self.allocate_checkpoint();
+            if let Err(err) = self.build_agent(None) {
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("{err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+        let _ = self.events.send(UiEvent::SessionLoaded {
+            rows: Vec::new(),
+            checkpoint: self.checkpoint.clone(),
+            cost: 0.0,
+            usage: None,
+            model: (!self.model.is_empty()).then(|| self.model.clone()),
+            thinking: self.thinking,
+        });
+        self.refresh_sessions();
+    }
+
+    fn save_session(&mut self) {
+        self.allocate_checkpoint();
+        let Some(path) = self.checkpoint.clone() else {
+            return;
+        };
+        let Some(agent) = self.agent.as_ref() else {
+            return;
+        };
+        if agent.session().history.is_empty() {
+            return;
+        }
+        let _ = agent.save_session_to(&path);
+    }
+}
+
+/// The turn's event sink: forwards every engine event to the UI and
+/// wakes its frame loop.
+#[cfg(feature = "embedded")]
+struct Sink {
+    events: Sender<UiEvent>,
+    waker: crate::state::Waker,
+}
+
+#[cfg(feature = "embedded")]
+impl EventSink for Sink {
+    fn emit(&mut self, event: Event<'_>) {
+        let ui = match event {
+            Event::StepStart { iteration } => UiEvent::StepStart { iteration },
+            Event::ThinkingDelta(text) => UiEvent::ThinkingDelta(text.to_owned()),
+            Event::TextDelta(text) => UiEvent::TextDelta(text.to_owned()),
+            Event::ToolCallStart { id, name } => UiEvent::ToolCallStart {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            },
+            Event::ToolCallArgsDelta { id, delta } => UiEvent::ToolCallArgsDelta {
+                id: id.to_owned(),
+                delta: delta.to_owned(),
+            },
+            Event::ToolOutputDelta { id, chunk } => UiEvent::ToolOutputDelta {
+                id: id.to_owned(),
+                chunk: chunk.to_owned(),
+            },
+            Event::ToolStatus { id, status } => UiEvent::ToolStatusNote {
+                id: id.to_owned(),
+                note: format!("{status:?}"),
+            },
+            Event::ToolResult {
+                id,
+                content,
+                is_error,
+                code,
+            } => UiEvent::ToolResult {
+                id: id.to_owned(),
+                content: content.to_owned(),
+                is_error,
+                code,
+            },
+            Event::Usage(usage) => UiEvent::Usage(usage),
+            Event::RetryWait {
+                error,
+                delay,
+                attempt,
+                total,
+            } => UiEvent::RetryWait {
+                error: error.to_owned(),
+                delay_ms: delay.as_millis() as u64,
+                attempt,
+                total,
+            },
+            Event::StepEnd { usage, .. } => UiEvent::StepEnd { usage },
+            _ => return,
+        };
+        let _ = self.events.send(ui);
+        wake(&self.waker);
+    }
+}
+
+#[cfg(feature = "embedded")]
+fn last_usage_of(session: &Session) -> Option<Usage> {
+    let stats = session.usage_stats.as_object()?;
+    let last = stats.get("last_turn")?;
+    serde_json::from_value(last.clone()).ok()
+}
+
+/// Splits a qualified `instance/model-id` pick into the instance name,
+/// its kind, and the bare model id. The instance name matches as a
+/// prefix (model ids carry their own slashes); the longest name wins.
+/// A bare id falls back to the profile's active instance.
+#[cfg(feature = "embedded")]
+fn split_qualified(
+    profile: &rhema_config::Profile,
+    qualified: &str,
+) -> Option<(String, String, String)> {
+    let mut names: Vec<&String> = profile.instances.keys().collect();
+    names.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    for name in names {
+        let rest = qualified.strip_prefix(name.as_str())?;
+        if let Some(bare) = rest.strip_prefix('/') {
+            let kind = profile.instances.get(name)?.provider.clone();
+            return Some((name.clone(), kind, bare.to_owned()));
+        }
+    }
+    // Bare model id: the profile's active instance serves it.
+    let instance = profile.instance.as_deref()?;
+    let instance_profile = profile.instances.get(instance)?;
+    Some((
+        instance.to_owned(),
+        instance_profile.provider.clone(),
+        qualified.to_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment(name: &str) -> RemoteEnvironment {
+        RemoteEnvironment {
+            name: name.to_owned(),
+            host: "dev@example.com".to_owned(),
+            workspace: PathBuf::from("/work/project"),
+            ..RemoteEnvironment::empty()
+        }
+    }
+
+    #[test]
+    fn environment_merge_preserves_live_metadata_when_form_fields_are_empty() {
+        let mut current = environment("box");
+        current.session_id = Some("live-session".to_owned());
+        current.socket_path = Some("/tmp/live.sock".to_owned());
+        let mut incoming = environment("box");
+        incoming.host = "new@example.com".to_owned();
+
+        let merged = merge_environments(&[current], vec![incoming]);
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].host, "new@example.com");
+        assert_eq!(merged[0].session_id.as_deref(), Some("live-session"));
+        assert_eq!(merged[0].socket_path.as_deref(), Some("/tmp/live.sock"));
+    }
+
+    #[test]
+    fn environment_merge_uses_names_and_allows_explicit_metadata_replacement() {
+        let mut current = environment("box");
+        current.session_id = Some("old-session".to_owned());
+        current.socket_path = Some("/tmp/old.sock".to_owned());
+        let mut incoming = environment("box");
+        incoming.session_id = Some("chosen-session".to_owned());
+        let merged = merge_environments(&[current], vec![environment("other"), incoming]);
+
+        assert_eq!(merged[0].name, "other");
+        assert_eq!(merged[0].session_id, None);
+        assert_eq!(merged[1].session_id.as_deref(), Some("chosen-session"));
+        assert_eq!(merged[1].socket_path.as_deref(), Some("/tmp/old.sock"));
+    }
+
+    #[test]
+    fn duplicate_environment_names_are_rejected() {
+        let environments = vec![environment("box"), environment("other"), environment("box")];
+        assert_eq!(duplicate_environment_name(&environments), Some("box"));
+        assert_eq!(
+            duplicate_environment_name(&environments[..2]),
+            None,
+            "distinct names are valid"
+        );
+    }
+
+    #[cfg(feature = "embedded")]
+    mod embedded_tests {
+        use super::super::*;
+
+        fn worker(
+            root: &std::path::Path,
+            active: Option<String>,
+            local_backend: LocalBackend,
+        ) -> (Worker, std::sync::mpsc::Receiver<UiEvent>) {
+            let home = rhema_config::Home::under_home(root);
+            let workspace = root.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            let cfg = Cfg {
+                home: home.clone(),
+                doc: Default::default(),
+                profile_name: String::new(),
+                workspace: workspace.clone(),
+            };
+            let prefs = config::Prefs {
+                active_environment: active,
+                ..Default::default()
+            };
+            let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let (event_tx, event_rx) = std::sync::mpsc::channel();
+            (
+                Worker {
+                    cfg,
+                    prefs,
+                    local_workspace: workspace,
+                    broker_socket_path: None,
+                    prefs_dirty: false,
+                    cmds: cmd_rx,
+                    events: event_tx,
+                    waker: crate::state::Waker::default(),
+                    acp: None,
+                    local_backend,
+                    generation: 4,
+                    resume_on_start: None,
+                    home,
+                    checkpoint: None,
+                    sessions_base: root.join("sessions"),
+                    agent: None,
+                    provider: None,
+                    listing: None,
+                    pricing: None,
+                    context_window: None,
+                    reasoning_levels: Vec::new(),
+                    vision: None,
+                    catalog_cards: Vec::new(),
+                    model: String::new(),
+                    thinking: ThinkingEffort::Medium,
+                    cancel_flag: None,
+                    queued: Vec::new(),
+                    busy: false,
+                    wiring: None,
+                },
+                event_rx,
+            )
+        }
+
+        #[test]
+        fn local_remote_local_embedded_return_uses_a_fresh_checkpoint() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) =
+                worker(dir.path(), Some("box".to_owned()), LocalBackend::Embedded);
+            let old_checkpoint = worker.sessions_base.join("workspace/old-session.json");
+            std::fs::create_dir_all(old_checkpoint.parent().unwrap()).unwrap();
+            let old_session = Session {
+                history: vec![rhema_core::message::Message::text(
+                    rhema_core::message::Role::User,
+                    "existing local history",
+                )],
+                ..Session::default()
+            };
+            let old_bytes = serde_json::to_vec_pretty(&old_session).unwrap();
+            std::fs::write(&old_checkpoint, &old_bytes).unwrap();
+            worker.checkpoint = Some(old_checkpoint.clone());
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            worker.select_environment(rt.handle(), None);
+
+            assert_eq!(worker.prefs.active_environment, None);
+            assert_eq!(worker.local_backend, LocalBackend::Embedded);
+            let new_checkpoint = worker.checkpoint.clone().unwrap();
+            assert_ne!(new_checkpoint, old_checkpoint);
+            assert_eq!(std::fs::read(&old_checkpoint).unwrap(), old_bytes);
+            assert!(worker.agent.is_none());
+
+            let events: Vec<UiEvent> = events.try_iter().collect();
+            let environment_index = events
+                .iter()
+                .position(|event| matches!(event, UiEvent::EnvironmentChanged { active: None, .. }))
+                .unwrap();
+            let loaded_index = events
+                .iter()
+                .position(|event| matches!(event, UiEvent::SessionLoaded { .. }))
+                .unwrap();
+            let terminal_index = events
+                .iter()
+                .position(|event| {
+                    matches!(event, UiEvent::BackendReady(_) | UiEvent::BackendFailed(_))
+                })
+                .unwrap();
+            let connecting_false_index = events
+                .iter()
+                .position(|event| matches!(event, UiEvent::EnvironmentConnecting(false)))
+                .unwrap();
+            assert!(
+                environment_index < loaded_index
+                    && loaded_index < terminal_index
+                    && terminal_index < connecting_false_index
+            );
+            match &events[loaded_index] {
+                UiEvent::SessionLoaded {
+                    rows,
+                    checkpoint,
+                    cost,
+                    usage,
+                    ..
+                } => {
+                    assert!(rows.is_empty());
+                    assert_eq!(checkpoint, &worker.checkpoint);
+                    assert_eq!(*cost, 0.0);
+                    assert!(usage.is_none());
+                }
+                _ => unreachable!(),
+            }
+            let mut state = crate::state::BackendState::new(
+                worker.cfg.clone(),
+                config::Prefs {
+                    active_environment: Some("box".to_owned()),
+                    ..Default::default()
+                },
+            );
+            state
+                .rows
+                .push(crate::state::Row::Automatic("remote row".into()));
+            state.live = Some(Default::default());
+            state.running = true;
+            state.awaiting_turn = true;
+            state.queued.push(crate::state::QueuedPrompt {
+                prompt: "remote prompt".into(),
+                sent: Vec::new(),
+            });
+            for event in events[..=loaded_index].iter().cloned() {
+                crate::reduce::apply_event(&mut state, event);
+            }
+            assert!(state.rows.is_empty());
+            assert!(state.live.is_none());
+            assert!(!state.running);
+            assert!(!state.awaiting_turn);
+            assert!(state.queued.is_empty());
+            assert_eq!(state.checkpoint, worker.checkpoint);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::EnvironmentFailed { .. }))
+            );
+        }
+
+        #[test]
+        fn a_submit_from_an_old_generation_never_reaches_the_new_backend() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) = worker(dir.path(), None, LocalBackend::Embedded);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            worker.dispatch(
+                &rt,
+                Cmd::Submit {
+                    prompt: "queued during the switch".into(),
+                    images: Vec::new(),
+                    generation: Some(worker.generation - 1),
+                },
+            );
+
+            assert!(worker.queued.is_empty());
+            let stale_generation = worker.generation - 1;
+            let UiEvent::ScopedBackendEvent(generation, event) = events.try_recv().unwrap() else {
+                panic!("expected a generation-scoped refusal");
+            };
+            assert_eq!(generation, stale_generation);
+            let UiEvent::PromptFailed { prompt, error } = *event else {
+                panic!("expected a prompt refusal");
+            };
+            assert_eq!(prompt, "queued during the switch");
+            assert!(error.contains("environment changed"));
+        }
+
+        #[test]
+        fn finished_embedded_jobs_are_not_emitted_for_a_remote_generation() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) =
+                worker(dir.path(), Some("box".to_owned()), LocalBackend::Embedded);
+            let finished = wire::JobFinished {
+                id: "job-1".to_owned(),
+                command: "cargo test".to_owned(),
+                exit_code: Some(0),
+                line: "local job finished".to_owned(),
+            };
+
+            worker.emit_finished_job_notices(vec![finished.clone()]);
+            assert!(events.try_recv().is_err());
+
+            worker.prefs.active_environment = None;
+            worker.emit_finished_job_notices(vec![finished]);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(UiEvent::Notice(line, crate::state::NoticeKind::Info))
+                    if line == "local job finished"
+            ));
+        }
+    }
+}

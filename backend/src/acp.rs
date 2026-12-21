@@ -1,9 +1,8 @@
 //! The ACP backend: the desktop drives a `rhema acp` subprocess as an
 //! ACP client, over protocol v2. The agent owns the session store, the
 //! providers, and the turn engine; the desktop renders what the wire
-//! carries. This is the remote-environment shape: the same client can
-//! one day attach over SSH to an agent on another machine, and the
-//! process outlives the window.
+//! carries. The same client attaches over SSH to an agent on another
+//! machine, and the remote process outlives the window.
 //!
 //! The contract is protocol v2's: `session/prompt` answers as soon as
 //! the agent accepts the message, the turn streams entirely through
@@ -19,9 +18,10 @@
 //! `RHEMA_DESKTOP_ACP_ARGS` the argument string. The embedded agent
 //! (src/agent.rs, the `embedded` feature) serves when
 //! `RHEMA_DESKTOP_ACP=0` asks for it and takes over with a notice
-//! when the subprocess cannot be started or does not speak v2 (a
+//! when a local subprocess cannot be started or does not speak v2 (a
 //! rhema older than 0.6.5 rejects `--protocol v2`); a build without
-//! the embedded agent reports the failure instead.
+//! the embedded agent reports the failure instead. Remote attachment
+//! failures never select the embedded local agent.
 //!
 //! Permission requests are answered on the wire without a desktop
 //! dialog. Active-session requests select the agent's allow option;
@@ -65,6 +65,8 @@ use crate::state::{
 
 /// Seconds the handshake gets before the spawn gives up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A close acknowledges the transport after its SSH forward has dropped.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Live rows refresh once a second. Their ages advance on the desktop's
 /// own clock between snapshots, so a remote agent's clock is irrelevant.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -130,6 +132,11 @@ struct Core {
     /// The session those buffered notifications belong to. Updates from
     /// the previously displayed session are discarded during the swap.
     replay_session: Option<String>,
+    /// Protocol message id to replay row. Chunks with one id concatenate;
+    /// different ids stay distinct even when their roles match.
+    replay_messages: std::collections::HashMap<String, usize>,
+    /// User prompts accepted in the replayed journal and not yet closed.
+    replay_accepted: usize,
     /// The last cost the agent reported, cumulative for the session.
     cost: f64,
     /// Whether Running opened a turn that Idle still needs to close.
@@ -179,7 +186,7 @@ struct Shared {
     generation: u64,
     gate: Mutex<Gate>,
     events: Sender<UiEvent>,
-    waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+    waker: crate::state::Waker,
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     workspace: PathBuf,
     core: Mutex<Core>,
@@ -249,12 +256,15 @@ pub struct Acp {
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     pub busy: Arc<AtomicBool>,
     shared: Arc<Shared>,
+    connection: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stopped: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    shutdown_lock: Mutex<()>,
 }
 
 impl Acp {
     /// Spawns the agent and runs the client connection on `rt`.
     /// Returns once the handshake is through (initialize, the
-    /// credential check, the first session) or after
+    /// credential check, the first or resumed session) or after
     /// [`HANDSHAKE_TIMEOUT`]; a failure before the session came up is
     /// the `Err` the worker falls back from.
     #[allow(clippy::too_many_lines)]
@@ -263,35 +273,66 @@ impl Acp {
         handle: &tokio::runtime::Handle,
         workspace: PathBuf,
         events: Sender<UiEvent>,
-        waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+        waker: crate::state::Waker,
         generation: u64,
+        resume_on_start: Option<String>,
     ) -> Result<Acp> {
         let (command, args) = command_line();
         let mut config = AcpAgentConfig::new(command);
         if !args.is_empty() {
             config = config.args(args);
         }
-        Self::start_with_transport(
+        start_body_with_resume(
             handle,
             workspace,
             events,
             waker,
             AcpAgent::new(config),
             generation,
+            resume_on_start,
         )
     }
 
     /// The spawn with the transport injected: the tests drive the
     /// same client against an in-process mock agent on a channel pair.
+    #[cfg(test)]
     fn start_with_transport<T: ConnectTo<Client> + 'static>(
         handle: &tokio::runtime::Handle,
         workspace: PathBuf,
         events: Sender<UiEvent>,
-        waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+        waker: crate::state::Waker,
         transport: T,
         generation: u64,
     ) -> Result<Acp> {
         start_body(handle, workspace, events, waker, transport, generation)
+    }
+
+    /// The injected-transport start with an optional initial resume. Keeping
+    /// this beside the original helper leaves the existing test calls intact.
+    #[cfg(test)]
+    fn start_with_transport_resume<T: ConnectTo<Client> + 'static>(
+        handle: &tokio::runtime::Handle,
+        workspace: PathBuf,
+        events: Sender<UiEvent>,
+        waker: crate::state::Waker,
+        transport: T,
+        generation: u64,
+        resume_on_start: Option<String>,
+    ) -> Result<Acp> {
+        start_body_with_resume(
+            handle,
+            workspace,
+            events,
+            waker,
+            transport,
+            generation,
+            resume_on_start,
+        )
+    }
+
+    /// The live session id, cloned out of the connection's shared state.
+    pub fn session_id(&self) -> Option<String> {
+        session(&self.shared)
     }
 
     /// Sends a prompt. A negotiated agent steers it into a running turn;
@@ -360,10 +401,32 @@ impl Acp {
         let _ = self.cmds.send(Cmd::Catalog);
     }
 
-    /// Ends the connection; the agent process is shut down with it.
+    /// Ends the local attachment. The agent process shuts down with it.
     pub fn shutdown(&self) {
+        let _guard = self
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.shared.retire();
         let _ = self.cmds.send(Cmd::Shutdown);
+        let stopped = self
+            .stopped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(stopped) = stopped {
+            let _ = stopped.recv_timeout(SHUTDOWN_TIMEOUT);
+        }
+        let connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(connection) = connection
+            && !connection.is_finished()
+        {
+            connection.abort();
+        }
     }
 
     /// Publishes a successfully handshaken candidate and its buffered
@@ -373,19 +436,45 @@ impl Acp {
     }
 }
 
+/// Signals startup once. The handshake and the outer transport can race to
+/// report failure; whichever gets there first wins, and later exits are quiet.
+fn signal_ready(slot: &Mutex<Option<std::sync::mpsc::Sender<Result<()>>>>, result: Result<()>) {
+    let sender = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(sender) = sender {
+        let _ = sender.send(result);
+    }
+}
+
 /// The spawn's body, split from the associated function so the impl
 /// block stays readable.
+#[cfg(test)]
 fn start_body<T: ConnectTo<Client> + 'static>(
     handle: &tokio::runtime::Handle,
     workspace: PathBuf,
     events: Sender<UiEvent>,
-    waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+    waker: crate::state::Waker,
     transport: T,
     generation: u64,
+) -> Result<Acp> {
+    start_body_with_resume(
+        handle, workspace, events, waker, transport, generation, None,
+    )
+}
+
+fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
+    handle: &tokio::runtime::Handle,
+    workspace: PathBuf,
+    events: Sender<UiEvent>,
+    waker: crate::state::Waker,
+    transport: T,
+    generation: u64,
+    resume_on_start: Option<String>,
 ) -> Result<Acp> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let busy = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+    let ready_tx = Arc::new(Mutex::new(Some(ready_tx)));
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel::<()>();
     let shared = Arc::new(Shared {
         busy: busy.clone(),
         accepted: AtomicUsize::new(0),
@@ -407,6 +496,7 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     let loop_shared = shared.clone();
     let connection = handle.spawn(async move {
         let connect_shared = loop_shared.clone();
+        let connect_ready = ready_tx.clone();
         let result: Result<(), AcpError> = Client
             .v2()
             .on_receive_request(
@@ -432,24 +522,40 @@ fn start_body<T: ConnectTo<Client> + 'static>(
             .connect_with(
                 transport,
                 move |cx: ConnectionTo<agent_client_protocol::Agent>| async move {
-                    if let Err(report) = handshake(&cx, &connect_shared).await {
-                        let _ = ready_tx.send(Err(anyhow::anyhow!("{report}")));
+                    if let Err(report) =
+                        handshake(&cx, &connect_shared, resume_on_start.as_deref()).await
+                    {
+                        signal_ready(&connect_ready, Err(anyhow::anyhow!("{report}")));
                         return Err(AcpError::internal_error());
                     }
-                    let _ = ready_tx.send(Ok(()));
+                    signal_ready(&connect_ready, Ok(()));
                     run_loop(&cx, &connect_shared, rx).await
                 },
             )
             .await;
-        if let Err(err) = result {
-            loop_shared.fail(format!("the ACP agent closed the connection: {err}"));
+        match result {
+            Err(err) => {
+                let message = format!("the ACP agent closed the connection: {err}");
+                signal_ready(&ready_tx, Err(anyhow::anyhow!(message.clone())));
+                loop_shared.fail(message);
+            }
+            Ok(()) => signal_ready(
+                &ready_tx,
+                Err(anyhow::anyhow!(
+                    "the ACP agent closed the connection before initialization completed"
+                )),
+            ),
         }
+        let _ = stopped_tx.send(());
     });
 
     let acp = Acp {
         cmds: tx,
         busy,
         shared: shared.clone(),
+        connection: Mutex::new(None),
+        stopped: Mutex::new(Some(stopped_rx)),
+        shutdown_lock: Mutex::new(()),
     };
     match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
         Ok(Ok(())) => {
@@ -459,6 +565,9 @@ fn start_body<T: ConnectTo<Client> + 'static>(
             if generation == 0 {
                 acp.activate();
             }
+            *acp.connection
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(connection);
             Ok(acp)
         }
         Ok(Err(err)) => {
@@ -519,6 +628,7 @@ fn rhema_capabilities(
 async fn handshake(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
+    resume_on_start: Option<&str>,
 ) -> std::result::Result<(), String> {
     let initialize: InitializeResponse = cx
         .send_request(InitializeRequest::new(
@@ -555,6 +665,20 @@ async fn handshake(
             }
         }
     }
+    {
+        let mut core = shared.core();
+        core.status_supported = status_supported;
+        core.images_supported = images_supported;
+        core.steering_supported = extensions.steering;
+        core.mcp_supported = extensions.mcp;
+    }
+    if let Some(id) = resume_on_start {
+        let resumed = resume_session_request(cx, shared, id.to_owned())
+            .await
+            .map_err(|err| format!("session/resume: {err}"))?;
+        emit_resumed_session(shared, resumed, Some(extensions.mcp));
+        return Ok(());
+    }
     let session: NewSessionResponse = cx
         .send_request(NewSessionRequest::new(shared.workspace.clone()))
         .block_task()
@@ -569,10 +693,6 @@ async fn handshake(
         core.turn_open = false;
         core.turn_automatic = false;
         core.turn_steered = 0;
-        core.status_supported = status_supported;
-        core.images_supported = images_supported;
-        core.steering_supported = extensions.steering;
-        core.mcp_supported = extensions.mcp;
         core.live_visible = false;
         let checkpoint = core.session_id.clone().map(PathBuf::from);
         let model = core.model.as_deref().and_then(bare_model);
@@ -1025,20 +1145,38 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
     let _ = shared.cmds.send(Cmd::List);
 }
 
-/// Loads a saved session: the agent replays its history as updates
-/// (buffered in [`Core::replay`]) before the response lands, and the
-/// response carries the session's selects.
-async fn resume_session(
+/// The response and replay rows from one completed resume.
+struct ResumedSession {
+    id: String,
+    rows: Vec<Row>,
+    cost: f64,
+    running: bool,
+    automatic: bool,
+    accepted: usize,
+    resume_text: Option<String>,
+}
+
+/// Performs the resume request and installs its response in the shared core.
+/// The caller decides whether a failure is a handshake error or a notice on
+/// an already-running connection.
+async fn resume_session_request(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
     id: String,
-) {
+) -> std::result::Result<ResumedSession, String> {
     {
         let mut core = shared.core();
         core.replay = Some(Vec::new());
+        core.replay_messages.clear();
+        core.replay_accepted = 0;
         core.replay_session = Some(id.clone());
         core.cost = 0.0;
+        core.turn_open = false;
+        core.turn_automatic = false;
+        core.turn_steered = 0;
     }
+    shared.accepted.store(0, Ordering::Relaxed);
+    shared.busy.store(false, Ordering::Relaxed);
     let response: Result<ResumeSessionResponse, _> = cx
         .send_request(ResumeSessionRequest::new(
             id.as_str(),
@@ -1049,47 +1187,105 @@ async fn resume_session(
     let response = match response {
         Ok(response) => response,
         Err(err) => {
-            #[cfg(test)]
-            eprintln!("acp-test: resume failed: {err}");
-            {
-                let mut core = shared.core();
-                core.replay = None;
-                core.replay_session = None;
-            }
-            shared.emit(UiEvent::Notice(
-                format!("resume failed: {err}"),
-                NoticeKind::Error,
-            ));
-            return;
+            let mut core = shared.core();
+            core.replay = None;
+            core.replay_messages.clear();
+            core.replay_session = None;
+            drop(core);
+            return Err(err.to_string());
         }
     };
-    let (rows, cost) = {
+    let (rows, cost, running, automatic, accepted) = {
         let mut core = shared.core();
         let rows = core.replay.take().unwrap_or_default();
+        core.replay_messages.clear();
         core.replay_session = None;
         core.session_id = Some(id.clone());
         core.options = response.config_options;
         core.model = model_value(&core.options);
-        core.turn_open = false;
-        core.turn_automatic = false;
-        core.turn_steered = 0;
         core.live_visible = false;
         core.mcp_applied_id = core.mcp_next_id;
-        (rows, core.cost)
+        (
+            rows,
+            core.cost,
+            core.turn_open,
+            core.turn_automatic,
+            core.replay_accepted,
+        )
     };
+    let resume_text = if running {
+        match rows.last() {
+            Some(Row::Assistant { text, .. }) => Some(text.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(ResumedSession {
+        id,
+        rows,
+        cost,
+        running,
+        automatic,
+        accepted,
+        resume_text,
+    })
+}
+
+/// Publishes a completed resume. Initial attachment also publishes the MCP
+/// capability negotiated during initialize; a manual resume keeps its old
+/// event sequence.
+fn emit_resumed_session(shared: &Shared, resumed: ResumedSession, mcp_supported: Option<bool>) {
     let model = model_bare(shared);
     let thinking = effort_of(shared);
     shared.emit(UiEvent::SessionLoaded {
-        rows,
-        checkpoint: Some(PathBuf::from(&id)),
-        cost,
+        rows: resumed.rows,
+        checkpoint: Some(PathBuf::from(&resumed.id)),
+        cost: resumed.cost,
         usage: None,
         model,
         thinking,
     });
+    shared.accepted.store(resumed.accepted, Ordering::Relaxed);
+    shared
+        .busy
+        .store(resumed.running || resumed.accepted > 0, Ordering::Relaxed);
+    if resumed.running {
+        // SessionLoaded clears the old spinner. Reopen the current turn only
+        // after that boundary, carrying any partial answer into the live row
+        // so the next delta continues the same message.
+        shared.emit(UiEvent::ResumedTurn {
+            automatic: resumed.automatic,
+            text: resumed.resume_text,
+        });
+    }
     emit_backend(shared);
     emit_catalog_rows(shared);
+    if let Some(supported) = mcp_supported {
+        shared.emit(UiEvent::McpSupport(supported));
+    }
     let _ = shared.cmds.send(Cmd::List);
+}
+
+/// Loads a saved session: the agent replays its history as updates
+/// (buffered in [`Core::replay`]) before the response lands, and the
+/// response carries the session's selects.
+async fn resume_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    id: String,
+) {
+    match resume_session_request(cx, shared, id).await {
+        Ok(resumed) => emit_resumed_session(shared, resumed, None),
+        Err(err) => {
+            #[cfg(test)]
+            eprintln!("acp-test: resume failed: {err}");
+            shared.emit(UiEvent::Notice(
+                format!("resume failed: {err}"),
+                NoticeKind::Error,
+            ));
+        }
+    }
 }
 
 /// Switches the model through the session's config select; the
@@ -1401,20 +1597,19 @@ fn on_session_update(shared: &Shared, id: &SessionId, update: SessionUpdate) {
 /// brackets the turn; a replay buffers into rows instead of streaming.
 fn on_update(shared: &Shared, update: SessionUpdate) {
     match update {
-        SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(text) => replay_text(shared, true, text.text.clone()),
-            ContentBlock::Image(image) => replay_image(shared, image.data.clone()),
-            _ => {}
-        },
-        SessionUpdate::AgentMessageChunk(chunk) => {
-            let text = text_of(&chunk);
-            if text.is_empty() {
-                return;
-            }
+        SessionUpdate::UserMessageChunk(chunk) => {
             if shared.core().replay.is_some() {
-                replay_text(shared, false, text);
+                replay_chunk(shared, true, chunk);
+            }
+        }
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            if shared.core().replay.is_some() {
+                replay_chunk(shared, false, chunk);
             } else {
-                shared.emit(UiEvent::TextDelta(text));
+                let text = text_of(&chunk);
+                if !text.is_empty() {
+                    shared.emit(UiEvent::TextDelta(text));
+                }
             }
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
@@ -1424,8 +1619,13 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             }
         }
         SessionUpdate::ToolCallUpdate(update) => tool_update(shared, update),
-        SessionUpdate::UserMessage(_) => {}
+        SessionUpdate::UserMessage(message) => {
+            if shared.core().replay.is_some() {
+                replay_user_message(shared, message);
+            }
+        }
         SessionUpdate::StateUpdate(StateUpdate::Running(running)) => {
+            let replaying = shared.core().replay.is_some();
             let meta = running.meta.as_ref();
             let automatic = meta
                 .and_then(|meta| meta.get("rs.rhema/automatic"))
@@ -1442,10 +1642,13 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                     core.turn_steered = core.turn_steered.saturating_add(1);
                     core.turn_automatic
                 };
+                shared.busy.store(true, Ordering::Relaxed);
+                if replaying {
+                    return;
+                }
                 if !automatic {
                     shared.accepted.fetch_max(1, Ordering::Relaxed);
                 }
-                shared.busy.store(true, Ordering::Relaxed);
                 shared.emit(UiEvent::Steered);
                 return;
             }
@@ -1453,11 +1656,17 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                 let mut core = shared.core();
                 core.turn_open = true;
                 core.turn_automatic = automatic;
+                if replaying && !automatic {
+                    core.replay_accepted = core.replay_accepted.max(1);
+                }
+            }
+            shared.busy.store(true, Ordering::Relaxed);
+            if replaying {
+                return;
             }
             if !automatic {
                 shared.accepted.fetch_max(1, Ordering::Relaxed);
             }
-            shared.busy.store(true, Ordering::Relaxed);
             shared.emit(if automatic {
                 UiEvent::AutomaticTurnStart
             } else {
@@ -1465,19 +1674,32 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             });
         }
         SessionUpdate::StateUpdate(StateUpdate::Idle(idle)) => {
-            let (was_open, automatic, steered, cost) = {
+            let (was_open, automatic, steered, cost, replaying) = {
                 let mut core = shared.core();
                 (
                     std::mem::take(&mut core.turn_open),
                     std::mem::take(&mut core.turn_automatic),
                     std::mem::take(&mut core.turn_steered),
                     core.cost,
+                    core.replay.is_some(),
                 )
             };
+            // A current-state Idle snapshot can repeat the journal's final
+            // Idle. Without an open Running it changes no acceptance count.
+            if !was_open {
+                return;
+            }
             // One Idle closes the original prompt and every generation
-            // steered into its chain. Prompts parked behind that chain
-            // remain accepted for their own later Running/Idle pair.
+            // steered into its chain. Parked prompts keep their own count.
             let consumed = steered.saturating_add(usize::from(!automatic));
+            if replaying {
+                let mut core = shared.core();
+                core.replay_accepted = core.replay_accepted.saturating_sub(consumed);
+                let remaining = core.replay_accepted;
+                drop(core);
+                shared.busy.store(remaining > 0, Ordering::Relaxed);
+                return;
+            }
             let remaining = shared
                 .accepted
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -1485,11 +1707,6 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                 })
                 .map_or(0, |count| count.saturating_sub(consumed));
             shared.busy.store(remaining > 0, Ordering::Relaxed);
-            // Idle snapshots without a preceding Running do not finish
-            // somebody else's turn.
-            if !was_open {
-                return;
-            }
             let error = match &idle.stop_reason {
                 Some(StopReason::Error(details)) => Some(details.error.as_ref().map_or_else(
                     || "the agent stopped with an error".to_owned(),
@@ -1505,7 +1722,7 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
                 }
             };
             shared.emit(done(error.is_none(), error, cost));
-            if was_open && !shared.core().steering_supported {
+            if !shared.core().steering_supported {
                 let _ = shared.cmds.send(Cmd::PromptSettled);
             }
         }
@@ -1544,21 +1761,24 @@ fn on_update(shared: &Shared, update: SessionUpdate) {
             emit_catalog_rows(shared);
         }
         SessionUpdate::Notice(notice) => {
-            if is_automatic_notice(&notice) {
-                let replayed = {
-                    let mut core = shared.core();
-                    if let Some(rows) = core.replay.as_mut() {
-                        rows.push(Row::Automatic(notice.title.clone()));
-                        true
+            let automatic = is_automatic_notice(&notice);
+            let error = matches!(notice.severity, NoticeSeverity::Error);
+            {
+                let mut core = shared.core();
+                if let Some(rows) = core.replay.as_mut() {
+                    rows.push(if automatic {
+                        Row::Automatic(notice.title)
+                    } else if error {
+                        Row::Meta(format!("error · {}", notice.title))
                     } else {
-                        false
-                    }
-                };
-                if !replayed {
-                    shared.emit(UiEvent::Automatic(notice.title));
+                        Row::Meta(notice.title)
+                    });
+                    return;
                 }
+            }
+            if automatic {
+                shared.emit(UiEvent::Automatic(notice.title));
             } else {
-                let error = matches!(notice.severity, NoticeSeverity::Error);
                 shared.emit(UiEvent::Notice(
                     notice.title,
                     if error {
@@ -1602,60 +1822,120 @@ fn text_of(chunk: &agent_client_protocol::v2::schema::ContentChunk) -> String {
     }
 }
 
-/// Appends replay text to the buffered rows: same-role neighbors
-/// merge, a role change opens a row, matching the history's shape.
-fn replay_text(shared: &Shared, user: bool, text: String) {
-    if text.trim().is_empty() {
+/// Finds or opens the row for one protocol message id. A repeated id
+/// appends to its own row; a new id never merges into a same-role neighbor.
+fn replay_row(core: &mut Core, id: &str, user: bool) -> Option<usize> {
+    if let Some(&index) = core.replay_messages.get(id) {
+        let matches = core
+            .replay
+            .as_ref()
+            .and_then(|rows| rows.get(index))
+            .is_some_and(|row| {
+                matches!(
+                    (user, row),
+                    (true, Row::User { .. }) | (false, Row::Assistant { .. })
+                )
+            });
+        if matches {
+            return Some(index);
+        }
+    }
+    let rows = core.replay.as_mut()?;
+    let index = rows.len();
+    rows.push(if user {
+        Row::User {
+            text: String::new(),
+            images: Vec::new(),
+        }
+    } else {
+        Row::Assistant {
+            text: String::new(),
+            streaming: false,
+        }
+    });
+    core.replay_messages.insert(id.to_owned(), index);
+    Some(index)
+}
+
+/// Applies one streamed content chunk. Text deltas concatenate byte for
+/// byte, including whitespace-only deltas; the protocol supplies no newline.
+fn replay_chunk(
+    shared: &Shared,
+    user: bool,
+    chunk: agent_client_protocol::v2::schema::ContentChunk,
+) {
+    let id = chunk.message_id.0.as_ref().to_owned();
+    let mut core = shared.core();
+    if core.replay.is_none() {
         return;
     }
-    let mut core = shared.core();
-    let Some(rows) = core.replay.as_mut() else {
-        return;
-    };
-    match rows.last_mut() {
-        Some(Row::User { text: last, .. }) if user => {
-            if !last.is_empty() {
-                last.push('\n');
+    match chunk.content {
+        ContentBlock::Text(text) if !text.text.is_empty() => {
+            let Some(index) = replay_row(&mut core, &id, user) else {
+                return;
+            };
+            let Some(rows) = core.replay.as_mut() else {
+                return;
+            };
+            match &mut rows[index] {
+                Row::User { text: last, .. } if user => last.push_str(&text.text),
+                Row::Assistant { text: last, .. } if !user => last.push_str(&text.text),
+                _ => {}
             }
-            last.push_str(&text);
         }
-        Some(Row::Assistant { text: last, .. }) if !user => {
-            last.push('\n');
-            last.push_str(&text);
+        ContentBlock::Image(image) if user && !image.data.is_empty() => {
+            let Some(index) = replay_row(&mut core, &id, true) else {
+                return;
+            };
+            let Some(rows) = core.replay.as_mut() else {
+                return;
+            };
+            if let Row::User { images, .. } = &mut rows[index] {
+                images.push(crate::state::SentImage::pending(image.data));
+            }
         }
-        _ => {
-            rows.push(if user {
-                Row::User {
-                    text,
-                    images: Vec::new(),
-                }
-            } else {
-                Row::Assistant {
-                    text,
-                    streaming: false,
-                }
-            });
-        }
+        _ => {}
     }
 }
 
-/// A replayed user image joins the preceding user bubble. Live user
-/// echoes are ignored here because the composer already drew the row.
-fn replay_image(shared: &Shared, data: String) {
-    if data.is_empty() {
+/// Applies a user-message upsert from the journal. Live echoes stay hidden
+/// because the composer drew those bubbles; replay needs them to reconstruct
+/// prompts submitted while an earlier window was detached.
+fn replay_user_message(shared: &Shared, message: agent_client_protocol::v2::schema::UserMessage) {
+    let id = message.message_id.0.as_ref().to_owned();
+    let mut core = shared.core();
+    if core.replay.is_none() {
         return;
     }
-    let mut core = shared.core();
-    let Some(rows) = core.replay.as_mut() else {
+    if !core.replay_messages.contains_key(&id) {
+        core.replay_accepted = core.replay_accepted.saturating_add(1);
+    }
+    let content = match message.content {
+        MaybeUndefined::Undefined => None,
+        MaybeUndefined::Null => Some((String::new(), Vec::new())),
+        MaybeUndefined::Value(blocks) => {
+            let mut texts = Vec::new();
+            let mut images = Vec::new();
+            for block in blocks {
+                match block {
+                    ContentBlock::Text(text) => texts.push(text.text),
+                    ContentBlock::Image(image) if !image.data.is_empty() => {
+                        images.push(crate::state::SentImage::pending(image.data));
+                    }
+                    _ => {}
+                }
+            }
+            Some((texts.join("\n"), images))
+        }
+    };
+    let Some(index) = replay_row(&mut core, &id, true) else {
         return;
     };
-    let image = crate::state::SentImage::pending(data);
-    match rows.last_mut() {
-        Some(Row::User { images, .. }) => images.push(image),
-        _ => rows.push(Row::User {
-            text: String::new(),
-            images: vec![image],
-        }),
+    if let Some((text, images)) = content {
+        let Some(rows) = core.replay.as_mut() else {
+            return;
+        };
+        rows[index] = Row::User { text, images };
     }
 }
 
@@ -1956,7 +2236,7 @@ mod tests {
         NewSessionResponse, PromptCapabilities, PromptImageCapabilities, PromptResponse,
         ReplayComplete, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
         SessionConfigSelectOption, SessionInfo, SessionStatus, SessionStatusCapabilities,
-        SessionStatusResponse,
+        SessionStatusResponse, UserMessage,
     };
     use agent_client_protocol::{Agent, Channel};
 
@@ -1972,7 +2252,7 @@ mod tests {
                 generation: 0,
                 gate: Mutex::new(Gate::default()),
                 events,
-                waker: Arc::new(Mutex::new(None)),
+                waker: crate::state::Waker::default(),
                 cmds,
                 workspace: PathBuf::new(),
                 core: Mutex::new(Core::default()),
@@ -2220,7 +2500,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(Core::default()),
@@ -2273,7 +2553,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(core),
@@ -2335,7 +2615,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(Core {
@@ -2376,6 +2656,62 @@ mod tests {
     }
 
     #[test]
+    fn replay_restores_prompts_chunks_and_running_state_without_live_events() {
+        let (shared, rx) = test_shared();
+        shared.core().replay = Some(Vec::new());
+        let user_id = MessageId::new("user");
+        on_update(
+            &shared,
+            SessionUpdate::UserMessage(UserMessage::new(user_id).content(MaybeUndefined::Value(
+                vec![ContentBlock::Text(TextContent::new("question"))],
+            ))),
+        );
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
+        );
+        for (id, text) in [
+            ("answer", "hel"),
+            ("answer", " "),
+            ("answer", "lo"),
+            ("next", "second"),
+        ] {
+            on_update(
+                &shared,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                    ContentBlock::Text(TextContent::new(text)),
+                    MessageId::new(id),
+                )),
+            );
+        }
+
+        assert!(rx.try_recv().is_err(), "replay emitted a live event");
+        {
+            let core = shared.core();
+            assert!(core.turn_open);
+            assert_eq!(core.replay_accepted, 1);
+            let rows = core.replay.as_ref().unwrap();
+            assert!(matches!(
+                rows.as_slice(),
+                [
+                    Row::User { text: user, .. },
+                    Row::Assistant { text: first, .. },
+                    Row::Assistant { text: second, .. }
+                ] if user == "question" && first == "hel lo" && second == "second"
+            ));
+        }
+
+        on_update(
+            &shared,
+            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+        );
+        assert!(rx.try_recv().is_err());
+        let core = shared.core();
+        assert!(!core.turn_open);
+        assert_eq!(core.replay_accepted, 0);
+    }
+
+    #[test]
     fn submit_marks_busy_before_the_command_is_queued() {
         let (cmds, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let busy = Arc::new(AtomicBool::new(false));
@@ -2386,7 +2722,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds: cmds.clone(),
             workspace: PathBuf::new(),
             core: Mutex::new(Core::default()),
@@ -2395,6 +2731,9 @@ mod tests {
             cmds,
             busy: busy.clone(),
             shared,
+            connection: Mutex::new(None),
+            stopped: Mutex::new(None),
+            shutdown_lock: Mutex::new(()),
         };
         acp.submit("hi".to_owned(), Vec::new());
         assert!(busy.load(Ordering::Relaxed));
@@ -2414,7 +2753,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds: cmds.clone(),
             workspace: PathBuf::new(),
             core: Mutex::new(Core {
@@ -2427,6 +2766,9 @@ mod tests {
             cmds,
             busy: shared.busy.clone(),
             shared: shared.clone(),
+            connection: Mutex::new(None),
+            stopped: Mutex::new(None),
+            shutdown_lock: Mutex::new(()),
         };
 
         acp.cancel();
@@ -2470,7 +2812,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(core),
@@ -2503,7 +2845,7 @@ mod tests {
             generation: 0,
             gate: Mutex::new(Gate::default()),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(core),
@@ -2610,7 +2952,7 @@ mod tests {
                 pending: Vec::new(),
             }),
             events,
-            waker: Arc::new(Mutex::new(None)),
+            waker: crate::state::Waker::default(),
             cmds,
             workspace: PathBuf::new(),
             core: Mutex::new(Core::default()),
@@ -2721,7 +3063,7 @@ mod tests {
         status: bool,
     ) -> (Acp, std::sync::mpsc::Receiver<UiEvent>) {
         let (events, rx) = std::sync::mpsc::channel::<UiEvent>();
-        let waker = Arc::new(Mutex::new(None));
+        let waker = crate::state::Waker::default();
         let _client_end = spawn_mock_agent(
             vec!["hello agent".to_owned(), "again".to_owned()],
             vec![(true, "hi".to_owned()), (false, "hello agent".to_owned())],
@@ -3114,7 +3456,7 @@ mod tests {
             &tokio::runtime::Handle::current(),
             workspace,
             events,
-            Arc::new(Mutex::new(None)),
+            crate::state::Waker::default(),
             client_end,
             0,
         )
@@ -3136,6 +3478,120 @@ mod tests {
         .await
         .expect("Cancel passed the unresponsive status request");
         acp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn initial_resume_replays_the_saved_session_and_publishes_handshake_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let client_end = spawn_mock_agent(
+            Vec::new(),
+            vec![
+                (true, "saved question".to_owned()),
+                (false, "saved answer".to_owned()),
+            ],
+            false,
+        );
+        let (events, rx) = std::sync::mpsc::channel();
+        let acp = Acp::start_with_transport_resume(
+            &tokio::runtime::Handle::current(),
+            workspace,
+            events,
+            crate::state::Waker::default(),
+            client_end,
+            0,
+            Some("mock-1".to_owned()),
+        )
+        .expect("the saved session resumes");
+
+        assert_eq!(acp.session_id().as_deref(), Some("mock-1"));
+        let mut seen = Vec::new();
+        assert!(
+            wait_for(&rx, &mut seen, |seen| {
+                seen.iter().any(|event| {
+                    matches!(
+                        event,
+                        UiEvent::SessionLoaded { rows, .. }
+                            if rows.iter().any(|row| matches!(
+                                row,
+                                Row::User { text, .. } if text == "saved question"
+                            ))
+                    )
+                }) && seen
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::BackendReady(_)))
+                    && seen
+                        .iter()
+                        .any(|event| matches!(event, UiEvent::McpSupport(true)))
+                    && seen
+                        .iter()
+                        .any(|event| matches!(event, UiEvent::Sessions(_)))
+            }),
+            "the initial resume did not publish the normal handshake events: {:?}",
+            seen.iter()
+                .map(|event| event_kind(event))
+                .collect::<Vec<_>>()
+        );
+        acp.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_initial_resume_does_not_create_a_new_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let (agent_end, client_end) = Channel::duplex();
+        let new_called = Arc::new(AtomicBool::new(false));
+        let agent_new_called = new_called.clone();
+        tokio::spawn(async move {
+            let _: Result<(), agent_client_protocol::Error> = Agent
+                .v2()
+                .name("resume-failure")
+                .on_receive_request(
+                    async move |_request: InitializeRequest, responder, _cx| {
+                        let _ = responder.respond(InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("resume-failure", "0.0.0"),
+                        ));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: ResumeSessionRequest, responder, _cx| {
+                        let _ = responder.respond_with_internal_error("saved session is missing");
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_request: NewSessionRequest, responder, _cx| {
+                        agent_new_called.store(true, Ordering::Relaxed);
+                        let _ = responder.respond(NewSessionResponse::new(SessionId::new("new")));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_end)
+                .await;
+        });
+        let (events, _rx) = std::sync::mpsc::channel();
+        let result = Acp::start_with_transport_resume(
+            &tokio::runtime::Handle::current(),
+            workspace,
+            events,
+            crate::state::Waker::default(),
+            client_end,
+            0,
+            Some("missing".to_owned()),
+        );
+
+        assert!(result.is_err(), "the candidate handshake must fail");
+        assert!(
+            !new_called.load(Ordering::Relaxed),
+            "session/new must not be a fallback for a failed resume"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3178,11 +3634,13 @@ mod tests {
         // One turn: the stream brackets the turn, the text lands.
         acp.submit("hi".to_owned(), Vec::new());
         assert!(
-            acp.busy.load(Ordering::Relaxed)
-                || seen
-                    .iter()
-                    .any(|event| matches!(event, UiEvent::TurnDone { .. })),
-            "submitting did not mark the connection busy"
+            wait_for(&rx, &mut seen, |seen| {
+                acp.busy.load(Ordering::Relaxed)
+                    || seen
+                        .iter()
+                        .any(|event| matches!(event, UiEvent::TurnDone { .. }))
+            }),
+            "submitting neither marked the connection busy nor finished"
         );
         assert!(
             wait_for(&rx, &mut seen, |seen| {
@@ -3325,7 +3783,7 @@ mod tests {
             &tokio::runtime::Handle::current(),
             workspace,
             events,
-            Arc::new(Mutex::new(None)),
+            crate::state::Waker::default(),
             client_end,
             0,
         )
@@ -3633,9 +4091,12 @@ mod tests {
     /// channel resists it), so events reduce to a short tag.
     fn event_kind(event: &UiEvent) -> &'static str {
         match event {
+            UiEvent::PromptSubmitted { .. } => "PromptSubmitted",
+            UiEvent::PromptsCancelled => "PromptsCancelled",
             UiEvent::TurnStart => "TurnStart",
             UiEvent::Steered => "Steered",
             UiEvent::AutomaticTurnStart => "AutomaticTurnStart",
+            UiEvent::ResumedTurn { .. } => "ResumedTurn",
             UiEvent::ThinkingChanged(_) => "ThinkingChanged",
             UiEvent::PromptFailed { .. } => "PromptFailed",
             UiEvent::TextDelta(_) => "TextDelta",
@@ -3665,6 +4126,11 @@ mod tests {
             UiEvent::LiveActivity(_) => "LiveActivity",
             UiEvent::BackendReady(_) => "BackendReady",
             UiEvent::BackendFailed(_) => "BackendFailed",
+            UiEvent::BackendSnapshot(_) => "BackendSnapshot",
+            UiEvent::EnvironmentsChanged(_) => "EnvironmentsChanged",
+            UiEvent::EnvironmentConnecting(_) => "EnvironmentConnecting",
+            UiEvent::EnvironmentChanged { .. } => "EnvironmentChanged",
+            UiEvent::EnvironmentFailed { .. } => "EnvironmentFailed",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
             UiEvent::Sessions(_) => "Sessions",
             UiEvent::StepStart { .. } => "StepStart",

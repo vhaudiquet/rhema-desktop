@@ -1,0 +1,1363 @@
+//! Remote environments reached through OpenSSH Unix-socket forwarding.
+//!
+//! A remote `rhema-broker` owns the ACP client and conversation.
+//! This module starts that broker and carries one desktop-protocol attachment.
+//! Dropping the attachment kills the local `ssh` forward, not the broker.
+
+#![forbid(unsafe_code)]
+
+use std::io::{BufReader, Read as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::state::{BackendSnapshot, LiveActivity, LivePhase, SessionRow, UiEvent};
+
+/// How long the remote launcher and the forwarded socket each get.
+const SSH_TIMEOUT: Duration = Duration::from_secs(20);
+/// One more second than the launcher leaves for the broker's first listen.
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
+/// A peer that stops reading cannot hold a desktop worker indefinitely.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// One saved SSH environment. Credentials stay in the user's SSH config,
+/// agent, and key files; none are copied into this record.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteEnvironment {
+    /// The desktop's display name and remote socket's file stem.
+    pub name: String,
+    /// An OpenSSH destination or config alias, optionally `user@host`.
+    pub host: String,
+    /// A port override. None uses the destination's SSH config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// An optional identity file passed to `ssh -i`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<PathBuf>,
+    /// The absolute workspace path on the remote machine.
+    pub workspace: PathBuf,
+    /// The standalone `rhema-broker` executable on the remote machine.
+    #[serde(
+        rename = "desktop_path",
+        alias = "broker_path",
+        default = "default_broker_path"
+    )]
+    pub broker_path: String,
+    /// The `rhema` executable the broker drives, without arguments.
+    #[serde(default = "default_rhema_path")]
+    pub rhema_path: String,
+    /// The live session to resume on the next attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The absolute remote socket learned from the launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+}
+
+fn default_broker_path() -> String {
+    "rhema-broker".to_owned()
+}
+
+fn default_rhema_path() -> String {
+    "rhema".to_owned()
+}
+
+impl RemoteEnvironment {
+    /// A form-ready record with the normal remote executable.
+    pub fn empty() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            port: None,
+            identity_file: None,
+            workspace: PathBuf::new(),
+            broker_path: default_broker_path(),
+            rhema_path: default_rhema_path(),
+            session_id: None,
+            socket_path: None,
+        }
+    }
+
+    /// Rejects values OpenSSH or the remote shell could misparse.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || !self.name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+        {
+            bail!(
+                "Use lowercase letters, digits, hyphens, or underscores for the environment name."
+            );
+        }
+        if self.host.trim().is_empty()
+            || self.host.starts_with('-')
+            || self.host.chars().any(char::is_whitespace)
+        {
+            bail!("Enter an SSH destination such as user@example.com or an SSH config alias.");
+        }
+        if self.port == Some(0) {
+            bail!("The SSH port must be between 1 and 65535.");
+        }
+        if !self.workspace.is_absolute() {
+            bail!("The remote workspace must be an absolute path.");
+        }
+        if self.broker_path.trim().is_empty() {
+            bail!("Enter the remote rhema-broker executable path.");
+        }
+        if self.rhema_path.trim().is_empty() {
+            bail!("Enter the remote rhema executable path.");
+        }
+        for (label, value) in [
+            ("host", self.host.as_str()),
+            ("broker path", self.broker_path.as_str()),
+            ("rhema path", self.rhema_path.as_str()),
+            ("session id", self.session_id.as_deref().unwrap_or_default()),
+            ("workspace", self.workspace.to_string_lossy().as_ref()),
+        ] {
+            if value
+                .chars()
+                .any(|ch| ch == '\0' || ch == '\n' || ch == '\r')
+            {
+                bail!("The {label} contains an unsupported control character.");
+            }
+        }
+        if let Some(socket) = &self.socket_path
+            && (!socket.starts_with('/') || socket.contains([':', '\n', '\r']))
+        {
+            bail!("The remote socket must be an absolute path without a colon.");
+        }
+        Ok(())
+    }
+
+    /// The remote log the launcher appends to.
+    pub fn log_path(&self) -> String {
+        format!("$HOME/.cache/rhema/desktop/{}.log", self.name)
+    }
+}
+
+/// Quotes one word for the POSIX shell SSH runs on the remote machine.
+pub fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+/// The idempotent remote launcher. Starting a second broker while one is
+/// live is harmless: the listener keeps its socket and the new process exits.
+/// The absolute socket path is the launcher's only stdout line.
+fn launcher_script(environment: &RemoteEnvironment) -> String {
+    let broker = shell_quote(&environment.broker_path);
+    let rhema = shell_quote(&environment.rhema_path);
+    let acp_args = shell_quote("acp --protocol v2");
+    let workspace = shell_quote(&environment.workspace.to_string_lossy());
+    let socket_name = shell_quote(&format!("{}.sock", environment.name));
+    let log_name = shell_quote(&format!("{}.log", environment.name));
+    let resume = environment
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!(" --resume-session {}", shell_quote(id)))
+        .unwrap_or_default();
+    format!(
+        "set -eu\n\
+         dir=\"$HOME/.cache/rhema/desktop\"\n\
+         mkdir -p -m 700 \"$dir\"\n\
+         socket=\"$dir\"/{socket_name}\n\
+         log=\"$dir\"/{log_name}\n\
+         if {broker} --probe-socket \"$socket\" >/dev/null 2>&1; then\n\
+           printf '%s\\n' \"$socket\"\n\
+           exit 0\n\
+         fi\n\
+         nohup env RHEMA_DESKTOP_ACP_COMMAND={rhema} RHEMA_DESKTOP_ACP_ARGS={acp_args} \
+{broker} --broker --socket \"$socket\" --workspace {workspace}{resume} \
+>>\"$log\" 2>&1 </dev/null &\n\
+         broker_pid=$!\n\
+         i=0\n\
+         while ! {broker} --probe-socket \"$socket\" >/dev/null 2>&1; do\n\
+           if ! kill -0 \"$broker_pid\" 2>/dev/null; then\n\
+             printf 'remote broker exited; see %s\\n' \"$log\" >&2\n\
+             exit 1\n\
+           fi\n\
+           if [ \"$i\" -ge 200 ]; then\n\
+             printf 'remote broker did not bind %s; see %s\\n' \"$socket\" \"$log\" >&2\n\
+             exit 1\n\
+           fi\n\
+           sleep 0.1\n\
+           i=$((i + 1))\n\
+         done\n\
+         printf '%s\\n' \"$socket\"\n"
+    )
+}
+
+/// The SSH executable, overridable for tests and nonstandard installations.
+fn ssh_binary() -> PathBuf {
+    std::env::var_os("RHEMA_DESKTOP_SSH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ssh"))
+}
+
+/// Applies the noninteractive options shared by the launcher and forward.
+fn ssh_command(environment: &RemoteEnvironment) -> Command {
+    let mut command = Command::new(ssh_binary());
+    command
+        .arg("-T")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3");
+    if let Some(port) = environment.port {
+        command.arg("-p").arg(port.to_string());
+    }
+    if let Some(identity) = &environment.identity_file {
+        command.arg("-i").arg(identity);
+    }
+    command
+}
+
+/// Runs the short remote launcher with a hard local deadline.
+fn launch_broker(environment: &RemoteEnvironment) -> Result<String> {
+    let script = launcher_script(environment);
+    let mut child = ssh_command(environment)
+        .arg("-o")
+        .arg("ClearAllForwardings=yes")
+        .arg(&environment.host)
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot run ssh; install OpenSSH or set RHEMA_DESKTOP_SSH")?;
+    let stdout = child.stdout.take().expect("the launcher pipes stdout");
+    let stderr = child.stderr.take().expect("the launcher pipes stderr");
+    let out_thread = std::thread::spawn(move || read_bytes(stdout));
+    let err_thread = std::thread::spawn(move || read_bytes(stderr));
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("cannot wait for the SSH launcher")?
+        {
+            break status;
+        }
+        if started.elapsed() >= SSH_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "the SSH launcher timed out; check the host, key, and remote rhema-broker install"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        bail!(
+            "the SSH launcher failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    let output = String::from_utf8_lossy(&stdout);
+    let socket = output
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .filter(|line| line.starts_with('/') && !line.contains(':'))
+        .map(str::to_owned)
+        .context("the remote launcher did not print an absolute socket path")?;
+    Ok(socket)
+}
+
+fn read_bytes(mut reader: impl std::io::Read) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let _ = reader.read_to_end(&mut bytes);
+    bytes
+}
+
+fn local_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Positive when the broker clock is ahead of this desktop's clock.
+/// A zero hello timestamp comes from an older broker and disables rebasing.
+fn clock_offset(broker_ms: u64) -> i128 {
+    if broker_ms == 0 {
+        0
+    } else {
+        broker_ms as i128 - local_epoch_ms() as i128
+    }
+}
+
+fn local_timestamp(broker_ms: u64, offset: i128) -> u64 {
+    if broker_ms == 0 {
+        return 0;
+    }
+    (broker_ms as i128 - offset).clamp(0, u64::MAX as i128) as u64
+}
+
+fn rebase_activity(activity: &mut LiveActivity, offset: i128) {
+    for subagent in &mut activity.subagents {
+        subagent.started_ms = local_timestamp(subagent.started_ms, offset);
+    }
+    for job in &mut activity.jobs {
+        job.started_ms = local_timestamp(job.started_ms, offset);
+    }
+}
+
+fn rebase_sessions(sessions: &mut [SessionRow], offset: i128) {
+    for session in sessions {
+        session.saved_ms = local_timestamp(session.saved_ms, offset);
+    }
+}
+
+fn rebase_snapshot(snapshot: &mut BackendSnapshot, offset: i128) {
+    if let Some(live) = snapshot.live.as_mut() {
+        live.started_ms = local_timestamp(live.started_ms, offset);
+        if let LivePhase::Retrying { deadline_ms, .. } = &mut live.phase {
+            *deadline_ms = local_timestamp(*deadline_ms, offset);
+        }
+    }
+    rebase_activity(&mut snapshot.activity, offset);
+    rebase_sessions(&mut snapshot.sessions, offset);
+}
+
+fn rebase_event(event: &mut UiEvent, offset: i128) {
+    match event {
+        UiEvent::LiveActivity(activity) => rebase_activity(activity, offset),
+        UiEvent::Sessions(sessions) => rebase_sessions(sessions, offset),
+        UiEvent::ScopedBackendEvent(_, event) => rebase_event(event, offset),
+        _ => {}
+    }
+}
+
+/// Owns one local SSH forward. Drop closes only this attachment.
+struct Forward {
+    child: Mutex<Option<Child>>,
+    // TempDir creates a mode-0700 parent. The forwarded socket therefore
+    // cannot be opened by another local user while the attachment is live.
+    _local_dir: tempfile::TempDir,
+    local_socket: PathBuf,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl Forward {
+    fn stderr(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for Forward {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(&self.local_socket);
+    }
+}
+
+/// One window's attachment to a persistent remote broker.
+pub struct RemoteConnection {
+    writer: Mutex<Option<std::sync::mpsc::Sender<crate::state::Cmd>>>,
+    writer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// An independent clone lets close interrupt a blocked writer.
+    shutdown: std::os::unix::net::UnixStream,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    shared: Arc<RemoteShared>,
+    closed: Arc<AtomicBool>,
+    pub busy: Arc<AtomicBool>,
+    _forward: Arc<Forward>,
+}
+
+#[derive(Default)]
+struct RemoteGate {
+    active: bool,
+    pending: Vec<crate::state::UiEvent>,
+}
+
+#[derive(Default)]
+struct RemoteCore {
+    accepted: usize,
+    turn_open: bool,
+    automatic: bool,
+    steered: usize,
+    session_id: Option<String>,
+}
+
+struct RemoteShared {
+    generation: u64,
+    gate: Mutex<RemoteGate>,
+    core: Mutex<RemoteCore>,
+    events: std::sync::mpsc::Sender<crate::state::UiEvent>,
+    waker: crate::state::Waker,
+    busy: Arc<AtomicBool>,
+    failed: AtomicBool,
+}
+
+impl RemoteShared {
+    fn emit(&self, event: crate::state::UiEvent) {
+        if matches!(event, crate::state::UiEvent::BackendFailed(_))
+            && self.failed.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !gate.active {
+            gate.pending.push(event);
+            return;
+        }
+        drop(gate);
+        self.send(event);
+    }
+
+    fn send(&self, event: crate::state::UiEvent) {
+        let event = if self.generation == 0 {
+            event
+        } else {
+            crate::state::UiEvent::ScopedBackendEvent(self.generation, Box::new(event))
+        };
+        let _ = self.events.send(event);
+        crate::state::wake(&self.waker);
+    }
+
+    fn activate(&self) {
+        self.activate_inner(|| {});
+    }
+
+    /// Older pending events stay ahead of new emissions throughout the
+    /// flush. A fresh turn cannot overtake the snapshot that preceded it.
+    fn activate_inner(&self, before_flush: impl FnOnce()) {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.active = true;
+        let pending = std::mem::take(&mut gate.pending);
+        before_flush();
+        for event in pending {
+            self.send(event);
+        }
+        drop(gate);
+    }
+
+    fn retire(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.active = false;
+        gate.pending.clear();
+        drop(gate);
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        core.accepted = 0;
+        core.turn_open = false;
+        core.steered = 0;
+        drop(core);
+        self.busy.store(false, Ordering::Relaxed);
+    }
+
+    fn fail(&self, message: String) {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        core.accepted = 0;
+        core.turn_open = false;
+        core.automatic = false;
+        core.steered = 0;
+        drop(core);
+        self.busy.store(false, Ordering::Relaxed);
+        self.emit(crate::state::UiEvent::BackendFailed(message));
+    }
+
+    fn observe_snapshot(&self, snapshot: &crate::state::BackendSnapshot) {
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        core.accepted =
+            snapshot.queued.len() + usize::from(snapshot.running || snapshot.awaiting_turn);
+        core.turn_open = snapshot.running;
+        core.automatic = false;
+        core.steered = 0;
+        core.session_id = snapshot
+            .checkpoint
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let busy = snapshot.running || snapshot.awaiting_turn || !snapshot.queued.is_empty();
+        drop(core);
+        self.busy.store(busy, Ordering::Relaxed);
+    }
+
+    fn observe(&self, event: &crate::state::UiEvent) {
+        use crate::state::UiEvent;
+        let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut busy = None;
+        match event {
+            UiEvent::PromptSubmitted { .. } => {
+                core.accepted += 1;
+                busy = Some(true);
+            }
+            UiEvent::PromptsCancelled => {
+                let old_chain = core.turn_open && !core.automatic;
+                core.accepted = if old_chain { core.steered + 1 } else { 0 };
+                busy = Some(core.turn_open);
+            }
+            UiEvent::TurnStart => {
+                core.turn_open = true;
+                core.automatic = false;
+                core.steered = 0;
+                core.accepted = core.accepted.max(1);
+                busy = Some(true);
+            }
+            UiEvent::AutomaticTurnStart => {
+                core.turn_open = true;
+                core.automatic = true;
+                core.steered = 0;
+                busy = Some(true);
+            }
+            UiEvent::Steered => {
+                core.turn_open = true;
+                core.steered += 1;
+                if !core.automatic {
+                    core.accepted = core.accepted.max(1);
+                }
+                busy = Some(true);
+            }
+            UiEvent::ResumedTurn { automatic, .. } => {
+                core.turn_open = true;
+                core.automatic = *automatic;
+                if !automatic {
+                    core.accepted = core.accepted.max(1);
+                }
+                busy = Some(true);
+            }
+            UiEvent::TurnDone { .. } | UiEvent::AutomaticTurnDone { .. } => {
+                let consumed = core.steered + usize::from(!core.automatic);
+                core.accepted = core.accepted.saturating_sub(consumed);
+                core.turn_open = false;
+                core.automatic = false;
+                core.steered = 0;
+                busy = Some(core.accepted > 0);
+            }
+            UiEvent::PromptFailed { .. } => {
+                core.accepted = core.accepted.saturating_sub(1);
+                busy = Some(core.turn_open || core.accepted > 0);
+            }
+            UiEvent::SessionLoaded { checkpoint, .. } => {
+                core.accepted = 0;
+                core.turn_open = false;
+                core.automatic = false;
+                core.steered = 0;
+                core.session_id = checkpoint
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                busy = Some(false);
+            }
+            UiEvent::BackendFailed(_) => {
+                core.accepted = 0;
+                core.turn_open = false;
+                core.steered = 0;
+                busy = Some(false);
+            }
+            _ => {}
+        }
+        drop(core);
+        if let Some(busy) = busy {
+            self.busy.store(busy, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Writes commands off the agent worker's thread. A peer that stops reading
+/// can therefore delay its own writer without delaying commands, environment
+/// switches, or window shutdown.
+fn spawn_writer(
+    mut writer: std::os::unix::net::UnixStream,
+    commands: std::sync::mpsc::Receiver<crate::state::Cmd>,
+    shared: Arc<RemoteShared>,
+    closed: Arc<AtomicBool>,
+    shutdown: std::os::unix::net::UnixStream,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("rhema-remote-writer".into())
+        .spawn(move || {
+            while let Ok(command) = commands.recv() {
+                if closed.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(err) = crate::broker::write_wire(
+                    &mut writer,
+                    &crate::broker::WireMessage::Command(command),
+                ) {
+                    if !closed.load(Ordering::Acquire) {
+                        shared.fail(format!("cannot send to the remote broker: {err:#}"));
+                    }
+                    let _ = shutdown.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        })
+        .context("cannot spawn the remote broker writer")
+}
+
+impl RemoteConnection {
+    fn new(
+        stream: std::os::unix::net::UnixStream,
+        forward: Arc<Forward>,
+        events: std::sync::mpsc::Sender<crate::state::UiEvent>,
+        waker: crate::state::Waker,
+        generation: u64,
+    ) -> Result<Self> {
+        stream
+            .set_read_timeout(Some(FORWARD_TIMEOUT))
+            .context("cannot set the broker handshake timeout")?;
+        stream
+            .set_write_timeout(Some(WRITE_TIMEOUT))
+            .context("cannot set the broker write timeout")?;
+        let shutdown = stream
+            .try_clone()
+            .context("cannot clone the broker shutdown socket")?;
+        let mut reader = BufReader::new(
+            stream
+                .try_clone()
+                .context("cannot clone the broker socket")?,
+        );
+        let offset = match crate::broker::read_wire(&mut reader)? {
+            crate::broker::WireMessage::Hello { version, sent_ms }
+                if version == crate::broker::WIRE_VERSION =>
+            {
+                clock_offset(sent_ms)
+            }
+            crate::broker::WireMessage::Hello { version, .. } => {
+                bail!(
+                    "broker protocol {version} does not match desktop protocol {}",
+                    crate::broker::WIRE_VERSION
+                );
+            }
+            _ => bail!("the remote broker did not start with a hello message"),
+        };
+        let mut snapshot = match crate::broker::read_wire(&mut reader)? {
+            crate::broker::WireMessage::Snapshot(snapshot) => snapshot,
+            _ => bail!("the remote broker did not send an initial snapshot"),
+        };
+        rebase_snapshot(&mut snapshot, offset);
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .context("cannot clear the broker handshake timeout")?;
+
+        let busy = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RemoteShared {
+            generation,
+            gate: Mutex::new(RemoteGate::default()),
+            core: Mutex::new(RemoteCore::default()),
+            events,
+            waker,
+            busy: busy.clone(),
+            failed: AtomicBool::new(false),
+        });
+        shared.observe_snapshot(&snapshot);
+        shared.emit(crate::state::UiEvent::BackendSnapshot(snapshot));
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+        let writer_shutdown = shutdown
+            .try_clone()
+            .context("cannot clone the broker writer shutdown socket")?;
+        let writer_handle = spawn_writer(
+            stream,
+            writer_rx,
+            shared.clone(),
+            closed.clone(),
+            writer_shutdown,
+        )?;
+        let reader_shared = shared.clone();
+        let reader_closed = closed.clone();
+        let reader_handle = std::thread::Builder::new()
+            .name("rhema-remote-reader".into())
+            .spawn(move || {
+                loop {
+                    match crate::broker::read_wire(&mut reader) {
+                        Ok(crate::broker::WireMessage::Event(mut event)) => {
+                            rebase_event(&mut event, offset);
+                            reader_shared.observe(&event);
+                            reader_shared.emit(event);
+                        }
+                        Ok(crate::broker::WireMessage::Snapshot(mut snapshot)) => {
+                            rebase_snapshot(&mut snapshot, offset);
+                            reader_shared.observe_snapshot(&snapshot);
+                            reader_shared.emit(crate::state::UiEvent::BackendSnapshot(snapshot));
+                        }
+                        Ok(_) => {
+                            reader_shared.fail("the remote broker sent an invalid message".into());
+                            break;
+                        }
+                        Err(err) => {
+                            if !reader_closed.load(Ordering::Relaxed) {
+                                reader_shared
+                                    .fail(format!("the remote broker connection failed: {err:#}"));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .context("cannot spawn the remote broker reader")?;
+
+        Ok(Self {
+            writer: Mutex::new(Some(writer_tx)),
+            writer_thread: Mutex::new(Some(writer_handle)),
+            shutdown,
+            reader: Mutex::new(Some(reader_handle)),
+            shared,
+            closed,
+            busy,
+            _forward: forward,
+        })
+    }
+
+    fn send(&self, command: crate::state::Cmd) -> bool {
+        if self.closed.load(Ordering::Acquire) || self.shared.failed.load(Ordering::Acquire) {
+            return false;
+        }
+        let writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .cloned();
+        writer.is_some_and(|writer| writer.send(command).is_ok())
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.shared
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .session_id
+            .clone()
+    }
+
+    pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
+        {
+            let mut core = self
+                .shared
+                .core
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core.accepted += 1;
+        }
+        self.busy.store(true, Ordering::Relaxed);
+        if !self.send(crate::state::Cmd::Submit {
+            prompt,
+            images,
+            generation: None,
+        }) {
+            let mut core = self
+                .shared
+                .core
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            core.accepted = 0;
+            drop(core);
+            self.busy.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn cancel(&self) {
+        {
+            let mut core = self
+                .shared
+                .core
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old_chain = core.turn_open && !core.automatic;
+            core.accepted = if old_chain { core.steered + 1 } else { 0 };
+            self.busy.store(core.turn_open, Ordering::Relaxed);
+        }
+        let _ = self.send(crate::state::Cmd::Cancel);
+    }
+
+    pub fn resume(&self, id: String) {
+        let _ = self.send(crate::state::Cmd::Resume(PathBuf::from(id)));
+    }
+
+    pub fn new_session(&self) {
+        let _ = self.send(crate::state::Cmd::NewSession);
+    }
+
+    pub fn set_model(&self, model: String) {
+        let _ = self.send(crate::state::Cmd::SetModel(model));
+    }
+
+    pub fn catalog(&self) {
+        let _ = self.send(crate::state::Cmd::FetchCatalog);
+    }
+
+    pub fn mcp(&self, command: crate::mcp::Command) {
+        let _ = self.send(crate::state::Cmd::Mcp(command));
+    }
+
+    pub fn activate(&self) {
+        self.shared.activate();
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Disconnect the queue as well as the socket. The writer may be
+        // idle in recv or blocked in write; either case must wake for join.
+        self.writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.shared.retire();
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
+        let writer = self
+            .writer_thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        let reader = self
+            .reader
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+    }
+
+    /// Closes only this window's attachment. The remote broker and its ACP
+    /// connection stay alive.
+    pub fn shutdown(&self) {
+        self.close();
+    }
+}
+
+impl Drop for RemoteConnection {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A random mode-0700 directory keeps the local forward private even on
+/// tempfile versions whose default directory mode is 0777 minus the umask.
+fn private_tempdir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("rhema-desktop-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .context("cannot create a private directory for the SSH forward")
+}
+
+/// Builds the forward without letting SSH config clear its explicit `-L`.
+fn forward_command(
+    environment: &RemoteEnvironment,
+    local_socket: &Path,
+    remote_socket: &str,
+) -> Command {
+    let forwarding = format!("{}:{remote_socket}", local_socket.to_string_lossy());
+    let mut command = ssh_command(environment);
+    command
+        .arg("-N")
+        .arg("-o")
+        .arg("ClearAllForwardings=no")
+        .arg("-o")
+        .arg("StreamLocalBindUnlink=yes")
+        .arg("-L")
+        .arg(forwarding)
+        .arg(&environment.host);
+    command
+}
+
+/// Starts the forward and waits until its local socket accepts broker bytes.
+fn forward(
+    environment: &RemoteEnvironment,
+    remote_socket: &str,
+    events: std::sync::mpsc::Sender<crate::state::UiEvent>,
+    waker: crate::state::Waker,
+    generation: u64,
+) -> Result<RemoteConnection> {
+    let local_dir = private_tempdir()?;
+    let local_socket = local_dir.path().join("broker.sock");
+    let mut child = forward_command(environment, &local_socket, remote_socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot start the SSH forward")?;
+    let stderr = Arc::new(Mutex::new(String::new()));
+    let mut pipe = child.stderr.take().expect("the forward pipes stderr");
+    let captured = stderr.clone();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.read_to_end(&mut bytes);
+        *captured.lock().unwrap_or_else(PoisonError::into_inner) =
+            String::from_utf8_lossy(&bytes).into_owned();
+    });
+    let forward = Arc::new(Forward {
+        child: Mutex::new(Some(child)),
+        _local_dir: local_dir,
+        local_socket: local_socket.clone(),
+        stderr,
+    });
+    let started = Instant::now();
+    loop {
+        match std::os::unix::net::UnixStream::connect(&local_socket) {
+            Ok(stream) => {
+                return RemoteConnection::new(
+                    stream,
+                    forward,
+                    events.clone(),
+                    waker.clone(),
+                    generation,
+                );
+            }
+            Err(err) => {
+                let exited = forward
+                    .child
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten());
+                if let Some(status) = exited {
+                    bail!("the SSH forward exited ({status}): {}", forward.stderr());
+                }
+                if started.elapsed() >= FORWARD_TIMEOUT {
+                    bail!(
+                        "the remote broker did not accept connections at {remote_socket}: {err}. \
+                         Check the remote rhema-broker install; see {}",
+                        environment.log_path()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+}
+
+/// Attaches to an environment and returns its connection and learned socket.
+/// The caller persists the socket beside the environment for diagnostics.
+pub fn connect(
+    environment: &RemoteEnvironment,
+    events: std::sync::mpsc::Sender<crate::state::UiEvent>,
+    waker: crate::state::Waker,
+    generation: u64,
+) -> Result<(RemoteConnection, String)> {
+    environment.validate()?;
+    let remote_socket = launch_broker(environment)?;
+    let transport = forward(environment, &remote_socket, events, waker, generation)?;
+    Ok((transport, remote_socket))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment() -> RemoteEnvironment {
+        RemoteEnvironment {
+            name: "box-1".to_owned(),
+            host: "dev@example.com".to_owned(),
+            port: Some(2222),
+            identity_file: None,
+            workspace: PathBuf::from("/work/project"),
+            broker_path: "rhema-broker".to_owned(),
+            rhema_path: "rhema".to_owned(),
+            session_id: None,
+            socket_path: None,
+        }
+    }
+
+    #[test]
+    fn shell_quotes_one_word_without_eval() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
+        assert_eq!(shell_quote("$(touch /tmp/no)"), "'$(touch /tmp/no)'");
+    }
+
+    #[test]
+    fn the_launcher_detaches_all_standard_streams() {
+        let script = launcher_script(&environment());
+        assert!(script.contains("nohup env RHEMA_DESKTOP_ACP_COMMAND='rhema'"));
+        assert!(script.contains("'rhema-broker' --broker --socket"));
+        assert!(script.contains("--probe-socket"));
+        assert!(!script.contains("--resume-session"));
+        assert!(script.contains(">>\"$log\" 2>&1 </dev/null &"));
+        assert!(!script.contains("acp --listen"));
+        assert!(script.contains("printf '%s\\n' \"$socket\""));
+        assert!(script.contains("mkdir -p -m 700"));
+        assert!(!script.contains("chmod"));
+        assert!(!script.contains("dev@example.com"));
+    }
+
+    #[test]
+    fn saved_desktop_paths_remain_readable() {
+        let saved = br#"{
+            "name": "box-1",
+            "host": "dev@example.com",
+            "workspace": "/work/project",
+            "desktop_path": "/opt/rhema-desktop"
+        }"#;
+        let environment: RemoteEnvironment = serde_json::from_slice(saved).unwrap();
+        assert_eq!(environment.broker_path, "/opt/rhema-desktop");
+        let encoded = serde_json::to_value(environment).unwrap();
+        assert_eq!(encoded["desktop_path"], "/opt/rhema-desktop");
+        assert!(encoded.get("broker_path").is_none());
+    }
+
+    #[test]
+    fn a_new_broker_receives_the_saved_session_id() {
+        let mut env = environment();
+        env.session_id = Some("session '42".to_owned());
+        let script = launcher_script(&env);
+        assert!(script.contains("--resume-session 'session '\"'\"'42'"));
+    }
+
+    #[test]
+    fn validation_rejects_shell_and_option_injection() {
+        let mut env = environment();
+        env.host = "-oProxyCommand=touch /tmp/no".to_owned();
+        assert!(env.validate().is_err());
+        let mut env = environment();
+        env.name = "bad;touch /tmp/no".to_owned();
+        assert!(env.validate().is_err());
+        let mut env = environment();
+        env.workspace = PathBuf::from("relative");
+        assert!(env.validate().is_err());
+        let mut env = environment();
+        env.port = Some(0);
+        assert!(env.validate().is_err());
+    }
+
+    #[test]
+    fn the_forward_cannot_be_cleared_by_ssh_config() {
+        let command = forward_command(
+            &environment(),
+            Path::new("/tmp/rhema-local.sock"),
+            "/home/dev/.cache/rhema/desktop/box-1.sock",
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "ClearAllForwardings=no"])
+        );
+        assert!(!args.iter().any(|arg| arg == "ClearAllForwardings=yes"));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "StreamLocalBindUnlink=yes"])
+        );
+        assert!(args.iter().any(|arg| arg == "-L"));
+    }
+
+    #[test]
+    fn private_forward_directories_are_not_shared() {
+        let first = private_tempdir().unwrap();
+        let second = private_tempdir().unwrap();
+        assert_ne!(first.path(), second.path());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                first.path().metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+    fn test_shared() -> (
+        Arc<RemoteShared>,
+        std::sync::mpsc::Receiver<UiEvent>,
+        Arc<AtomicBool>,
+    ) {
+        let (events, rx) = std::sync::mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RemoteShared {
+            generation: 0,
+            gate: Mutex::new(RemoteGate::default()),
+            core: Mutex::new(RemoteCore::default()),
+            events,
+            waker: crate::state::Waker::default(),
+            busy: busy.clone(),
+            failed: AtomicBool::new(false),
+        });
+        (shared, rx, busy)
+    }
+
+    fn snapshot() -> BackendSnapshot {
+        BackendSnapshot {
+            workspace: PathBuf::from("/work/project"),
+            backend: None,
+            catalog: crate::state::CatalogState::Idle,
+            mcp_snapshot: None,
+            mcp_supported: None,
+            mcp_error: None,
+            notices: Vec::new(),
+            rows: Vec::new(),
+            live: None,
+            activity: LiveActivity::default(),
+            running: false,
+            awaiting_turn: false,
+            queued: Vec::new(),
+            thinking: rhema_core::request::ThinkingEffort::Medium,
+            cost: 0.0,
+            last_usage: None,
+            context_window: None,
+            checkpoint: None,
+            sessions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn activation_flushes_the_snapshot_before_a_new_turn() {
+        let (shared, rx, _) = test_shared();
+        shared.emit(UiEvent::BackendSnapshot(Box::new(snapshot())));
+        assert!(rx.try_recv().is_err(), "the snapshot must buffer");
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let contender_barrier = barrier.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let contender = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                contender_barrier.wait();
+                shared.emit(UiEvent::TurnStart);
+                done_tx.send(()).unwrap();
+            })
+        };
+
+        shared.activate_inner(|| {
+            barrier.wait();
+            assert!(matches!(
+                shared.gate.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            assert!(rx.try_recv().is_err(), "the flush has not started");
+            assert!(matches!(
+                done_rx.recv_timeout(Duration::from_millis(25)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+        });
+        contender.join().unwrap();
+
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::BackendSnapshot(_))));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::TurnStart)));
+    }
+
+    #[test]
+    fn another_windows_submit_and_cancel_update_busy_accounting() {
+        let (shared, _rx, busy) = test_shared();
+        shared.observe(&UiEvent::PromptSubmitted {
+            prompt: "first".into(),
+            sent: Vec::new(),
+            defer: false,
+        });
+        shared.observe(&UiEvent::TurnStart);
+        shared.observe(&UiEvent::PromptSubmitted {
+            prompt: "parked".into(),
+            sent: Vec::new(),
+            defer: true,
+        });
+        assert_eq!(shared.core.lock().unwrap().accepted, 2);
+        assert!(busy.load(Ordering::Relaxed));
+
+        shared.observe(&UiEvent::PromptsCancelled);
+        assert_eq!(shared.core.lock().unwrap().accepted, 1);
+        assert!(busy.load(Ordering::Relaxed));
+
+        shared.observe(&UiEvent::TurnDone {
+            ok: true,
+            error: None,
+            cost: 0.0,
+        });
+        assert_eq!(shared.core.lock().unwrap().accepted, 0);
+        assert!(!busy.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn broker_timestamps_are_rebased_to_the_desktop_clock() {
+        let mut snapshot = snapshot();
+        snapshot.live = Some(crate::state::LiveTurn {
+            started_ms: 95_000,
+            phase: LivePhase::Retrying {
+                error: "wait".into(),
+                attempt: 1,
+                total: 3,
+                deadline_ms: 105_000,
+            },
+            ..crate::state::LiveTurn::default()
+        });
+        snapshot.activity = LiveActivity {
+            subagents: vec![crate::state::LiveSubagent {
+                id: "sub-1".into(),
+                name: "worker".into(),
+                phase: "running".into(),
+                started_ms: 92_000,
+                context_tokens: None,
+                context_window: None,
+                cost_usd: None,
+            }],
+            jobs: vec![crate::state::LiveJob {
+                id: "job-1".into(),
+                run_key: None,
+                command: "sleep 10".into(),
+                status: "running".into(),
+                started_ms: 97_000,
+            }],
+        };
+        snapshot.sessions = vec![SessionRow {
+            path: PathBuf::from("session-1"),
+            title: "Saved".into(),
+            saved_ms: 90_000,
+            active: true,
+        }];
+
+        rebase_snapshot(&mut snapshot, 5_000);
+        let live = snapshot.live.unwrap();
+        assert_eq!(live.started_ms, 90_000);
+        let LivePhase::Retrying { deadline_ms, .. } = live.phase else {
+            panic!("expected a retry deadline");
+        };
+        assert_eq!(deadline_ms, 100_000);
+        assert_eq!(snapshot.activity.subagents[0].started_ms, 87_000);
+        assert_eq!(snapshot.activity.jobs[0].started_ms, 92_000);
+        assert_eq!(snapshot.sessions[0].saved_ms, 85_000);
+
+        let mut event = UiEvent::LiveActivity(LiveActivity {
+            jobs: vec![crate::state::LiveJob {
+                id: "job-2".into(),
+                run_key: None,
+                command: "sleep 20".into(),
+                status: "running".into(),
+                started_ms: 95_000,
+            }],
+            ..LiveActivity::default()
+        });
+        rebase_event(&mut event, -5_000);
+        let UiEvent::LiveActivity(activity) = event else {
+            panic!("expected live activity");
+        };
+        assert_eq!(activity.jobs[0].started_ms, 100_000);
+        assert_eq!(local_timestamp(0, -5_000), 0);
+        assert_eq!(clock_offset(0), 0);
+    }
+
+    fn test_connection(
+        writer: std::os::unix::net::UnixStream,
+        shared: Arc<RemoteShared>,
+        busy: Arc<AtomicBool>,
+    ) -> Arc<RemoteConnection> {
+        let shutdown = writer.try_clone().unwrap();
+        let dir = private_tempdir().unwrap();
+        let forward = Arc::new(Forward {
+            child: Mutex::new(None),
+            local_socket: dir.path().join("broker.sock"),
+            _local_dir: dir,
+            stderr: Arc::new(Mutex::new(String::new())),
+        });
+        let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let writer_thread = spawn_writer(
+            writer,
+            writer_rx,
+            shared.clone(),
+            closed.clone(),
+            shutdown.try_clone().unwrap(),
+        )
+        .unwrap();
+        Arc::new(RemoteConnection {
+            writer: Mutex::new(Some(writer_tx)),
+            writer_thread: Mutex::new(Some(writer_thread)),
+            shutdown,
+            reader: Mutex::new(None),
+            shared,
+            closed,
+            busy,
+            _forward: forward,
+        })
+    }
+
+    #[test]
+    fn close_interrupts_a_queued_writer_to_a_peer_that_is_not_reading() {
+        let (writer, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (shared, _rx, busy) = test_shared();
+        let connection = test_connection(writer, shared, busy);
+
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let sender = {
+            let connection = connection.clone();
+            std::thread::spawn(move || {
+                let sent = connection.send(crate::state::Cmd::Submit {
+                    prompt: "x".repeat(16 * 1024 * 1024),
+                    images: Vec::new(),
+                    generation: None,
+                });
+                sent_tx.send(sent).unwrap();
+            })
+        };
+        // The application worker only queues the command. It must not wait
+        // for this peer's socket buffers to drain.
+        let queued = sent_rx.recv_timeout(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let closer = {
+            let connection = connection.clone();
+            std::thread::spawn(move || {
+                connection.close();
+                closed_tx.send(()).unwrap();
+            })
+        };
+        assert!(
+            closed_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "close waited for the blocked writer"
+        );
+        closer.join().unwrap();
+        sender.join().unwrap();
+        assert!(
+            matches!(queued, Ok(true)),
+            "the worker blocked instead of queueing the write"
+        );
+    }
+
+    #[test]
+    fn a_write_failure_and_reader_wakeup_emit_one_failure() {
+        let (writer, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (shared, rx, busy) = test_shared();
+        shared.activate();
+        let connection = test_connection(writer, shared.clone(), busy);
+        drop(peer);
+
+        assert!(connection.send(crate::state::Cmd::Submit {
+            prompt: "hello".into(),
+            images: Vec::new(),
+            generation: None,
+        }));
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            first,
+            UiEvent::BackendFailed(ref message) if message.contains("cannot send")
+        ));
+        // The socket shutdown wakes the reader, which reports the same
+        // terminal failure through this path.
+        shared.fail("the remote broker connection failed".into());
+        assert!(rx.try_recv().is_err(), "duplicate BackendFailed event");
+        connection.close();
+    }
+}

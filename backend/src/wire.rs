@@ -84,7 +84,7 @@ pub struct SessionSpec {
     /// Where finish notices go (the UI's event channel).
     pub events: std::sync::mpsc::Sender<crate::state::UiEvent>,
     /// The frame waker, so a notice arriving while idle still paints.
-    pub waker: Arc<Mutex<Option<rune::runtime::Waker>>>,
+    pub waker: crate::state::Waker,
 }
 
 /// Assembles one session's wiring, the desktop's shape of rhema-code's
@@ -291,7 +291,7 @@ fn macro_shell(name: &str, body: &'static str) -> Shell {
 /// Sends a startup notice to the UI, waking its frame loop.
 fn notice(
     events: &std::sync::mpsc::Sender<crate::state::UiEvent>,
-    waker: &Arc<Mutex<Option<rune::runtime::Waker>>>,
+    waker: &crate::state::Waker,
     text: String,
 ) {
     let _ = events.send(crate::state::UiEvent::Notice(
@@ -1888,7 +1888,7 @@ mod tests {
         )
         .expect("a local endpoint needs no credentials");
         let (events, _rx) = std::sync::mpsc::channel();
-        let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
+        let waker = crate::state::Waker::default();
         let profile = Profile::default();
         let (config, wiring) = session_wire(SessionSpec {
             provider: built.provider,

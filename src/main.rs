@@ -3,31 +3,30 @@
 
 #![forbid(unsafe_code)]
 
-mod acp;
-mod agent;
-mod config;
 mod icons;
 mod intents;
-mod mcp;
 mod palette;
 mod settings;
 mod state;
-#[cfg(feature = "embedded")]
-mod transcript;
 mod view;
-#[cfg(feature = "embedded")]
-mod wire;
 
-use std::sync::Arc;
-use std::sync::Mutex;
+#[cfg(feature = "embedded")]
+use rhema_desktop_backend::transcript;
+use rhema_desktop_backend::{agent, broker, config, mcp, remote};
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
-use state::{
-    App, CatalogState, Cmd, LivePhase, LiveTurn, McpUi, Notice, NoticeKind, Row, ToolRow, UiEvent,
-};
+use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, Row, ToolRow, UiEvent};
 
 fn main() {
+    if let Some(result) = broker::handle_args() {
+        if let Err(err) = result {
+            eprintln!("rhema-desktop: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // A workspace arrives as a bare path argument; anything else in the
     // extras is a flag value the app does not know, and must not
     // become one.
@@ -67,7 +66,7 @@ fn main() {
         include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
     ];
 
-    let waker: Arc<Mutex<Option<rune::runtime::Waker>>> = Arc::new(Mutex::new(None));
+    let waker = state::Waker::default();
     // Scene captures are deterministic, self-contained UI fixtures.
     // Real headless ACP smoke runs do not pass --scene and keep the worker.
     let args = std::env::args().skip(1).collect::<Vec<_>>();
@@ -77,10 +76,12 @@ fn main() {
         .and_then(|index| args.get(index + 1))
         .map(String::as_str);
     let scene_capture = rune::is_headless() && scene.is_some();
-    let (cmds, events) = if scene_capture {
-        agent::offline()
+    let (cmds, events, worker) = if scene_capture {
+        let (cmds, events) = agent::offline();
+        (cmds, events, None)
     } else {
-        agent::start(cfg.clone(), waker.clone())
+        let (cmds, events, worker) = agent::start(cfg.clone(), prefs.clone(), waker.clone(), None);
+        (cmds, events, Some(worker))
     };
 
     // The headless test hook: a prompt submitted through the composer's
@@ -90,48 +91,7 @@ fn main() {
         .ok()
         .filter(|p| !p.is_empty());
 
-    let state = App {
-        events,
-        cmds,
-        waker,
-        test_prompt,
-        cfg: cfg.clone(),
-        backend: None,
-        backend_generation: 0,
-        catalog: CatalogState::Idle,
-        mcp: McpUi::default(),
-        notices: Vec::new(),
-        rows: Vec::new(),
-        live: None,
-        activity: state::LiveActivity::default(),
-        running: false,
-        awaiting_turn: false,
-        queued: Vec::new(),
-        cancel: None,
-        thinking: cfg.profile().thinking_effort(),
-        cost: 0.0,
-        last_usage: None,
-        context_window: None,
-        checkpoint: None,
-        sessions: Vec::new(),
-        loading_session: false,
-        sidebar_open: prefs.sidebar_open.unwrap_or(true),
-        appearance: prefs.appearance.unwrap_or(palette::Appearance::Dark),
-        composer: rune::TextEdit::default(),
-        settings_open: false,
-        settings: state::SettingsUi {
-            size_field: rune_kit::NumberFieldState::new(Some(f64::from(
-                prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT),
-            ))),
-            ..Default::default()
-        },
-        picker: state::ModelPicker::default(),
-        pending: Vec::new(),
-        images: None,
-        prefs,
-        window_title: None,
-        focused_once: false,
-    };
+    let state = initial_state(cfg.clone(), prefs.clone(), cmds, events, waker, test_prompt);
 
     let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view::view);
     spec.min_size = Some((760.0, 520.0));
@@ -143,6 +103,10 @@ fn main() {
     spec.scenes = &[
         ("settings", |s: &mut App| {
             s.settings_open = true;
+        }),
+        ("environments", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Environments;
         }),
         ("appearance", |s: &mut App| {
             s.settings_open = true;
@@ -370,6 +334,44 @@ fn main() {
             drag_regions: true,
         });
     app.run();
+    if let Some(worker) = worker {
+        worker.join();
+    }
+}
+
+fn initial_state(
+    cfg: config::Cfg,
+    prefs: config::Prefs,
+    cmds: std::sync::mpsc::Sender<Cmd>,
+    events: std::sync::mpsc::Receiver<UiEvent>,
+    waker: state::Waker,
+    test_prompt: Option<String>,
+) -> App {
+    let sidebar_open = prefs.sidebar_open.unwrap_or(true);
+    let appearance = prefs.appearance.unwrap_or(palette::Appearance::Dark);
+    let content_size = prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT);
+    let backend_state = state::BackendState::new(cfg, prefs);
+    App {
+        backend_state,
+        events,
+        cmds,
+        waker,
+        test_prompt,
+        sidebar_open,
+        appearance,
+        composer: rune::TextEdit::default(),
+        settings_open: false,
+        settings: state::SettingsUi {
+            size_field: rune_kit::NumberFieldState::new(Some(f64::from(content_size))),
+            ..Default::default()
+        },
+        picker: state::ModelPicker::default(),
+        pending: Vec::new(),
+        images: None,
+        previews: std::collections::HashMap::new(),
+        window_title: None,
+        focused_once: false,
+    }
 }
 
 /// Loads the newest saved session without a worker round-trip in embedded
@@ -573,9 +575,8 @@ fn demo_live_activity(s: &mut App) {
 /// The startup hook: installs the frame waker and flushes whatever the
 /// worker already queued.
 fn setup(s: &mut App, waker: rune::runtime::Waker) {
-    *s.waker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+    let frame_waker = waker.clone();
+    s.waker.set(move || frame_waker());
     s.images = Some(rune::ImageCache::new(waker.clone()));
     crate::view::hydrate_previews(s);
     waker();
@@ -607,13 +608,17 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     // The test hook fires on the UI thread, through the same submit the
     // composer presses.
     if s.backend.is_some()
+        && !s.environment_connecting
         && let Some(prompt) = s.test_prompt.take()
     {
         crate::view::submit_text(s, prompt);
     }
     // The window title reads like the TUI's terminal title: mark, then
     // the workspace folder the footer spells.
-    let title = view::window_title(&s.cfg.workspace, &s.cfg.home.home);
+    let mut title = view::window_title(&s.cfg.workspace, &s.cfg.home.home);
+    if let Some(environment) = s.active_environment() {
+        title = format!("{} · {title}", environment.name);
+    }
     if s.window_title.as_deref() != Some(title.as_str()) {
         tx.set_title(title.clone());
         s.window_title = Some(title);
@@ -622,446 +627,96 @@ fn poll(s: &mut App, _elapsed: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn begin_turn(s: &mut App, automatic: bool) {
-    // Running is a state snapshot as well as an edge. A repeated one
-    // must not close the live row or reset its spinner.
-    if s.running {
-        return;
-    }
-    if !automatic {
-        reveal_user_bubble(&mut s.rows, &mut s.awaiting_turn, &mut s.queued);
-    }
-    if s.live.is_some() {
-        s.running = true;
-        return;
-    }
-    s.live = Some(LiveTurn {
-        started_ms: now_ms(),
-        phase: LivePhase::Thinking,
-        ..LiveTurn::default()
-    });
-    s.running = true;
-}
-
-/// Moves the bubble whose own Running generation arrived into the
-/// permanent rows. Later prompts stay visible in the pending queue.
-fn reveal_user_bubble(
-    rows: &mut Vec<Row>,
-    awaiting_turn: &mut bool,
-    queued: &mut Vec<state::QueuedPrompt>,
+/// Records the transcript side of an accepted prompt in the shared state.
+pub(crate) fn record_submission(
+    s: &mut App,
+    prompt: String,
+    sent: Vec<state::SentImage>,
+    defer: bool,
 ) {
-    if *awaiting_turn {
-        // The first prompt's bubble was drawn at submit time.
-        *awaiting_turn = false;
-    } else if !queued.is_empty() {
-        let next = queued.remove(0);
-        rows.push(Row::User {
-            text: next.prompt,
-            images: next.sent,
-        });
-    }
+    rhema_desktop_backend::reduce::record_submission(&mut s.backend_state, prompt, sent, defer);
 }
 
-/// Folds the interrupted generation before the accepted steering bubble.
-/// The agent's repeated Running carries this marker only when the old
-/// generation has stopped, so later chunks belong below the new bubble.
-fn steer_turn(s: &mut App) {
-    if steer_transcript(
-        &mut s.rows,
-        &mut s.live,
-        &mut s.awaiting_turn,
-        &mut s.queued,
-    ) {
-        s.running = true;
-    }
-}
-
-fn steer_transcript(
-    rows: &mut Vec<Row>,
-    live: &mut Option<LiveTurn>,
-    awaiting_turn: &mut bool,
-    queued: &mut Vec<state::QueuedPrompt>,
-) -> bool {
-    let first_pending = *awaiting_turn;
-    let next = (!queued.is_empty()).then(|| queued.remove(0));
-    // A cancel may have removed the bubble while the marker was in flight.
-    if !first_pending && next.is_none() {
-        return false;
-    }
-    if let Some(previous) = live.take() {
-        fold_live_text(rows, previous);
-    }
-    *awaiting_turn = false;
-    if let Some(next) = next {
-        rows.push(Row::User {
-            text: next.prompt,
-            images: next.sent,
-        });
-    }
-    *live = Some(LiveTurn {
-        started_ms: now_ms(),
-        phase: LivePhase::Thinking,
-        ..LiveTurn::default()
-    });
-    true
-}
-
-fn finish_turn(s: &mut App, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
-    s.running = false;
-    s.cancel = None;
-    if let Some(live) = s.live.take() {
-        finish_live_text(s, live);
-    }
-    if !automatic {
-        s.awaiting_turn = false;
-    }
-    s.cost = cost;
-    if let Some(err) = error {
-        s.rows.push(Row::TurnError(err));
-    }
-}
-
-fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
-    let (instance, model) = crate::acp::model_parts(qualified);
-    backend.instance = instance;
-    backend.model = Some(model);
-}
-
+/// Applies backend changes, then performs the reactions owned by this window.
 fn apply_event(s: &mut App, event: UiEvent) {
-    match event {
-        UiEvent::TurnStart => begin_turn(s, false),
-        UiEvent::Steered => steer_turn(s),
-        UiEvent::AutomaticTurnStart => begin_turn(s, true),
-        UiEvent::PromptFailed { prompt, error } => {
-            if let Some(index) = s.queued.iter().position(|queued| queued.prompt == prompt) {
-                s.queued.remove(index);
-            } else if s.awaiting_turn
-                && matches!(s.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
-            {
-                s.awaiting_turn = false;
-                s.rows.pop();
-            }
-            s.rows.push(Row::TurnError(error));
+    let mut hydrate = false;
+    let mut refresh_mcp = false;
+    let preserve_catalog = match &event {
+        UiEvent::PromptSubmitted { .. }
+        | UiEvent::BackendSnapshot(_)
+        | UiEvent::SessionLoaded { .. } => {
+            hydrate = true;
+            false
         }
-        UiEvent::StepStart { iteration: _ } => {
-            if let Some(live) = s.live.as_mut() {
-                live.phase = LivePhase::Thinking;
-            }
+        UiEvent::McpSupport(false) => {
+            s.settings.mcp_add = None;
+            false
         }
-        UiEvent::ThinkingDelta(text) => {
-            if let Some(live) = s.live.as_mut() {
-                live.thinking_raw.push_str(&text);
-                let tail = live
-                    .thinking_raw
-                    .lines()
-                    .rev()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("")
-                    .chars()
-                    .rev()
-                    .take(140)
-                    .collect::<String>();
-                live.thinking_tail = tail.chars().rev().collect();
-            }
-        }
-        UiEvent::TextDelta(text) => push_text_delta(&mut s.rows, &mut s.live, text),
-        UiEvent::ToolCallStart { id, name } => {
-            // A late announce can repeat a pending call. Upsert by id.
-            let known = s
-                .rows
-                .iter()
-                .any(|row| matches!(row, Row::Tool(tool) if tool.id == id));
-            if !known {
-                if let Some(mut live) = s.live.take() {
-                    finish_live_text(s, std::mem::take(&mut live));
-                    s.live = Some(live);
-                }
-                s.rows.push(Row::Tool(ToolRow {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: String::new(),
-                    output: String::new(),
-                    exit: None,
-                    error: false,
-                    running: true,
-                }));
-            } else if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
-                // The permission subject carries no name. Keep the name
-                // the call's own pending update supplied.
-                if name != "tool" && !name.trim().is_empty() {
-                    tool.name = name;
-                }
-                tool.running = true;
-            }
-            if let Some(live) = s.live.as_mut() {
-                live.phase = LivePhase::Running;
-            }
-        }
-        UiEvent::ToolCallName { id, name } => {
-            if !name.trim().is_empty()
-                && let Some(tool) = state::tool_row_mut(&mut s.rows, &id)
-            {
-                tool.name = name;
-            }
-        }
-        UiEvent::ToolCallArgsDelta { id, delta } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
-                tool.args.push_str(&delta);
-            }
-        }
-        UiEvent::ToolOutputDelta { id, chunk } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
-                tool.output.push_str(&chunk);
-                // The running tail stays bounded.
-                if tool.output.lines().count() > 60 {
-                    let keep: Vec<&str> = tool
-                        .output
-                        .lines()
-                        .skip(tool.output.lines().count() - 60)
-                        .collect();
-                    tool.output = keep.join("\n");
-                }
-            }
-        }
-        UiEvent::ToolStatusNote { id: _, note: _ } => {}
-        UiEvent::ToolResult {
-            id,
-            content,
-            is_error,
-            code,
+        UiEvent::Mcp {
+            action: crate::mcp::Action::Put,
+            ..
         } => {
-            if let Some(tool) = state::tool_row_mut(&mut s.rows, &id) {
-                tool.output = content;
-                tool.error = is_error;
-                tool.exit = code;
-                tool.running = false;
-            }
+            s.settings.mcp_add = None;
+            false
         }
-        UiEvent::Usage(usage) => {
-            s.last_usage = Some(usage);
-        }
-        UiEvent::RetryWait {
+        UiEvent::McpFailed {
             error,
-            delay_ms,
-            attempt,
-            total,
+            action: crate::mcp::Action::Put,
         } => {
-            if let Some(live) = s.live.as_mut() {
-                live.phase = LivePhase::Retrying {
-                    error,
-                    attempt,
-                    total,
-                    deadline_ms: now_ms() + delay_ms,
-                };
-            }
-        }
-        UiEvent::StepEnd { usage } => {
-            s.last_usage = Some(usage);
-            if let Some(mut live) = s.live.take() {
-                finish_live_text(s, std::mem::take(&mut live));
-                live.phase = LivePhase::Thinking;
-                s.live = Some(live);
-            }
-        }
-        UiEvent::TurnDone { ok, error, cost } => finish_turn(s, ok, error, cost, false),
-        UiEvent::AutomaticTurnDone { ok, error, cost } => {
-            finish_turn(s, ok, error, cost, true);
-        }
-        UiEvent::BackendGeneration(generation) => {
-            s.backend_generation = generation;
-        }
-        UiEvent::ScopedBackendEvent(generation, event) => {
-            if generation == s.backend_generation {
-                apply_event(s, *event);
-            }
-        }
-        UiEvent::Catalog(rows) => {
-            s.catalog = CatalogState::Ready(rows);
-        }
-        UiEvent::CatalogFailed(err) => {
-            s.catalog = CatalogState::Failed(err);
-        }
-        UiEvent::McpSupport(supported) => {
-            s.mcp.supported = Some(supported);
-            if !supported {
+            if let Some(add) = s.settings.mcp_add.as_mut() {
+                add.error = Some(error.clone());
                 s.mcp.loading = false;
-                s.mcp.error = None;
-                s.settings.mcp_add = None;
+                return;
             }
+            false
         }
-        UiEvent::Mcp { snapshot, action } => {
-            s.mcp.supported = Some(true);
-            s.mcp.snapshot = Some(snapshot);
-            s.mcp.loading = false;
-            s.mcp.error = None;
-            if action == crate::mcp::Action::Put {
-                s.settings.mcp_add = None;
-            }
-            if action == crate::mcp::Action::Remove {
-                s.mcp.remove = None;
-            }
-        }
-        UiEvent::McpFailed { error, action } => {
-            s.mcp.loading = false;
-            if action == crate::mcp::Action::Put
-                && let Some(add) = s.settings.mcp_add.as_mut()
-            {
-                add.error = Some(error);
-            } else {
-                s.mcp.error = Some(error.clone());
-                s.notices.push(Notice {
-                    text: error,
-                    kind: NoticeKind::Error,
-                });
-            }
-        }
-        UiEvent::ModelChanged(qualified) => {
-            let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
-            if let Some(backend) = s.backend.as_mut() {
-                set_qualified_model(backend, &qualified);
-            }
-            if let CatalogState::Ready(rows) = &mut s.catalog {
-                for row in rows {
-                    row.selected = row.qualified() == qualified;
-                }
-            }
+        UiEvent::ModelChanged(_) => {
             s.picker.open = false;
+            false
         }
-        UiEvent::ThinkingChanged(thinking) => {
-            s.thinking = thinking;
+        UiEvent::EnvironmentChanged { .. } => {
+            s.settings.environment_error = None;
+            false
         }
-        UiEvent::LiveActivity(activity) => {
-            s.activity = activity;
+        UiEvent::EnvironmentFailed { error, .. } => {
+            s.settings.environment_error = Some(error.clone());
+            false
         }
-        UiEvent::Automatic(text) => {
-            if let Some(live) = s.live.as_mut() {
-                let pending = std::mem::take(&mut live.text);
-                if !pending.trim().is_empty() {
-                    s.rows.push(Row::Assistant {
-                        text: pending,
-                        streaming: false,
-                    });
-                }
-            }
-            s.rows.push(Row::Automatic(text));
+        UiEvent::BackendReady(_) => {
+            s.picker.open
+                || (s.settings_open && s.settings.section == state::SettingsSection::Models)
         }
-        UiEvent::Notice(text, kind) => {
-            s.notices.push(Notice {
-                text: text.clone(),
-                kind: kind.clone(),
-            });
-            s.rows.push(Row::Meta(match kind {
-                NoticeKind::Error => format!("error · {text}"),
-                NoticeKind::Info => text,
-            }));
-            s.notices.truncate(8);
-        }
-        UiEvent::Booted(cfg) => {
-            let cfg = *cfg;
-            s.thinking = cfg.profile().thinking_effort();
-            s.cfg = cfg;
-        }
-        UiEvent::BackendReady(info) => {
-            // A changed provider invalidates the catalog; a rebuild of
-            // the same one keeps it.
-            let changed = match &s.backend {
-                Some(current) => current.kind != info.kind || current.instance != info.instance,
-                None => true,
-            };
-            s.backend = Some(info);
-            // A catalog the user is looking at keeps its rows; the
-            // next open or refresh re-fetches against the new instance.
-            let watching = s.picker.open
-                || (s.settings_open && s.settings.section == crate::state::SettingsSection::Models);
-            if changed && !watching {
-                s.catalog = CatalogState::Idle;
-            }
-        }
-        UiEvent::BackendFailed(err) => {
-            s.backend = None;
-            if let Some(live) = s.live.take() {
-                finish_live_text(s, live);
-            }
-            s.running = false;
-            s.awaiting_turn = false;
-            s.queued.clear();
-            s.cancel = None;
-            s.notices.push(Notice {
-                text: err.clone(),
-                kind: NoticeKind::Error,
-            });
-            s.rows.push(Row::Meta(format!("error · {err}")));
-            s.activity = state::LiveActivity::default();
-        }
-        UiEvent::SessionLoaded {
-            rows,
-            checkpoint,
-            cost,
-            usage,
-            model,
-            thinking,
-        } => {
-            s.rows = rows;
-            s.activity = state::LiveActivity::default();
-            s.mcp.snapshot = None;
-            if s.settings_open && s.settings.section == state::SettingsSection::Mcp {
-                crate::settings::send_mcp(s, crate::mcp::Command::List);
-            }
-            crate::view::hydrate_previews(s);
-            s.live = None;
-            s.running = false;
-            s.awaiting_turn = false;
-            s.queued.clear();
-            s.loading_session = false;
-            s.cost = cost;
-            s.last_usage = usage;
-            s.checkpoint = checkpoint;
-            s.thinking = thinking;
-            if let Some(model) = model
-                && let Some(backend) = s.backend.as_mut()
-            {
-                backend.model = Some(model);
-            }
-        }
-        UiEvent::Sessions(rows) => {
-            s.sessions = rows;
-        }
-    }
-}
-
-/// Appends a text chunk to the live turn, or to a standalone assistant
-/// row when the agent answers outside a Running/Idle pair (a slash
-/// command, for example). Adjacent chunks must never disappear or
-/// each become a separate row.
-fn push_text_delta(rows: &mut Vec<Row>, live: &mut Option<LiveTurn>, text: String) {
-    if let Some(live) = live.as_mut() {
-        live.text.push_str(&text);
-    } else if let Some(Row::Assistant {
-        text: previous,
-        streaming: false,
-    }) = rows.last_mut()
+        _ => false,
+    };
+    if matches!(&event, UiEvent::SessionLoaded { .. })
+        && s.settings_open
+        && s.settings.section == state::SettingsSection::Mcp
     {
-        previous.push_str(&text);
-    } else {
-        rows.push(Row::Assistant {
-            text,
-            streaming: false,
-        });
+        refresh_mcp = true;
+    }
+    rhema_desktop_backend::reduce::apply_event_with_options(
+        &mut s.backend_state,
+        event,
+        preserve_catalog,
+    );
+    if hydrate {
+        crate::view::hydrate_previews(s);
+    }
+    if refresh_mcp {
+        crate::settings::send_mcp(s, crate::mcp::Command::List);
     }
 }
 
-/// Folds the live turn's streamed text into a settled assistant row.
-fn finish_live_text(s: &mut App, live: LiveTurn) {
-    fold_live_text(&mut s.rows, live);
-}
+#[cfg(test)]
+use rhema_desktop_backend::reduce::{
+    fold_live_text, push_text_delta, resume_live_turn, reveal_user_bubble, set_qualified_model,
+    steer_transcript, submit_transcript,
+};
 
-fn fold_live_text(rows: &mut Vec<Row>, live: LiveTurn) {
-    if !live.text.trim().is_empty() {
-        rows.push(Row::Assistant {
-            text: live.text,
-            streaming: false,
-        });
-    }
+/// Sends UI-owned preference fields to the worker, which merges them with
+/// its live environment metadata and performs the only prefs file write.
+pub(crate) fn save_ui_prefs(s: &mut App) {
+    let _ = s.cmds.send(Cmd::PrefsChanged(Box::new(s.prefs.clone())));
 }
 
 fn now_ms() -> u64 {
@@ -1092,9 +747,8 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Command('b') => {
             s.sidebar_open = !s.sidebar_open;
-            let mut prefs = s.prefs.clone();
-            prefs.sidebar_open = Some(s.sidebar_open);
-            config::save_prefs(&s.cfg.home, &prefs);
+            s.prefs.sidebar_open = Some(s.sidebar_open);
+            save_ui_prefs(s);
             true
         }
         _ => false,
@@ -1104,6 +758,36 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submitted_prompts_keep_their_bubbles_and_queue_order() {
+        let mut rows = Vec::new();
+        let mut awaiting = false;
+        let mut queued = Vec::new();
+        submit_transcript(
+            &mut rows,
+            &mut awaiting,
+            &mut queued,
+            "first".into(),
+            Vec::new(),
+            false,
+        );
+        submit_transcript(
+            &mut rows,
+            &mut awaiting,
+            &mut queued,
+            "second".into(),
+            Vec::new(),
+            true,
+        );
+        assert!(awaiting);
+        assert_eq!(queued.len(), 1);
+        assert!(matches!(
+            rows.as_slice(),
+            [Row::User { text, .. }] if text == "first"
+        ));
+        assert_eq!(queued[0].prompt, "second");
+    }
 
     #[test]
     fn queued_bubbles_follow_the_answer_before_them() {
@@ -1199,6 +883,41 @@ mod tests {
         ));
         assert!(rows.is_empty());
         assert!(live.is_some_and(|live| live.text == "still current"));
+    }
+
+    #[test]
+    fn a_resumed_answer_continues_in_one_live_row() {
+        let mut rows = vec![
+            Row::User {
+                text: "question".to_owned(),
+                images: Vec::new(),
+            },
+            Row::Assistant {
+                text: "hel".to_owned(),
+                streaming: false,
+            },
+        ];
+        let mut live = None;
+        let mut running = false;
+        let mut awaiting = false;
+        resume_live_turn(
+            &mut rows,
+            &mut live,
+            &mut running,
+            &mut awaiting,
+            Some("hel".to_owned()),
+        );
+        assert!(running);
+        assert_eq!(rows.len(), 1);
+        push_text_delta(&mut rows, &mut live, "lo".to_owned());
+        fold_live_text(&mut rows, live.take().unwrap());
+        assert!(matches!(
+            rows.as_slice(),
+            [
+                Row::User { .. },
+                Row::Assistant { text, streaming: false }
+            ] if text == "hello"
+        ));
     }
 
     #[test]

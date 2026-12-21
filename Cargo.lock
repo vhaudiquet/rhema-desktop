@@ -4499,10 +4499,24 @@ dependencies = [
 name = "rhema-desktop"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "bash-intent-filter",
+ "rhema-core",
+ "rhema-desktop-backend",
+ "rhema-host-agent",
+ "rhema-provider",
+ "rune",
+ "rune-kit",
+ "rune-text",
+]
+
+[[package]]
+name = "rhema-desktop-backend"
+version = "0.1.0"
+dependencies = [
  "agent-client-protocol",
  "anyhow",
  "base64 0.22.1",
- "bash-intent-filter",
  "rand",
  "rhema-bash",
  "rhema-config",
@@ -4518,9 +4532,6 @@ dependencies = [
  "rhema-transcript",
  "rhema-websearch",
  "rhema-websearch-registry",
- "rune",
- "rune-kit",
- "rune-text",
  "serde",
  "serde_json",
  "tempfile",

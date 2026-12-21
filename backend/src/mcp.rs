@@ -50,7 +50,8 @@ fn redacted_keys(values: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
 
 /// The action that produced an MCP response, so a slow list cannot
 /// close or fail an unrelated add form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     List,
     Put,
