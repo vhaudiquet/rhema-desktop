@@ -19,9 +19,10 @@ rendered) instead of a terminal grid.
   come from the same bash-intent-filter crate rhema-code's transcript
   uses; unmodeled commands keep the plain `$ command` form. Every row
   carries its exit code and expands to the full output.
-- **Icons** use Lucide for controls and environment glyphs, and the
-  provider marks from OpenCode's provider sprite in the add-provider
-  catalog and form. All are SVG, tinted by the element color.
+- **Icons** use Lucide for controls and environment glyphs. Provider
+  marks come from OpenCode's provider sprite, except the llama.cpp mark
+  from llama.app. The Providers page, add-provider catalog, and form
+  all draw them as SVG tinted by the element color.
 - **Startup** opens the window immediately on a light config; the
   secret store, backend, and session list resolve in the background
   and fill in.

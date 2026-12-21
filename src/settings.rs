@@ -250,6 +250,7 @@ fn instance_row(
         .radius(radius::MD)
         .fill(t.surface)
         .border(1.0, t.border)
+        .child(icon(crate::state::provider_icon(&instance.kind), 18.0).color(t.text2))
         .child(
             col()
                 .gap(2.0)

@@ -365,6 +365,16 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
     },
 ];
 
+/// The provider mark for a saved instance kind, or a generic bot
+/// glyph for a kind the catalog does not know.
+pub fn provider_icon(kind: &str) -> &'static rune::Icon {
+    PROVIDER_CATALOG
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .map(|entry| entry.icon)
+        .unwrap_or(&crate::icons::BOT)
+}
+
 /// The access chips: all, then one per access kind.
 pub const ACCESS_CHIPS: &[(&str, usize)] =
     &[("All", 0), ("Subscription", 1), ("API", 2), ("Local", 3)];
@@ -426,5 +436,20 @@ mod settings_section_tests {
             Some(&SettingsSection::Environments)
         );
         assert_eq!(SettingsUi::default().section, SettingsSection::Environments);
+    }
+
+    #[test]
+    fn provider_icons_resolve_for_every_catalog_kind() {
+        for entry in PROVIDER_CATALOG {
+            assert!(
+                std::ptr::eq(provider_icon(entry.kind), entry.icon),
+                "{} should use its catalog icon",
+                entry.kind
+            );
+        }
+        assert!(std::ptr::eq(
+            provider_icon("unknown-kind"),
+            &crate::icons::BOT
+        ));
     }
 }
