@@ -6,6 +6,7 @@ pub mod acp;
 pub mod agent;
 pub mod broker;
 pub mod config;
+pub mod files;
 pub mod mcp;
 pub mod reduce;
 pub mod remote;

@@ -535,7 +535,9 @@ fn initial_state(
         })
         .collect();
     let backend_state = state::BackendState::new(cfg, prefs);
-    let markdown_images = crate::images::MarkdownImages::new(waker.clone());
+    let markdown_images =
+        crate::images::MarkdownImages::new(waker.clone()).with_commands(cmds.clone());
+    markdown_images.set_scope(backend_state.prefs.active_environment.clone());
     App {
         backend_state,
         events,
@@ -869,20 +871,11 @@ fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     while let Ok(event) = s.events.try_recv() {
-        match event {
-            UiEvent::BackendGeneration(generation) => {
-                s.backend_generation = generation;
-            }
-            UiEvent::ScopedBackendEvent(generation, event)
-                if generation == s.backend_generation =>
-            {
-                apply_event(s, *event);
-            }
-            UiEvent::ScopedBackendEvent(_, _) => {}
-            event => apply_event(s, event),
-        }
+        apply_window_event(s, event);
         changed = true;
     }
+    s.markdown_images
+        .set_scope(s.prefs.active_environment.clone());
     if crate::settings::poll_login(s, tx) {
         changed = true;
     }
@@ -911,6 +904,29 @@ fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Routes one worker event: scoped events pass the generation fence,
+/// remote image bytes reach the image cache, and the rest reduce into
+/// the window state.
+fn apply_window_event(s: &mut App, event: UiEvent) {
+    match event {
+        UiEvent::ScopedBackendEvent(generation, event) => {
+            if generation == s.backend_generation {
+                apply_window_event(s, *event);
+            }
+        }
+        UiEvent::ImageData {
+            request,
+            data,
+            error,
+        } => {
+            if let Some(cache) = s.images.clone() {
+                s.markdown_images.complete(&cache, request, data, error);
+            }
+        }
+        event => apply_event(s, event),
+    }
 }
 
 /// Records the transcript side of an accepted prompt in the shared state.
@@ -1158,7 +1174,10 @@ mod tests {
         assert_eq!(draft.composer.text, "remember this");
         assert_eq!(draft.pending.len(), 1);
         assert_eq!(draft.pending[0].name, "shot.png");
-        assert_eq!(saved_from_parts(&draft.composer.text, &draft.pending), saved);
+        assert_eq!(
+            saved_from_parts(&draft.composer.text, &draft.pending),
+            saved
+        );
     }
 
     #[test]

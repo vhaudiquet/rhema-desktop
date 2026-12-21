@@ -148,6 +148,7 @@ fn markdown(s: &App, text: &str) -> Markdown {
         m = m.images(move |src| images.image(&cache, &workspace, src));
     }
     let workspace = s.cfg.workspace.clone();
+    let remote = s.prefs.active_environment.is_some();
     m.image_frame(move |el, frame| {
         let alt = frame.alt.to_owned();
         let pixels = frame.image.pixels().clone();
@@ -156,7 +157,9 @@ fn markdown(s: &App, text: &str) -> Markdown {
             .size()
             .map(|[width, height]| [width as f32, height as f32])
             .unwrap_or([1.0, 1.0]);
-        let path = crate::images::local_path(&workspace, frame.src);
+        let path = (!remote)
+            .then(|| crate::images::local_path(&workspace, frame.src))
+            .flatten();
         let mut e = el
             .focusable(true)
             .on_press(move |s: &mut App, _tx: &mut Tx| {

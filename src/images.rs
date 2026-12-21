@@ -1,6 +1,6 @@
-//! Markdown image sources: local files, `file:` URLs, inline data
-//! URLs and remote `http(s)` URLs, resolved against the workspace the
-//! session runs in.
+//! Markdown image sources: files on the active environment, `file:`
+//! URLs, inline data URLs and remote `http(s)` URLs, resolved against
+//! the workspace the session runs in.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use rune::{Image, ImageCache};
 
-use crate::state::{Waker, wake};
+use crate::state::{Cmd, Waker, wake};
 
 /// Decoded bytes the cache may keep for markdown images before it
 /// drops the oldest entries.
@@ -27,6 +27,8 @@ const REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 enum Source {
     /// A local file on this machine.
     File(PathBuf),
+    /// A local file on the remote environment's broker.
+    RemoteFile(String),
     /// Bytes carried inline by a `data:` URL.
     Data(Vec<u8>),
     /// An `http` or `https` URL fetched in the background.
@@ -53,16 +55,24 @@ struct Entries {
     map: HashMap<String, Entry>,
     /// Insertion order, oldest first.
     order: Vec<String>,
-    /// Remote URLs with a fetch in flight.
+    /// Remote URLs and file keys with a fetch in flight.
     loading: HashSet<String>,
-    /// Remote URLs whose fetch failed; they stay broken instead of
-    /// spawning a new request on every frame.
+    /// Remote URLs and file keys whose fetch failed; they stay broken
+    /// instead of spawning a new request on every frame.
     failed: HashSet<String>,
     /// Bumped when a fetch completes or fails, so `poll` can tell the
     /// window to redraw.
     generation: u64,
     /// The generation `poll` last reported.
     seen_generation: u64,
+    /// The active remote environment, or `None` for a local session.
+    scope: Option<String>,
+    /// The worker command channel used for remote file reads.
+    cmds: Option<std::sync::mpsc::Sender<Cmd>>,
+    /// Next worker request id for a remote file.
+    next_request: u64,
+    /// Remote file requests in flight, keyed by request id.
+    pending: HashMap<u64, String>,
 }
 
 struct Entry {
@@ -89,11 +99,38 @@ impl MarkdownImages {
         }
     }
 
+    /// Adds the worker command channel used for remote file reads.
+    pub fn with_commands(self, cmds: std::sync::mpsc::Sender<Cmd>) -> Self {
+        self.entries.lock().unwrap().cmds = Some(cmds);
+        self
+    }
+
+    /// Sets the active remote environment. Changing it drops cached
+    /// pictures so one environment's files never appear in another.
+    pub fn set_scope(&self, scope: Option<String>) {
+        let mut entries = self.entries.lock().unwrap();
+        if entries.scope == scope {
+            return;
+        }
+        entries.scope = scope;
+        entries.map.clear();
+        entries.order.clear();
+        entries.loading.clear();
+        entries.failed.clear();
+        entries.pending.clear();
+        entries.generation += 1;
+    }
+
+    fn is_remote(&self) -> bool {
+        self.entries.lock().unwrap().scope.is_some()
+    }
+
     /// The picture for a markdown image source, or `None` when the
-    /// source names nothing this app can load or its remote fetch has
-    /// not finished yet.
+    /// source names nothing this app can load or its fetch has not
+    /// finished yet.
     pub fn image(&self, cache: &Arc<ImageCache>, workspace: &Path, src: &str) -> Option<Image> {
-        match parse_source(workspace, src)? {
+        let remote = self.is_remote();
+        match parse_source_in(workspace, src, remote)? {
             Source::Data(bytes) => {
                 let key = format!("data:{}", src.trim());
                 let mut entries = self.entries.lock().unwrap();
@@ -141,35 +178,148 @@ impl MarkdownImages {
                 );
                 Some(image)
             }
+            Source::RemoteFile(raw) => self.remote_file(workspace, raw),
             Source::Remote(url) => self.remote(cache, url),
         }
     }
 
-    /// True while a remote URL's first fetch is still in flight or its
-    /// picture has not finished decoding.
+    /// True while a remote source's first fetch is still in flight or
+    /// its picture has not finished decoding.
     pub fn is_loading(&self, workspace: &Path, src: &str) -> bool {
-        let Some(Source::Remote(url)) = parse_source(workspace, src) else {
+        let remote = self.is_remote();
+        let Some(source) = parse_source_in(workspace, src, remote) else {
             return false;
         };
         let entries = self.entries.lock().unwrap();
-        entries.loading.contains(&url)
-            || entries
-                .map
-                .get(&remote_key(&url))
-                .is_some_and(|entry| !entry.settled)
+        match source {
+            Source::Remote(url) => {
+                entries.loading.contains(&url)
+                    || entries
+                        .map
+                        .get(&remote_key(&url))
+                        .is_some_and(|entry| !entry.settled)
+            }
+            Source::RemoteFile(raw) => {
+                let key = remote_file_key(workspace, &raw);
+                entries.loading.contains(&key)
+                    || entries.map.get(&key).is_some_and(|entry| !entry.settled)
+            }
+            Source::File(_) | Source::Data(_) => false,
+        }
     }
 
-    /// True when a remote URL's fetch or decode failed and stays broken.
+    /// True when a remote source's fetch or decode failed and stays
+    /// broken.
     pub fn is_failed(&self, workspace: &Path, src: &str) -> bool {
-        let Some(Source::Remote(url)) = parse_source(workspace, src) else {
+        let remote = self.is_remote();
+        let Some(source) = parse_source_in(workspace, src, remote) else {
             return false;
         };
         let entries = self.entries.lock().unwrap();
-        entries.failed.contains(&url)
-            || entries
-                .map
-                .get(&remote_key(&url))
-                .is_some_and(|entry| entry.image.error().is_some())
+        match source {
+            Source::Remote(url) => {
+                entries.failed.contains(&url)
+                    || entries
+                        .map
+                        .get(&remote_key(&url))
+                        .is_some_and(|entry| entry.image.error().is_some())
+            }
+            Source::RemoteFile(raw) => {
+                let key = remote_file_key(workspace, &raw);
+                entries.failed.contains(&key)
+                    || entries
+                        .map
+                        .get(&key)
+                        .is_some_and(|entry| entry.image.error().is_some())
+            }
+            Source::File(_) | Source::Data(_) => false,
+        }
+    }
+
+    /// Records the worker's answer for one remote file request.
+    pub fn complete(
+        &self,
+        cache: &Arc<ImageCache>,
+        request: u64,
+        data: Option<String>,
+        error: Option<String>,
+    ) {
+        let mut state = self.entries.lock().unwrap();
+        let Some(key) = state.pending.remove(&request) else {
+            return;
+        };
+        state.loading.remove(&key);
+        let decoded = if error.is_none() {
+            data.and_then(|b64| {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .ok()
+            })
+        } else {
+            None
+        };
+        match decoded {
+            Some(bytes) => {
+                let image = cache.load(bytes);
+                let settled = settled(&image);
+                state.insert(
+                    key,
+                    Entry {
+                        stamp: None,
+                        image,
+                        settled,
+                    },
+                );
+            }
+            None => {
+                state.failed.insert(key);
+            }
+        }
+        state.generation += 1;
+    }
+
+    /// Requests one local file from the remote broker. The response
+    /// arrives later as `UiEvent::ImageData`.
+    fn remote_file(&self, workspace: &Path, src: String) -> Option<Image> {
+        let key = remote_file_key(workspace, &src);
+        let mut state = self.entries.lock().unwrap();
+        if let Some(entry) = state.map.get(&key) {
+            return Some(entry.image.clone());
+        }
+        if state.failed.contains(&key)
+            || state.loading.contains(&key)
+            || state.loading.len() >= MAX_REMOTE_FETCHES
+        {
+            return None;
+        }
+        let Some(cmds) = state.cmds.clone() else {
+            state.failed.insert(key);
+            state.generation += 1;
+            drop(state);
+            wake(&self.waker);
+            return None;
+        };
+        state.next_request = state.next_request.wrapping_add(1).max(1);
+        let request = state.next_request;
+        state.loading.insert(key.clone());
+        state.pending.insert(request, key.clone());
+        drop(state);
+        let sent = cmds.send(Cmd::ReadImage {
+            request,
+            workspace: workspace.to_path_buf(),
+            src,
+        });
+        if sent.is_err() {
+            let mut state = self.entries.lock().unwrap();
+            state.loading.remove(&key);
+            state.pending.remove(&request);
+            state.failed.insert(key);
+            state.generation += 1;
+            drop(state);
+            wake(&self.waker);
+        }
+        None
     }
 
     /// True when a fetch finished or a picture decoded since the last
@@ -315,6 +465,10 @@ fn remote_key(url: &str) -> String {
     format!("url:{url}")
 }
 
+fn remote_file_key(workspace: &Path, src: &str) -> String {
+    format!("remote-file:{}:{src}", workspace.to_string_lossy())
+}
+
 impl Entries {
     fn insert(&mut self, key: String, entry: Entry) {
         if self.map.contains_key(&key) {
@@ -349,21 +503,22 @@ impl Entries {
 
 /// The local file a markdown image source names, when it names one.
 pub fn local_path(workspace: &Path, src: &str) -> Option<PathBuf> {
-    match parse_source(workspace, src)? {
-        Source::File(path) => Some(path),
-        Source::Data(_) | Source::Remote(_) => None,
-    }
+    rhema_desktop_backend::files::resolve_markdown_file(workspace, src)
+}
+
+fn clean_source(src: &str) -> &str {
+    let src = src.trim();
+    src.strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(src)
+        .trim()
 }
 
 /// Parses a markdown image source into a local file, inline bytes or a
-/// remote URL.
-fn parse_source(workspace: &Path, src: &str) -> Option<Source> {
-    let src = src.trim();
-    let src = src
-        .strip_prefix('<')
-        .and_then(|rest| rest.strip_suffix('>'))
-        .unwrap_or(src)
-        .trim();
+/// remote URL. On a remote environment local files stay raw sources
+/// for the broker to resolve on its own filesystem.
+fn parse_source_in(workspace: &Path, src: &str, remote: bool) -> Option<Source> {
+    let src = clean_source(src);
     if src.is_empty() {
         return None;
     }
@@ -373,46 +528,16 @@ fn parse_source(workspace: &Path, src: &str) -> Option<Source> {
     if let Some(url) = remote_url(src) {
         return Some(Source::Remote(url));
     }
-    let decoded = if let Some(rest) = src.strip_prefix("file://") {
-        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        Some(percent_decode(rest))
-    } else if let Some(rest) = src.strip_prefix("file:") {
-        Some(percent_decode(rest))
-    } else if let Some(rest) = src.strip_prefix("~/") {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join(rest)
-                .to_string_lossy()
-                .into_owned()
-        })
-    } else {
-        None
-    };
-    let text = decoded.clone().unwrap_or_else(|| src.to_owned());
-    let path = resolve(workspace, &text);
-    if path.exists() {
-        return Some(Source::File(path));
+    if remote {
+        return Some(Source::RemoteFile(src.to_owned()));
     }
-    // A plain link may percent-encode spaces or non-ASCII bytes.
-    if decoded.is_none() {
-        let decoded = percent_decode(src);
-        if decoded != text {
-            let candidate = resolve(workspace, &decoded);
-            if candidate.exists() {
-                return Some(Source::File(candidate));
-            }
-        }
-    }
+    let path = rhema_desktop_backend::files::resolve_markdown_file(workspace, src)?;
     Some(Source::File(path))
 }
 
-fn resolve(workspace: &Path, text: &str) -> PathBuf {
-    let path = PathBuf::from(text);
-    if path.is_absolute() {
-        path
-    } else {
-        workspace.join(path)
-    }
+#[cfg(test)]
+fn parse_source(workspace: &Path, src: &str) -> Option<Source> {
+    parse_source_in(workspace, src, false)
 }
 
 /// The remote URL a markdown source names, if it names one. A
@@ -442,11 +567,6 @@ fn decode_data_url(rest: &str) -> Option<Vec<u8>> {
     } else {
         Some(percent_decode_bytes(data))
     }
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = percent_decode_bytes(text);
-    String::from_utf8(bytes).unwrap_or_else(|_| text.to_owned())
 }
 
 fn percent_decode_bytes(text: &str) -> Vec<u8> {
@@ -693,6 +813,72 @@ mod tests {
         assert!(
             images
                 .image(&cache, workspace, "assets/does-not-exist.png")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_remote_file_is_read_through_the_worker() {
+        use base64::Engine as _;
+
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let images = MarkdownImages::default().with_commands(cmds);
+        images.set_scope(Some("box".to_owned()));
+        let workspace = Path::new("/remote/project");
+        assert!(
+            images.image(&cache, workspace, ".rhema/shot.png").is_none(),
+            "the first call requests the file"
+        );
+        let Ok(Cmd::ReadImage {
+            request,
+            workspace: requested,
+            src,
+        }) = rx.recv_timeout(Duration::from_secs(1))
+        else {
+            panic!("the remote image request reaches the worker");
+        };
+        assert_eq!(requested, workspace);
+        assert_eq!(src, ".rhema/shot.png");
+        assert!(images.is_loading(workspace, ".rhema/shot.png"));
+        let b64 =
+            base64::engine::general_purpose::STANDARD.encode(include_bytes!("../assets/logo.png"));
+        images.complete(&cache, request, Some(b64), None);
+        assert!(images.poll());
+        let image = images
+            .image(&cache, workspace, ".rhema/shot.png")
+            .expect("the fetched file is cached");
+        assert!(image.wait().is_ok(), "the fetched png decodes");
+        let _ = images.poll();
+        assert!(!images.is_loading(workspace, ".rhema/shot.png"));
+        assert!(!images.is_failed(workspace, ".rhema/shot.png"));
+    }
+
+    #[test]
+    fn a_failed_remote_file_stays_broken() {
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let images = MarkdownImages::default().with_commands(cmds);
+        images.set_scope(Some("box".to_owned()));
+        let workspace = Path::new("/remote/project");
+        assert!(
+            images
+                .image(&cache, workspace, ".rhema/missing.png")
+                .is_none()
+        );
+        let Ok(Cmd::ReadImage { request, .. }) = rx.recv_timeout(Duration::from_secs(1)) else {
+            panic!("the remote image request reaches the worker");
+        };
+        images.complete(
+            &cache,
+            request,
+            None,
+            Some("cannot read the file".to_owned()),
+        );
+        assert!(images.is_failed(workspace, ".rhema/missing.png"));
+        assert!(
+            images
+                .image(&cache, workspace, ".rhema/missing.png")
                 .is_none()
         );
     }

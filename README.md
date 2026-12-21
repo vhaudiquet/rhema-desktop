@@ -10,7 +10,8 @@ rendered) instead of a terminal grid.
   highlighted code blocks (long lines wrap), prompts sit in chat
   bubbles, and a spinner strip shows the thinking phase with the
   reasoning tail. Markdown images (`![alt](path)`) resolve from the
-  session's workspace or an `http(s)` URL and draw inline; click one to
+  active environment's workspace, local or remote, or an `http(s)` URL
+  and draw inline; click one to
   open it in a full-window preview that zooms, pans and closes on
   Escape. Images attached to prompts enlarge the same way. Text sent
   during a turn steers the active generation;

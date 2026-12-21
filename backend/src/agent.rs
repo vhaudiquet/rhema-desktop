@@ -612,6 +612,39 @@ impl Worker {
             }
             _ => {}
         }
+        // Image reads answer on the machine that owns the active
+        // environment: remote brokers read their own filesystem, while
+        // local sessions read here without a round trip to a window.
+        if let Cmd::ReadImage {
+            request,
+            workspace,
+            src,
+        } = &cmd
+        {
+            let request = *request;
+            let forwarded = self.acp.as_ref().is_some_and(|acp| {
+                matches!(acp, Connection::Remote(_))
+                    && acp.send_remote(Cmd::ReadImage {
+                        request,
+                        workspace: workspace.clone(),
+                        src: src.clone(),
+                    })
+            });
+            if !forwarded {
+                let event = if self.remote_selected() {
+                    UiEvent::ImageData {
+                        request,
+                        data: None,
+                        error: Some("the remote broker is not connected".to_owned()),
+                    }
+                } else {
+                    crate::files::read_image_event(request, workspace, src)
+                };
+                let _ = self.events.send(event);
+            }
+            wake(&self.waker);
+            return;
+        }
         // Without the embedded feature the ACP backend is the only
         // one; a failed spawn still routes here (it no-ops).
         #[cfg(not(feature = "embedded"))]
@@ -653,7 +686,8 @@ impl Worker {
                 | Cmd::EnvironmentsChanged(_)
                 | Cmd::EditEnvironment { .. }
                 | Cmd::ResetEnvironmentSession(_)
-                | Cmd::PrefsChanged(_) => {
+                | Cmd::PrefsChanged(_)
+                | Cmd::ReadImage { .. } => {
                     unreachable!(
                         "environment and prefs commands are handled before embedded dispatch"
                     )
@@ -691,7 +725,8 @@ impl Worker {
                 | Cmd::EnvironmentsChanged(_)
                 | Cmd::EditEnvironment { .. }
                 | Cmd::ResetEnvironmentSession(_)
-                | Cmd::PrefsChanged(_) => {
+                | Cmd::PrefsChanged(_)
+                | Cmd::ReadImage { .. } => {
                     unreachable!("environment and prefs commands are handled before ACP dispatch")
                 }
                 _ => {
@@ -733,7 +768,8 @@ impl Worker {
             | Cmd::EnvironmentsChanged(_)
             | Cmd::EditEnvironment { .. }
             | Cmd::ResetEnvironmentSession(_)
-            | Cmd::PrefsChanged(_) => {
+            | Cmd::PrefsChanged(_)
+            | Cmd::ReadImage { .. } => {
                 unreachable!("environment and prefs commands are handled before ACP dispatch")
             }
         }

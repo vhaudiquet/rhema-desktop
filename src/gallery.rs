@@ -458,7 +458,9 @@ fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String) -> El {
                 el().size(metrics.image_width, metrics.image_height)
                     .pixels(&pixels),
             );
-        if let Some(path) = crate::images::local_path(&s.cfg.workspace, &item.src) {
+        if s.prefs.active_environment.is_none()
+            && let Some(path) = crate::images::local_path(&s.cfg.workspace, &item.src)
+        {
             tile = tile.image_menu(rune::ImageMenu::new(&image).save_path(path));
         }
         return tile;

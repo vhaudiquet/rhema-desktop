@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-pub(crate) const WIRE_VERSION: u32 = 2;
+pub(crate) const WIRE_VERSION: u32 = 3;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -31,6 +31,10 @@ const MAX_WIRE_BYTES: usize = 256 * 1024 * 1024;
 const _: () = assert!(
     MAX_WIRE_BYTES >= 6 * 15 * 1024 * 1024 * 4 / 3 + 1024 * 1024,
     "the frame limit must cover six maximum-size attachments"
+);
+const _: () = assert!(
+    MAX_WIRE_BYTES >= crate::files::MAX_IMAGE_BYTES * 4 / 3 + 1024 * 1024,
+    "the frame limit must cover one maximum-size markdown image"
 );
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -542,6 +546,27 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                 }
             }
             BrokerMessage::Command { id, command } => {
+                if let Cmd::ReadImage {
+                    request,
+                    workspace,
+                    src,
+                } = &command
+                {
+                    let request = *request;
+                    let workspace = workspace.clone();
+                    let src = src.clone();
+                    let outgoing = clients.get(&id).map(|client| client.outgoing.clone());
+                    if let Some(outgoing) = outgoing {
+                        let _ = std::thread::Builder::new()
+                            .name("rhema-broker-image".into())
+                            .spawn(move || {
+                                let event =
+                                    crate::files::read_image_event(request, &workspace, &src);
+                                let _ = outgoing.send(WireMessage::Event(event));
+                            });
+                    }
+                    continue;
+                }
                 if !remote_command(&command) {
                     continue;
                 }
@@ -770,6 +795,49 @@ mod tests {
         assert!(probe(&path).is_err());
         server.join().unwrap();
     }
+    #[test]
+    fn wire_round_trip_carries_remote_image_reads() {
+        let command = WireMessage::Command(Cmd::ReadImage {
+            request: 7,
+            workspace: PathBuf::from("/work/project"),
+            src: ".rhema/shot.png".to_owned(),
+        });
+        let mut bytes = Vec::new();
+        write_wire(&mut bytes, &command).unwrap();
+        let mut reader = Cursor::new(bytes);
+        let WireMessage::Command(Cmd::ReadImage {
+            request,
+            workspace,
+            src,
+        }) = read_wire(&mut reader).unwrap()
+        else {
+            panic!("expected a read image command");
+        };
+        assert_eq!(request, 7);
+        assert_eq!(workspace, PathBuf::from("/work/project"));
+        assert_eq!(src, ".rhema/shot.png");
+
+        let event = WireMessage::Event(UiEvent::ImageData {
+            request: 7,
+            data: Some("aGVsbG8=".to_owned()),
+            error: None,
+        });
+        let mut bytes = Vec::new();
+        write_wire(&mut bytes, &event).unwrap();
+        let mut reader = Cursor::new(bytes);
+        let WireMessage::Event(UiEvent::ImageData {
+            request,
+            data,
+            error,
+        }) = read_wire(&mut reader).unwrap()
+        else {
+            panic!("expected image data");
+        };
+        assert_eq!(request, 7);
+        assert_eq!(data.as_deref(), Some("aGVsbG8="));
+        assert!(error.is_none());
+    }
+
     #[test]
     fn legacy_wire_json_remains_readable() {
         let hello = serde_json::from_str::<WireMessage>(r#"{"hello":{"version":1}}"#).unwrap();

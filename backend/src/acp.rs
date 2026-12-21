@@ -4892,6 +4892,7 @@ mod tests {
             UiEvent::Mcp { .. } => "Mcp",
             UiEvent::McpFailed { .. } => "McpFailed",
             UiEvent::Notice(_, _) => "Notice",
+            UiEvent::ImageData { .. } => "ImageData",
             UiEvent::Automatic(_) => "Automatic",
             UiEvent::LiveActivity(_) => "LiveActivity",
             UiEvent::BackendReady(_) => "BackendReady",

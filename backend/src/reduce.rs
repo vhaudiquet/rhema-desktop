@@ -693,6 +693,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             }));
             s.notices.truncate(8);
         }
+        UiEvent::ImageData { .. } => {}
         UiEvent::EnvironmentsChanged(environments) => {
             s.prefs.environments = environments;
             crate::config::retain_model_scopes(&mut s.prefs);

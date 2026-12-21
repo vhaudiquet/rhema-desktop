@@ -843,6 +843,14 @@ pub enum Cmd {
     FetchCatalog,
     /// Read or change the live session's MCP settings.
     Mcp(crate::mcp::Command),
+    /// Read a local markdown image source from the active environment.
+    /// Remote brokers read their own filesystem; local workers answer
+    /// directly. The request id is echoed in `UiEvent::ImageData`.
+    ReadImage {
+        request: u64,
+        workspace: PathBuf,
+        src: String,
+    },
     /// An instance was added/removed/activated: rebuild the backend.
     RebuildBackend,
     /// Attach to a saved environment by name, or None for this machine.
@@ -983,6 +991,15 @@ pub enum UiEvent {
     },
     /// A worker-side notice.
     Notice(String, NoticeKind),
+    /// One local markdown image's bytes, base64 encoded, or the error
+    /// that prevented reading it. Only the requesting window needs it.
+    ImageData {
+        request: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// A live automatic job or subagent card.
     Automatic(String),
     /// A point-in-time snapshot of work still running.
