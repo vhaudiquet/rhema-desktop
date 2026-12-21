@@ -1614,21 +1614,19 @@ pub(crate) fn hydrate_previews(s: &mut App) {
 
 // --- Status bar ----------------------------------------------------------
 
-/// The full-width bar under the window: the active environment, the model
-/// picker, the thinking effort, and the session telemetry.
+/// The full-width bar under the window. The sidebar section shows the
+/// current profile; the main section shows the live agent state on the left
+/// and the model, thinking effort, and session telemetry on the right.
 fn status_bar(s: &App, t: &Theme) -> El {
-    let left = row()
-        .key("status-left")
+    let mut right = row()
+        .key("status-right")
         .h_full()
-        .shrink_by(20.0)
+        .shrink_by(10.0)
         .min_w(0.0)
         .gap(space::S1)
         .center_y()
-        .child(status_profile(s, t))
         .child(status_model(s, t))
         .children(status_effort(s, t));
-
-    let mut right = row().key("status-right").h_full().gap(space::S1).center_y();
     if s.backend.is_some() {
         if let Some(context) = status_context(s, t) {
             right = right.child(context);
@@ -1638,22 +1636,46 @@ fn status_bar(s: &App, t: &Theme) -> El {
             right = right.child(allowance);
         }
     }
-    let (state, color) = status_state(s, t);
-    right =
-        right.child(status_item("status-state").child(text(state).font(mono_ui()).color(color)));
 
-    row()
-        .key("status-bar")
-        .w_full()
-        .h(STATUS_H)
+    let left = row()
+        .key("status-left")
+        .h_full()
+        .shrink_by(100.0)
+        .min_w(0.0)
+        .gap(space::S1)
+        .center_y()
+        .children(status_state(s, t));
+
+    let main = row()
+        .key("status-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .px(space::S3)
         .gap(space::S2)
         .center_y()
-        .fill(t.surface)
-        .border_sides([HAIR, 0.0, 0.0, 0.0], t.border)
         .child(left)
         .child(spacer())
-        .child(right)
+        .child(right);
+
+    let mut bar = row()
+        .key("status-bar")
+        .w_full()
+        .h(STATUS_H)
+        .fill(t.surface)
+        .border_sides([HAIR, 0.0, 0.0, 0.0], t.border);
+    if s.sidebar_open {
+        bar = bar.child(
+            row()
+                .key("status-sidebar")
+                .w(SIDEBAR_W)
+                .h_full()
+                .center_y()
+                .border_sides([0.0, HAIR, 0.0, 0.0], t.border)
+                .child(status_profile(s, t)),
+        );
+    }
+    bar.child(main)
 }
 
 /// One status bar item: full bar height, a click target that highlights on
@@ -1662,32 +1684,18 @@ fn status_item(key: &'static str) -> El {
     row().key(key).h_full().px(space::S2).gap(6.0).center_y()
 }
 
-/// The active profile or remote environment, at the leading edge.
+/// The current profile, shown in the sidebar section of the status bar.
 fn status_profile(s: &App, t: &Theme) -> El {
-    let connecting = s.environment_connecting;
-    let (glyph, label) = match s.active_environment() {
-        Some(environment) => (
-            icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
-            if connecting {
-                format!("{} · connecting…", environment.name)
-            } else {
-                format!("{} · {}", environment.name, environment.host)
-            },
-        ),
-        None => (
-            &icons::SPARKLES,
-            if s.cfg.profile_name.is_empty() {
-                "local".to_owned()
-            } else {
-                s.cfg.profile_name.clone()
-            },
-        ),
+    let label = if s.cfg.profile_name.is_empty() {
+        "local".to_owned()
+    } else {
+        s.cfg.profile_name.clone()
     };
     status_item("status-profile")
         .role("button")
-        .label("Environment settings".to_owned())
-        .help("Environment settings")
-        .max_w(260.0)
+        .label("Profile settings".to_owned())
+        .help(format!("Profile: {label}"))
+        .max_w(SIDEBAR_W)
         .shrink_by(2.0)
         .radius(radius::SM)
         .hover(t.elevated)
@@ -1696,11 +1704,11 @@ fn status_profile(s: &App, t: &Theme) -> El {
             s.settings_open = true;
             s.settings.section = SettingsSection::Environments;
         })
-        .child(icon(glyph, 13.0).color(if connecting { t.warn } else { t.accent_text }))
+        .child(icon(&icons::SPARKLES, 13.0).color(t.accent_text))
         .child(
             text(label)
                 .font(mono_ui())
-                .color(if connecting { t.warn } else { t.text2 })
+                .color(t.text2)
                 .min_w(0.0)
                 .truncate(),
         )
@@ -1868,19 +1876,17 @@ fn status_allowance(s: &App, t: &Theme) -> Option<El> {
     )
 }
 
-/// The agent's live state: connection problems, the running phase with
-/// queued prompts, or the steady connected/local reading.
-fn status_state(s: &App, t: &Theme) -> (String, Color) {
-    if s.environment_connecting {
-        return ("connecting…".to_owned(), t.warn);
-    }
-    if s.backend.is_none() {
-        if s.active_environment().is_some() {
-            return ("disconnected".to_owned(), t.error);
+/// The live agent state: connecting, a disconnected remote environment, or
+/// the running phase with queued prompts. Idle states show nothing.
+fn status_state(s: &App, t: &Theme) -> Option<El> {
+    let (label, color, spinning) = if s.environment_connecting {
+        ("connecting…".to_owned(), t.warn, true)
+    } else if s.backend.is_none() {
+        if s.active_environment().is_none() {
+            return None;
         }
-        return ("no provider".to_owned(), t.error);
-    }
-    if s.turn_pending() {
+        ("disconnected".to_owned(), t.error, false)
+    } else if s.turn_pending() {
         let (mut label, color) = if let Some(live) = s.live.as_ref() {
             match live.phase {
                 crate::state::LivePhase::Retrying { .. } => ("retrying".to_owned(), t.error),
@@ -1895,12 +1901,32 @@ fn status_state(s: &App, t: &Theme) -> (String, Color) {
         if !s.queued.is_empty() {
             label.push_str(&format!(" · {} queued", s.queued.len()));
         }
-        return (label, color);
+        (label, color, true)
+    } else {
+        return None;
+    };
+
+    let mut item = status_item("status-state")
+        .shrink()
+        .min_w(0.0)
+        .help(format!("Agent state: {label}"));
+    if spinning {
+        item = item.child(
+            Spinner::new()
+                .size(12.0)
+                .color(color)
+                .build(&palette::kit(*t)),
+        );
     }
-    if s.active_environment().is_some() {
-        return ("connected".to_owned(), t.ok);
-    }
-    ("local".to_owned(), t.text3)
+    Some(
+        item.child(
+            text(label)
+                .font(mono_ui())
+                .color(color)
+                .min_w(0.0)
+                .truncate(),
+        ),
+    )
 }
 
 fn spacer() -> El {

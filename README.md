@@ -31,11 +31,12 @@ rendered) instead of a terminal grid.
 - **Startup** opens the window immediately on a light config; the
   secret store, backend, and session list resolve in the background
   and fill in.
-- **Status bar**: a full-width bar under the window shows the active
-  environment and profile, the model picker (provider mark, model name,
-  and chevron), the thinking effort, the context gauge, the session
-  cost, the active provider's remaining allowance, and the agent state.
-  The model item opens the catalog above the bar.
+- **Status bar**: a full-width bar under the window shows the current
+  profile in the sidebar section when the sidebar is open. The main
+  section shows the spinner and live agent state on the left, and the
+  model picker (provider mark, model name, and chevron), thinking
+  effort, context gauge, session cost, and remaining allowance on the
+  right. The model item opens the catalog above the bar.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar groups
