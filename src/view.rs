@@ -949,7 +949,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let cancelling = composer_cancels(s.turn_pending(), has_prompt);
     let border = if running { t.border_strong } else { t.accent };
     let placeholder = if s.backend.is_some() {
-        "Ask rhema to change something…"
+        "What should we shape?"
     } else {
         "Connect a provider to start…"
     };
@@ -957,6 +957,9 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .key("composer-input")
         .label("Prompt")
         .w_full()
+        // The line box is shorter than the 28 pt controls at the default
+        // text size. Sharing their minimum height keeps the text on their line.
+        .min_h(28.0)
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
