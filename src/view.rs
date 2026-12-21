@@ -681,9 +681,6 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
 
     let mut parts = Vec::new();
     parts.push(transcript);
-    if s.running {
-        parts.push(running_strip(s, t));
-    }
     parts.push(live_activity(s, t, k));
     parts.push(composer(s, t, k));
     col()
@@ -1076,66 +1073,7 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     column
 }
 
-// --- Running strip + composer -------------------------------------------
-
-fn running_strip(s: &App, t: &Theme) -> El {
-    if !s.running {
-        return el();
-    }
-    // A running marker without a live turn (the strip rendered in the
-    // gap before the first event) counts from now, not the epoch.
-    let live = s.live.clone().unwrap_or_else(|| crate::state::LiveTurn {
-        started_ms: now_ms(),
-        ..crate::state::LiveTurn::default()
-    });
-    // Clamped so a clock jump mid-run cannot spell nonsense.
-    let elapsed = now_ms()
-        .saturating_sub(live.started_ms)
-        .div_ceil(1000)
-        .min(3600);
-    let phase = match &live.phase {
-        crate::state::LivePhase::Thinking => ("thinking".to_owned(), t.running),
-        crate::state::LivePhase::Running => ("running".to_owned(), t.info),
-        crate::state::LivePhase::Retrying {
-            error,
-            attempt,
-            total,
-            deadline_ms,
-        } => {
-            let wait = deadline_ms.saturating_sub(now_ms()).div_ceil(1000);
-            (
-                format!("{error} · attempt {attempt} of {total} · retrying in {wait}s"),
-                t.error,
-            )
-        }
-    };
-    let mut strip = row()
-        .key("running-strip")
-        .w_full()
-        .px(20.0)
-        .py(6.0)
-        .gap(space::S2)
-        .center_y()
-        .child(
-            Spinner::new()
-                .size(12.0)
-                .color(phase.1)
-                .build(&palette::kit(*t)),
-        )
-        .child(text(phase.0).font(type_::LABEL).color(phase.1))
-        .child(text(format!("{elapsed}s")).font(mono_ui()).color(t.text3))
-        .child(text("· esc cancels").font(mono_ui()).color(t.text3));
-    if !live.thinking_tail.is_empty() {
-        strip = strip.child(spacer()).child(
-            text(format!("· {}", live.thinking_tail))
-                .font(mono_ui())
-                .color(t.text3)
-                .max_w(520.0)
-                .truncate(),
-        );
-    }
-    strip
-}
+// --- Live work + composer ------------------------------------------------
 
 /// Live work stays outside the transcript and outlives the foreground
 /// turn. Subagents pin first, then at most four shells, as in the TUI.
@@ -1777,15 +1715,37 @@ fn active_provider_icon(s: &App) -> &'static rune::Icon {
     if backend.kind != "acp" && !backend.kind.is_empty() {
         return crate::state::provider_icon(&backend.kind);
     }
-    let Some(instance) = backend.instance.as_deref() else {
+    let Some(instance) = backend.instance.as_deref().filter(|name| !name.is_empty()) else {
         return &icons::BOT;
     };
-    if let Some(rows) = s.provider_rows.as_ref()
-        && let Some(row) = rows.iter().find(|row| row.name == instance)
-    {
-        return crate::state::provider_icon(&row.kind);
+    if let Some(icon) = provider_icon_for_instance(s, instance) {
+        return icon;
     }
-    crate::state::provider_icon(instance)
+    crate::state::instance_provider_icon(instance).unwrap_or(&icons::BOT)
+}
+
+/// ACP names a model's instance by its normalized namespace (`OpenCode Go`
+/// becomes `opencode-go`). Match that against the provider rows first, then
+/// the local profile, then the catalog kinds.
+fn provider_icon_for_instance(s: &App, instance: &str) -> Option<&'static rune::Icon> {
+    use crate::state::{lookup_provider_icon, normalize_instance_name};
+    let wanted = normalize_instance_name(instance);
+    if let Some(rows) = s.provider_rows.as_ref()
+        && let Some(row) = rows
+            .iter()
+            .find(|row| normalize_instance_name(&row.name) == wanted)
+        && let Some(icon) = lookup_provider_icon(&row.kind)
+    {
+        return Some(icon);
+    }
+    let profile = s.cfg.profile();
+    if let Some((name, entry)) = profile.active_instance()
+        && normalize_instance_name(name) == wanted
+        && let Some(icon) = lookup_provider_icon(&entry.provider)
+    {
+        return Some(icon);
+    }
+    None
 }
 
 /// The model name the status bar spells: the catalog's display name when

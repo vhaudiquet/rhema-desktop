@@ -405,11 +405,44 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
 /// The provider mark for a saved instance kind, or a generic bot
 /// glyph for a kind the catalog does not know.
 pub fn provider_icon(kind: &str) -> &'static rune::Icon {
+    lookup_provider_icon(kind).unwrap_or(&crate::icons::BOT)
+}
+
+/// The catalog mark for a provider kind, when the kind is known.
+pub fn lookup_provider_icon(kind: &str) -> Option<&'static rune::Icon> {
     PROVIDER_CATALOG
         .iter()
         .find(|entry| entry.kind == kind)
         .map(|entry| entry.icon)
-        .unwrap_or(&crate::icons::BOT)
+}
+
+/// The spelling ACP model namespaces use for an instance name: lowercased,
+/// with each run of whitespace turned into one dash.
+pub fn normalize_instance_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// The catalog mark for an ACP instance namespace. Exact kinds win; else
+/// the longest catalog kind that prefixes the normalized namespace (so
+/// `opencode-go` resolves to OpenCode Go rather than falling back to bot).
+pub fn instance_provider_icon(namespace: &str) -> Option<&'static rune::Icon> {
+    if let Some(icon) = lookup_provider_icon(namespace) {
+        return Some(icon);
+    }
+    let normalized = normalize_instance_name(namespace);
+    PROVIDER_CATALOG
+        .iter()
+        .filter(|entry| {
+            normalized
+                .strip_prefix(entry.kind)
+                .is_some_and(|rest| rest.starts_with('-'))
+        })
+        .max_by_key(|entry| entry.kind.len())
+        .map(|entry| entry.icon)
 }
 
 /// The access chips: all, then one per access kind.
@@ -596,6 +629,27 @@ mod settings_section_tests {
             provider_icon("unknown-kind"),
             &crate::icons::BOT
         ));
+    }
+
+    #[test]
+    fn instance_namespaces_resolve_to_their_provider_mark() {
+        assert!(std::ptr::eq(
+            instance_provider_icon("opencode-go").unwrap(),
+            &crate::icons::OPENCODE_GO
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("OpenCode Go").unwrap(),
+            &crate::icons::OPENCODE_GO
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("opencode-go-backup").unwrap(),
+            &crate::icons::OPENCODE_GO
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("mistral-vibe-work").unwrap(),
+            &crate::icons::MISTRAL
+        ));
+        assert!(instance_provider_icon("personal").is_none());
     }
 
     #[test]
