@@ -135,41 +135,10 @@ fn main() {
             s.settings.font_picker = true;
         }),
         ("resume", resume_scene),
-        ("session-workspaces", |s: &mut App| {
-            demo_rows(s);
-            let now = now_ms();
-            s.workspace_home = Some("/home/dev".into());
-            s.cfg.workspace = "/home/dev/prjs/rhema-desktop".into();
-            s.sessions = vec![
-                state::SessionRow {
-                    path: "local-active".into(),
-                    title: "Add workspace groups to the session sidebar".into(),
-                    saved_ms: now.saturating_sub(65_000),
-                    active: true,
-                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
-                },
-                state::SessionRow {
-                    path: "remote-rhema".into(),
-                    title: "Keep the remote broker alive across reconnects".into(),
-                    saved_ms: now.saturating_sub(3_600_000),
-                    active: false,
-                    workspace: Some("/home/dev/prjs/rhema".into()),
-                },
-                state::SessionRow {
-                    path: "local-older".into(),
-                    title: "Space titles after the macOS traffic lights".into(),
-                    saved_ms: now.saturating_sub(86_400_000),
-                    active: false,
-                    workspace: Some("/home/dev/prjs/rhema-desktop".into()),
-                },
-                state::SessionRow {
-                    path: "remote-krane".into(),
-                    title: "Trace the duplicate session list rows".into(),
-                    saved_ms: now.saturating_sub(172_800_000),
-                    active: false,
-                    workspace: Some("/home/dev/prjs/krane".into()),
-                },
-            ];
+        ("session-workspaces", session_workspaces_scene),
+        ("workspace-picker", |s: &mut App| {
+            session_workspaces_scene(s);
+            s.workspace_picker.open = true;
         }),
         ("session-concurrency", |s: &mut App| {
             demo_rows(s);
@@ -476,6 +445,7 @@ fn initial_state(
         },
         login: None,
         picker: state::ModelPicker::default(),
+        workspace_picker: state::WorkspacePicker::default(),
         pending: Vec::new(),
         drafts: std::collections::HashMap::new(),
         images: None,
@@ -588,6 +558,44 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
         }
     }
     rows
+}
+
+/// Sidebar sessions spread across three workspaces for the workspace scenes.
+fn session_workspaces_scene(s: &mut App) {
+    demo_rows(s);
+    let now = now_ms();
+    s.workspace_home = Some("/home/dev".into());
+    s.cfg.workspace = "/home/dev/prjs/rhema-desktop".into();
+    s.sessions = vec![
+        state::SessionRow {
+            path: "local-active".into(),
+            title: "Add workspace groups to the session sidebar".into(),
+            saved_ms: now.saturating_sub(65_000),
+            active: true,
+            workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+        },
+        state::SessionRow {
+            path: "remote-rhema".into(),
+            title: "Keep the remote broker alive across reconnects".into(),
+            saved_ms: now.saturating_sub(3_600_000),
+            active: false,
+            workspace: Some("/home/dev/prjs/rhema".into()),
+        },
+        state::SessionRow {
+            path: "local-older".into(),
+            title: "Space titles after the macOS traffic lights".into(),
+            saved_ms: now.saturating_sub(86_400_000),
+            active: false,
+            workspace: Some("/home/dev/prjs/rhema-desktop".into()),
+        },
+        state::SessionRow {
+            path: "remote-krane".into(),
+            title: "Trace the duplicate session list rows".into(),
+            saved_ms: now.saturating_sub(172_800_000),
+            active: false,
+            workspace: Some("/home/dev/prjs/krane".into()),
+        },
+    ];
 }
 
 /// The demo scene: a believable transcript for headless snapshots.

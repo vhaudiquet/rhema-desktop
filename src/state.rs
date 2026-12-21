@@ -424,6 +424,12 @@ pub struct ModelPicker {
     pub filter: rune::TextEdit,
 }
 
+/// The project switcher popover's state.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspacePicker {
+    pub open: bool,
+}
+
 /// The whole window state. Shared fields are reached through `Deref`;
 /// chrome and edit controls remain local to this window.
 pub struct App {
@@ -439,6 +445,7 @@ pub struct App {
     /// The background provider sign-in, when one is running or failed.
     pub login: Option<ProviderLogin>,
     pub picker: ModelPicker,
+    pub workspace_picker: WorkspacePicker,
     pub window_title: Option<String>,
     pub focused_once: bool,
     pub test_prompt: Option<String>,
@@ -487,6 +494,49 @@ impl App {
             self.prefs.collapsed_workspaces.push(key.to_owned());
         }
         crate::save_ui_prefs(self);
+    }
+
+    /// Unfolds one workspace's group and records the choice.
+    pub fn expand_workspace(&mut self, key: &str) {
+        if let Some(index) = self
+            .prefs
+            .collapsed_workspaces
+            .iter()
+            .position(|entry| entry == key)
+        {
+            self.prefs.collapsed_workspaces.remove(index);
+            crate::save_ui_prefs(self);
+        }
+    }
+
+    /// Switches to another project: opens an already-open session there,
+    /// resumes its newest saved session, or leaves the transcript alone
+    /// when the project has no sessions yet. The target group unfolds so
+    /// its sessions show in the sidebar.
+    pub fn open_workspace(&mut self, workspace: &std::path::Path) {
+        self.expand_workspace(&workspace.to_string_lossy());
+        if self.cfg.workspace == workspace {
+            return;
+        }
+        let rows = self.sidebar_sessions();
+        let open = rows.iter().find(|row| {
+            row.workspace.as_deref() == Some(workspace)
+                && self.is_session_open(&row.path.to_string_lossy())
+        });
+        let Some(row) = open.or_else(|| {
+            rows.iter()
+                .find(|row| row.workspace.as_deref() == Some(workspace))
+        }) else {
+            return;
+        };
+        let path = row.path.clone();
+        let key = path.to_string_lossy().into_owned();
+        if self.multi_session && self.is_session_open(&key) {
+            crate::switch_to_open_session(self, &key);
+        } else if !self.loading_session {
+            self.loading_session = true;
+            let _ = self.cmds.send(Cmd::Resume(path));
+        }
     }
 }
 

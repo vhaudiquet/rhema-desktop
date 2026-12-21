@@ -30,7 +30,9 @@ rendered) instead of a terminal grid.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar groups
-  every saved session under its workspace; click to resume.
+  every saved session under its workspace; click to resume, collapse a
+  workspace heading to fold its sessions, or open the project menu in
+  the title bar to jump to another workspace.
 - **Providers** come from the active environment's shared config
   (`~/.config/rhema/config.yaml` on that machine) and its encrypted
   secret store. The "+" button in the settings sheet opens a dialog

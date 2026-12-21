@@ -63,6 +63,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
+    workspace_popover(s, &t, &k, &mut overlays);
     root(shell, overlays)
 }
 
@@ -144,33 +145,37 @@ fn theme_of(s: &App) -> Theme {
 fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
     let folder = folder_label(&prefix, &parents, &folder);
-    let workspace_title = match s.active_environment() {
-        Some(environment) => row()
-            .key("workspace-title")
-            .max_w(420.0)
-            .gap(space::S2)
-            .center_y()
-            .child(
-                icon(
-                    icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
-                    14.0,
-                )
-                .color(t.text2),
-            )
-            .child(
-                text(format!("{} · {}", environment.name, folder))
-                    .font(mono_ui())
-                    .color(t.text2)
-                    .min_w(0.0)
-                    .truncate(),
-            ),
-        None => text(folder)
-            .key("workspace-title")
-            .font(mono_ui())
-            .color(t.text2)
-            .truncate()
-            .max_w(420.0),
+    let environment = s.active_environment();
+    let title = match environment {
+        Some(environment) => format!("{} · {folder}", environment.name),
+        None => folder,
     };
+    let title_icon = environment
+        .map(|environment| icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE));
+    let workspace_title = row()
+        .key("workspace-title")
+        .role("button")
+        .label(format!("Switch project ({title})"))
+        .max_w(420.0)
+        .h(28.0)
+        .px(space::S2)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(|s: &mut App| {
+            s.workspace_picker.open = !s.workspace_picker.open;
+        })
+        .children(title_icon.map(|glyph| icon(glyph, 14.0).color(t.text2)))
+        .child(
+            text(title)
+                .font(mono_ui())
+                .color(t.text2)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text3));
 
     let mut sidebar_controls = row()
         .key("titlebar-sidebar")
@@ -382,6 +387,124 @@ fn workspace_key(workspace: Option<&std::path::Path>) -> String {
         Some(workspace) => workspace.to_string_lossy().into_owned(),
         None => String::new(),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceOption {
+    workspace: std::path::PathBuf,
+    label: String,
+    sessions: usize,
+}
+
+/// Every project offered by the title-bar switcher. The current project
+/// leads, then the workspaces with their newest sessions first. Sessions
+/// without a saved workspace stay in the sidebar's ungrouped bucket.
+fn workspace_options(
+    sessions: &[crate::state::SessionRow],
+    current: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> Vec<WorkspaceOption> {
+    let mut options: Vec<WorkspaceOption> = workspace_groups(sessions)
+        .into_iter()
+        .filter_map(|group| {
+            let workspace = group.workspace?;
+            Some(WorkspaceOption {
+                label: workspace_label(Some(&workspace), home),
+                sessions: group.sessions.len(),
+                workspace,
+            })
+        })
+        .collect();
+    if !options.iter().any(|option| option.workspace == current) {
+        options.push(WorkspaceOption {
+            workspace: current.to_path_buf(),
+            label: workspace_label(Some(current), home),
+            sessions: 0,
+        });
+    }
+    if let Some(index) = options
+        .iter()
+        .position(|option| option.workspace == current)
+    {
+        let leading = options.remove(index);
+        options.insert(0, leading);
+    }
+    options
+}
+
+fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+    if !s.workspace_picker.open {
+        return;
+    }
+    let sessions = s.sidebar_sessions();
+    let rows: Vec<El> = workspace_options(&sessions, &s.cfg.workspace, s.workspace_home.as_deref())
+        .into_iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let current = option.workspace == s.cfg.workspace;
+            let workspace = option.workspace.clone();
+            let count = match option.sessions {
+                0 => "no sessions".to_owned(),
+                1 => "1 session".to_owned(),
+                n => format!("{n} sessions"),
+            };
+            row()
+                .key(format!("workspace-option-{index}"))
+                .role("button")
+                .label(format!("Open project {}", option.label))
+                .w_full()
+                .px(space::S3)
+                .py(7.0)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if current {
+                    t.accent.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.elevated)
+                .on_press(move |s: &mut App| {
+                    s.workspace_picker.open = false;
+                    s.open_workspace(&workspace);
+                })
+                .child(
+                    icon(
+                        if current {
+                            &icons::FOLDER_OPEN
+                        } else {
+                            &icons::FOLDER
+                        },
+                        14.0,
+                    )
+                    .color(if current { t.accent_text } else { t.text3 }),
+                )
+                .child(
+                    text(option.label)
+                        .font(type_::LABEL)
+                        .color(if current { t.accent_text } else { t.text })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(text(count).font(mono_ui()).color(t.text3))
+        })
+        .collect();
+    rune_kit::Popover::new("workspace-picker")
+        .anchor_key("workspace-title")
+        .open(true)
+        .width(340.0)
+        .title("Projects")
+        .on_close(|s: &mut App| s.workspace_picker.open = false)
+        .child(
+            col()
+                .w_full()
+                .max_h(360.0)
+                .scroll(ScrollSpec::default())
+                .gap(2.0)
+                .children(rows),
+        )
+        .build(k, layer);
 }
 
 fn workspace_header(
@@ -1758,5 +1881,53 @@ mod tests {
             "prjs/b/rhema"
         );
         assert_eq!(workspace_label(None, Some(home)), "Other workspaces");
+    }
+
+    #[test]
+    fn project_options_lead_with_the_current_workspace() {
+        let home = std::path::Path::new("/home/u");
+        let session = |workspace: Option<&str>, saved_ms: u64| crate::state::SessionRow {
+            path: std::path::PathBuf::from(format!("session-{saved_ms}")),
+            title: format!("Session {saved_ms}"),
+            saved_ms,
+            active: false,
+            workspace: workspace.map(std::path::PathBuf::from),
+        };
+        let sessions = vec![
+            session(Some("/home/u/prjs/rhema-desktop"), 300),
+            session(Some("/home/u/prjs/rhema"), 200),
+            session(Some("/home/u/prjs/rhema-desktop"), 100),
+            session(None, 50),
+        ];
+        let options = workspace_options(
+            &sessions,
+            std::path::Path::new("/home/u/prjs/rhema"),
+            Some(home),
+        );
+        let listed: Vec<(&std::path::Path, usize)> = options
+            .iter()
+            .map(|option| (option.workspace.as_path(), option.sessions))
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                (std::path::Path::new("/home/u/prjs/rhema"), 1),
+                (std::path::Path::new("/home/u/prjs/rhema-desktop"), 2),
+            ]
+        );
+        assert_eq!(options[0].label, "prjs/rhema");
+        assert_eq!(options[1].label, "prjs/rhema-desktop");
+
+        let unsaved = workspace_options(
+            &sessions,
+            std::path::Path::new("/home/u/prjs/krane"),
+            Some(home),
+        );
+        assert_eq!(
+            unsaved[0].workspace,
+            std::path::Path::new("/home/u/prjs/krane")
+        );
+        assert_eq!(unsaved[0].sessions, 0);
+        assert_eq!(unsaved[0].label, "prjs/krane");
     }
 }
