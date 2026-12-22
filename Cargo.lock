@@ -4521,6 +4521,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "async-trait",
  "base64 0.22.1",
  "rand",
  "rhema-bash",
@@ -4531,6 +4532,7 @@ dependencies = [
  "rhema-host-agent",
  "rhema-provider",
  "rhema-provider-anthropic",
+ "rhema-provider-chatgpt",
  "rhema-provider-copilot",
  "rhema-provider-mistral",
  "rhema-provider-openai-compatible",

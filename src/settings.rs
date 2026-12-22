@@ -2636,7 +2636,7 @@ fn model_provider_rail(s: &App, t: &Theme, k: &Kit, rows: &[crate::state::ModelR
         .shrink()
         .radius(radius::MD)
         .hover(t.sunken)
-        .on_press(|s: &mut App| s.picker.favorites_only = !s.picker.favorites_only)
+        .on_press(|s: &mut App| s.picker.toggle_favorites())
         .child(
             icon(
                 if favorites_only {
@@ -2681,10 +2681,7 @@ fn model_provider_rail(s: &App, t: &Theme, k: &Kit, rows: &[crate::state::ModelR
             .shrink()
             .radius(radius::MD)
             .hover(t.sunken)
-            .on_press(move |s: &mut App| {
-                let same = s.picker.provider.as_deref() == Some(instance.as_str());
-                s.picker.provider = if same { None } else { Some(instance.clone()) };
-            })
+            .on_press(move |s: &mut App| s.picker.toggle_provider(&instance))
             .child(icon(glyph, 20.0).color(if active { t.text } else { t.text2 }));
         if active {
             button = button.fill(t.sunken);
@@ -2704,11 +2701,16 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     let favorites_only = s.picker.favorites_only;
     let (rail, rows, empty): (Option<El>, Vec<El>, &'static str) = match &s.catalog {
         CatalogState::Ready(rows) => {
-            let provider = s
-                .picker
-                .provider
-                .as_deref()
-                .filter(|wanted| rows.iter().any(|model| model.instance == *wanted));
+            // Favorites are one list across every provider; a stale provider
+            // narrowing must never hide a starred model.
+            let provider = (!favorites_only)
+                .then(|| {
+                    s.picker
+                        .provider
+                        .as_deref()
+                        .filter(|wanted| rows.iter().any(|model| model.instance == *wanted))
+                })
+                .flatten();
             let mut visible: Vec<(usize, &crate::state::ModelRow)> =
                 models_in_favorite_order(s, rows)
                     .into_iter()
@@ -2726,7 +2728,11 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                     .take(60)
                     .collect();
             let empty = if visible.is_empty() && favorites_only {
-                "no favorites match. Star a model to pin it here."
+                if s.prefs.favorite_models.is_empty() {
+                    "no favorites yet. Star a model to pin it here."
+                } else {
+                    "no favorites match the filter."
+                }
             } else if visible.is_empty() {
                 "no models match the filter"
             } else {

@@ -1746,12 +1746,14 @@ fn status_model(s: &App, t: &Theme) -> El {
         .press(t.border)
         .on_press(|s: &mut App| {
             if s.backend.is_some() {
-                s.picker.open = !s.picker.open;
-                if s.picker.open
-                    && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
-                {
-                    s.catalog = CatalogState::Fetching;
-                    s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
+                if s.picker.open {
+                    s.picker.open = false;
+                } else {
+                    s.picker.open_favorites();
+                    if matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_)) {
+                        s.catalog = CatalogState::Fetching;
+                        s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
+                    }
                 }
             } else {
                 s.settings_open = true;

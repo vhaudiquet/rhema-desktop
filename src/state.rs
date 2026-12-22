@@ -448,7 +448,7 @@ pub const ACCESS_CHIPS: &[(&str, usize)] =
     &[("All", 0), ("Subscription", 1), ("API", 2), ("Local", 3)];
 
 /// The model picker popover's state.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ModelPicker {
     pub open: bool,
     /// The filter field, read fresh each frame so typing narrows the
@@ -457,8 +457,50 @@ pub struct ModelPicker {
     /// The provider namespace the left rail narrows to, or every provider
     /// when unset.
     pub provider: Option<String>,
-    /// Whether the rail's star shows only favorited models.
+    /// Whether the rail's star shows only favorited models, across every
+    /// provider. The picker opens on favorites.
     pub favorites_only: bool,
+}
+
+impl Default for ModelPicker {
+    fn default() -> Self {
+        Self {
+            open: false,
+            filter: rune::TextEdit::default(),
+            provider: None,
+            favorites_only: true,
+        }
+    }
+}
+
+impl ModelPicker {
+    /// Opens the picker on favorites, with no provider or search narrowing it.
+    pub fn open_favorites(&mut self) {
+        self.open = true;
+        self.provider = None;
+        self.favorites_only = true;
+        self.filter.replace_text("");
+    }
+
+    /// Switches the rail between favorites (across every provider) and every
+    /// model. Turning favorites on clears any provider narrowing.
+    pub fn toggle_favorites(&mut self) {
+        self.favorites_only = !self.favorites_only;
+        if self.favorites_only {
+            self.provider = None;
+        }
+    }
+
+    /// Switches the rail to one provider, leaving favorites mode.
+    pub fn toggle_provider(&mut self, instance: &str) {
+        self.favorites_only = false;
+        let same = self.provider.as_deref() == Some(instance);
+        self.provider = if same {
+            None
+        } else {
+            Some(instance.to_owned())
+        };
+    }
 }
 
 /// The project switcher popover's state.
@@ -615,6 +657,49 @@ impl App {
             self.loading_session = true;
             let _ = self.cmds.send(Cmd::Resume(path));
         }
+    }
+}
+
+#[cfg(test)]
+mod model_picker_tests {
+    use super::*;
+
+    #[test]
+    fn the_picker_opens_on_favorites_across_all_providers() {
+        let mut picker = ModelPicker::default();
+        assert!(picker.favorites_only);
+        picker.provider = Some("chatgpt".to_owned());
+        picker.filter.replace_text("gpt");
+        picker.open_favorites();
+        assert!(picker.open);
+        assert!(picker.favorites_only);
+        assert_eq!(picker.provider, None);
+        assert!(picker.filter.text.is_empty());
+    }
+
+    #[test]
+    fn rail_choices_are_mutually_exclusive() {
+        let mut picker = ModelPicker::default();
+        picker.provider = Some("chatgpt".to_owned());
+        picker.toggle_favorites();
+        assert!(!picker.favorites_only);
+        assert_eq!(picker.provider.as_deref(), Some("chatgpt"));
+
+        picker.toggle_favorites();
+        assert!(picker.favorites_only);
+        assert_eq!(picker.provider, None);
+
+        picker.toggle_provider("chatgpt");
+        assert!(!picker.favorites_only);
+        assert_eq!(picker.provider.as_deref(), Some("chatgpt"));
+
+        picker.toggle_provider("chatgpt");
+        assert_eq!(picker.provider, None);
+
+        picker.toggle_provider("opencode-go");
+        picker.toggle_favorites();
+        assert!(picker.favorites_only);
+        assert_eq!(picker.provider, None);
     }
 }
 

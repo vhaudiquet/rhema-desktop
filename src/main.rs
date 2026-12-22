@@ -638,54 +638,82 @@ fn remote_settings_scene(s: &mut App) {
     );
 }
 
-/// Two starred picks in the picker and remote-models fixtures.
+/// Three starred picks across three providers, for the picker and
+/// remote-models fixtures.
 fn demo_favorites() -> Vec<String> {
     vec![
-        "zai/glm-5.3".to_owned(),
-        "opencode/deepseek-v4.1-flash".to_owned(),
+        "glm-coding-plan/glm-5.3".to_owned(),
+        "opencode-go/deepseek-v4.1-flash".to_owned(),
+        "chatgpt/gpt-5.6".to_owned(),
     ]
 }
 
-/// A catalog over two instances, for the picker scene's snapshot.
+/// A catalog over four instances, for the picker scene's snapshot.
 fn fake_catalog() -> Vec<crate::state::ModelRow> {
-    let card = |id: &str, name: &str, limit: u64, price: (f64, f64)| rhema_provider::ModelCard {
-        id: id.into(),
-        display_name: name.into(),
-        description: String::new(),
-        input_token_limit: Some(limit),
-        output_token_limit: Some(8192),
-        supports_vision: Some(true),
-        supports_chat: true,
-        pricing: Some(rhema_provider::Pricing {
-            input_per_mtok: price.0,
-            output_per_mtok: price.1,
-            cached_input_per_mtok: None,
-        }),
-        family: None,
-        release_date: None,
-        reasoning_levels: Vec::new(),
+    let card = |id: &str,
+                name: &str,
+                limit: u64,
+                price: Option<(f64, f64)>|
+     -> rhema_provider::ModelCard {
+        rhema_provider::ModelCard {
+            id: id.into(),
+            display_name: name.into(),
+            description: String::new(),
+            input_token_limit: Some(limit),
+            output_token_limit: Some(8192),
+            supports_vision: Some(true),
+            supports_chat: true,
+            pricing: price.map(
+                |(input_per_mtok, output_per_mtok)| rhema_provider::Pricing {
+                    input_per_mtok,
+                    output_per_mtok,
+                    cached_input_per_mtok: None,
+                },
+            ),
+            family: None,
+            release_date: None,
+            reasoning_levels: Vec::new(),
+        }
     };
     let mut rows = Vec::new();
     for (instance, picks) in [
         (
-            "zai",
+            "glm-coding-plan",
             [
-                ("glm-5.3-flash", "GLM 5.3 Flash", 204_000, (0.15, 0.60)),
-                ("glm-5.3", "GLM 5.3", 204_000, (0.80, 2.40)),
-                ("glm-4.9-air", "GLM 4.9 Air", 132_000, (0.20, 0.90)),
+                (
+                    "glm-5.3-flash",
+                    "GLM 5.3 Flash",
+                    204_000,
+                    Some((0.15, 0.60)),
+                ),
+                ("glm-5.3", "GLM 5.3", 204_000, Some((0.80, 2.40))),
+                ("glm-4.9-air", "GLM 4.9 Air", 132_000, Some((0.20, 0.90))),
             ],
         ),
         (
-            "opencode",
+            "opencode-go",
             [
                 (
                     "deepseek-v4.1-flash",
                     "DeepSeek V4.1 Flash",
                     168_000,
-                    (0.28, 0.42),
+                    Some((0.28, 0.42)),
                 ),
-                ("deepseek-v4.1", "DeepSeek V4.1", 168_000, (0.55, 2.19)),
-                ("kimi-k3", "Kimi K3", 262_000, (0.60, 2.50)),
+                (
+                    "deepseek-v4.1",
+                    "DeepSeek V4.1",
+                    168_000,
+                    Some((0.55, 2.19)),
+                ),
+                ("kimi-k3", "Kimi K3", 262_000, Some((0.60, 2.50))),
+            ],
+        ),
+        (
+            "chatgpt",
+            [
+                ("gpt-5.6", "GPT-5.6", 400_000, None),
+                ("gpt-5.1-codex", "GPT-5.1 Codex", 400_000, None),
+                ("gpt-5.1", "GPT-5.1", 400_000, None),
             ],
         ),
     ] {
@@ -693,7 +721,7 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
             rows.push(crate::state::ModelRow {
                 card: card(id, name, limit, price),
                 instance: instance.into(),
-                selected: id == "glm-5.3-flash" && instance == "zai",
+                selected: id == "glm-5.3-flash" && instance == "glm-coding-plan",
             });
         }
     }

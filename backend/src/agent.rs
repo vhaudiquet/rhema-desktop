@@ -35,8 +35,6 @@ use rhema_core::{Event, ModelProvider, Session};
 use rhema_host_agent::{AllowAll, HostAgent};
 #[cfg(feature = "embedded")]
 use rhema_provider::Pricing;
-#[cfg(feature = "embedded")]
-use rhema_provider_registry as registry;
 
 /// The worker thread's whole state.
 pub struct Worker {
@@ -1632,10 +1630,14 @@ impl Worker {
         let profile = self.cfg.profile();
         let kind = config::profile_can_serve(&profile, Some(self.secrets().as_ref()))
             .context("no provider with usable credentials; open Settings → Providers")?;
-        let key = profile.api_key(&kind, Some(self.secrets().as_ref()));
+        let secrets = self.secrets();
+        let key = profile.api_key(&kind, Some(secrets.as_ref()));
         let llama_url = profile.llama_cpp_url();
-        let (base_url, api, upstream) = match profile.instance_for_provider(&kind) {
-            Some((_, instance)) => (
+        let active_instance = profile
+            .instance_for_provider(&kind)
+            .map(|(_, instance)| instance);
+        let (base_url, api, upstream) = match active_instance {
+            Some(instance) => (
                 profile.instance_url(instance),
                 instance.api.as_ref().map(|api| api.as_str()),
                 instance
@@ -1650,13 +1652,15 @@ impl Worker {
             ThinkingEffort::Default => ThinkingEffort::Medium,
             other => other,
         };
-        let built = registry::build(
+        let built = crate::chatgpt::build(
             &kind,
             key.as_deref(),
             Some(&llama_url),
             base_url.as_deref(),
             api,
             upstream.as_ref(),
+            active_instance,
+            Some(secrets),
         )
         .context("cannot build the provider")?;
         self.provider = Some(Arc::new(rhema_provider::Retrying::new(built.provider)));
@@ -1851,13 +1855,15 @@ impl Worker {
                 .upstream
                 .as_ref()
                 .and_then(|up| up.provider_object());
-            let built = registry::build(
+            let built = crate::chatgpt::build(
                 &instance.provider,
                 key.as_deref(),
                 Some(&llama_url),
                 instance.base_url.as_deref(),
                 instance.api.as_ref().map(|api| api.as_str()),
                 upstream.as_ref(),
+                Some(instance),
+                Some(Arc::clone(&secrets)),
             );
             let listing = match built {
                 Ok(built) => built.listing,
