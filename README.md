@@ -58,7 +58,10 @@ rendered) instead of a terminal grid.
   every saved session under its workspace; click to resume, right-click
   one to rename it, collapse a workspace heading to fold its sessions,
   or open the project menu in the title bar to jump to another
-  workspace. Each workspace shows sessions saved in the last day; when
+  workspace. The environment switcher sits beside it, and when the
+  active session has a title (a custom name or a title the local model
+  generated) the title bar shows it after the project. Each workspace
+  shows sessions saved in the last day; when
   all its sessions are older, it shows the day of its newest session,
   and a toggle reveals the rest. Custom names save in the desktop
   preferences.
@@ -168,9 +171,11 @@ under workspace headings. Resume sends the session's directory back to ACP.
 After a resume, a new conversation starts in the same workspace. Before the
 first resume, it starts in the remote home.
 
-Environments is the first settings section. Providers and Models follow the
-selected environment. Provider edits run through that environment's broker;
-an older broker keeps the Providers page read-only until it is updated.
+Environments is the first settings section. The title bar also lists This
+machine and every saved environment behind the environment switcher.
+Providers and Models follow the selected environment. Provider edits run
+through that environment's broker; an older broker keeps the Providers
+page read-only until it is updated.
 
 Build the server binary without the desktop or Rune:
 

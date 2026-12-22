@@ -69,6 +69,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
     effort_popover(s, &t, &k, &mut overlays);
+    environment_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
     image_preview(s, cx, &k, &mut overlays);
     crate::commands::palette(s, &t, &k, &mut overlays);
@@ -249,16 +250,43 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
     let folder = folder_label(&prefix, &parents, &folder);
     let environment = s.active_environment();
-    let title = match environment {
-        Some(environment) => format!("{} · {folder}", environment.name),
-        None => folder,
+    let (environment_icon, environment_name) = match environment {
+        Some(environment) => (
+            icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
+            environment.name.clone(),
+        ),
+        None => (&icons::LAPTOP, "This machine".to_owned()),
     };
-    let title_icon = environment
-        .map(|environment| icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE));
+    let environment_title = row()
+        .key("environment-title")
+        .role("button")
+        .label(format!("Switch environment ({environment_name})"))
+        .max_w(220.0)
+        .h(28.0)
+        .px(space::S2)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(|s: &mut App| {
+            s.workspace_picker.open = false;
+            s.environment_picker = !s.environment_picker;
+        })
+        .child(icon(environment_icon, 14.0).color(t.text2))
+        .child(
+            text(environment_name)
+                .font(mono_ui())
+                .color(t.text2)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(t.text3));
+
     let workspace_title = row()
         .key("workspace-title")
         .role("button")
-        .label(format!("Switch project ({title})"))
+        .label(format!("Switch project ({folder})"))
         .max_w(420.0)
         .h(28.0)
         .px(space::S2)
@@ -268,11 +296,11 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .hover(t.elevated)
         .press(t.border)
         .on_press(|s: &mut App| {
+            s.environment_picker = false;
             s.workspace_picker.open = !s.workspace_picker.open;
         })
-        .children(title_icon.map(|glyph| icon(glyph, 14.0).color(t.text2)))
         .child(
-            text(title)
+            text(folder)
                 .font(mono_ui())
                 .color(t.text2)
                 .min_w(0.0)
@@ -314,7 +342,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         },
     ));
 
-    row()
+    let mut bar = row()
         .key("titlebar")
         .w_full()
         .h(TITLEBAR_H)
@@ -323,18 +351,31 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
         .center_y()
         .window_drag()
         .child(sidebar_controls)
-        .child(workspace_title)
-        .child(spacer())
-        .child(title_button(
-            s,
-            "tb-settings",
-            "Settings (Ctrl+,)",
-            &icons::SETTINGS,
-            t,
-            |s: &mut App| {
-                s.settings_open = true;
-            },
-        ))
+        .child(environment_title)
+        .child(workspace_title);
+    if let Some(title) = active_session_title(s) {
+        bar = bar.child(
+            text(title)
+                .key("titlebar-session-title")
+                .font(mono_ui())
+                .color(t.text3)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    } else {
+        bar = bar.child(spacer());
+    }
+    bar.child(title_button(
+        s,
+        "tb-settings",
+        "Settings (Ctrl+,)",
+        &icons::SETTINGS,
+        t,
+        |s: &mut App| {
+            s.settings_open = true;
+        },
+    ))
 }
 
 fn title_button(
@@ -585,6 +626,197 @@ pub(crate) fn workspace_options(
         options.insert(0, leading);
     }
     options
+}
+
+fn environment_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+    if !s.environment_picker {
+        return;
+    }
+    let active = s.prefs.active_environment.as_deref();
+    let mut rows: Vec<El> = Vec::new();
+    let local_selected = active.is_none();
+    rows.push(
+        row()
+            .key("environment-option-local")
+            .role("button")
+            .label("Switch to This machine")
+            .checked(local_selected)
+            .w_full()
+            .px(space::S3)
+            .py(7.0)
+            .gap(space::S2)
+            .center_y()
+            .radius(radius::SM)
+            .fill(if local_selected {
+                t.accent.alpha(0.10)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.elevated)
+            .on_press(|s: &mut App| {
+                let same = s.prefs.active_environment.is_none();
+                s.environment_picker = false;
+                if !same || s.backend.is_none() {
+                    crate::settings::select_environment(s, None);
+                }
+            })
+            .child(icon(&icons::LAPTOP, 14.0).color(if local_selected {
+                t.accent_text
+            } else {
+                t.text3
+            }))
+            .child(
+                text("This machine")
+                    .font(type_::LABEL)
+                    .color(if local_selected {
+                        t.accent_text
+                    } else {
+                        t.text
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(text("local").font(mono_ui()).color(t.text3)),
+    );
+    for (index, environment) in s.prefs.environments.iter().enumerate() {
+        let current = active == Some(environment.name.as_str());
+        let target = Some(environment.name.clone());
+        let glyph = icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE);
+        rows.push(
+            row()
+                .key(format!("environment-option-{index}"))
+                .role("button")
+                .label(format!("Switch to {}", environment.name))
+                .checked(current)
+                .w_full()
+                .px(space::S3)
+                .py(7.0)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if current {
+                    t.accent.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.elevated)
+                .on_press(move |s: &mut App| {
+                    let same = s.prefs.active_environment == target;
+                    s.environment_picker = false;
+                    if !same || s.backend.is_none() {
+                        crate::settings::select_environment(s, target.clone());
+                    }
+                })
+                .child(icon(glyph, 14.0).color(if current { t.accent_text } else { t.text3 }))
+                .child(
+                    text(environment.name.clone())
+                        .font(type_::LABEL)
+                        .color(if current { t.accent_text } else { t.text })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(environment.host.clone())
+                        .font(mono_ui())
+                        .color(t.text3)
+                        .truncate()
+                        .max_w(140.0),
+                ),
+        );
+    }
+    rune_kit::Popover::new("environment-picker")
+        .anchor_key("environment-title")
+        .open(true)
+        .width(300.0)
+        .title("Environments")
+        .on_close(|s: &mut App| s.environment_picker = false)
+        .child(
+            col()
+                .w_full()
+                .max_h(360.0)
+                .scroll(ScrollSpec::default())
+                .gap(2.0)
+                .children(rows),
+        )
+        .build(k, layer);
+}
+
+/// The active session's title for the title bar: its custom name, or the
+/// title the agent reported. Placeholder rows and the raw opening prompt
+/// carry no title of their own.
+fn active_session_title(s: &App) -> Option<String> {
+    let sessions = s.sidebar_sessions();
+    let opening = opening_prompt_title(&s.active.rows);
+    titlebar_session_title(
+        &sessions,
+        s.active_session.as_deref(),
+        &s.prefs.session_titles,
+        s.active.title.as_deref(),
+        opening.as_deref(),
+    )
+}
+
+fn titlebar_session_title(
+    sessions: &[crate::state::SessionRow],
+    active_key: Option<&str>,
+    custom: &std::collections::BTreeMap<String, String>,
+    active_title: Option<&str>,
+    opening_prompt: Option<&str>,
+) -> Option<String> {
+    let row = active_key
+        .and_then(|key| {
+            sessions
+                .iter()
+                .find(|row| row.path.to_string_lossy() == key)
+        })
+        .or_else(|| sessions.iter().find(|row| row.active));
+    let row_key = row.map(|row| row.path.to_string_lossy().into_owned());
+    let key = active_key.or(row_key.as_deref());
+    if let Some(custom) = key
+        .and_then(|key| custom.get(key))
+        .map(|title| one_line(title))
+        .filter(|title| !title.is_empty())
+    {
+        return Some(custom);
+    }
+    let reported = row
+        .map(|row| one_line(&row.title))
+        .or_else(|| active_title.map(one_line));
+    reported.filter(|title| {
+        !is_untitled_session(title) && !title_is_opening_prompt(title, opening_prompt)
+    })
+}
+
+fn is_untitled_session(title: &str) -> bool {
+    title.is_empty() || title == "New session" || title == "Saved session"
+}
+
+/// The first user prompt's first non-empty line: the fallback title a
+/// session shows when title generation is off.
+fn opening_prompt_title(rows: &[Row]) -> Option<String> {
+    let Row::User { text, .. } = rows.iter().find(|row| matches!(row, Row::User { .. }))? else {
+        return None;
+    };
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(one_line(line))
+}
+
+/// Whether `title` is just the opening prompt clipped to the agent's or
+/// the file scanner's title width.
+fn title_is_opening_prompt(title: &str, opening_prompt: Option<&str>) -> bool {
+    let Some(opening) = opening_prompt.map(one_line) else {
+        return false;
+    };
+    if opening == title {
+        return true;
+    }
+    let chars: Vec<char> = opening.chars().collect();
+    if chars.len() > 77 && title == format!("{}...", chars[..77].iter().collect::<String>()) {
+        return true;
+    }
+    chars.len() > 400 && title == chars[..400].iter().collect::<String>()
 }
 
 fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
@@ -2715,6 +2947,99 @@ mod tests {
         );
         assert_eq!(unsaved[0].sessions, 0);
         assert_eq!(unsaved[0].label, "prjs/krane");
+    }
+
+    #[test]
+    fn the_title_bar_shows_a_custom_or_reported_session_title() {
+        use std::collections::BTreeMap;
+
+        let session = |id: &str, title: &str, active: bool| crate::state::SessionRow {
+            path: std::path::PathBuf::from(id),
+            title: title.to_owned(),
+            saved_ms: 0,
+            active,
+            workspace: None,
+        };
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "New session", true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "Saved session", true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "Fix the retry ladder", true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                None
+            )
+            .as_deref(),
+            Some("Fix the retry ladder")
+        );
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "Fix the retry ladder", true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                Some("Fix the retry ladder")
+            ),
+            None
+        );
+        let long_prompt = "x".repeat(90);
+        let clipped_title = format!("{}...", "x".repeat(77));
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", &clipped_title, true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                Some(&long_prompt)
+            ),
+            None
+        );
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "Fix the retry ladder", true)],
+                Some("a"),
+                &BTreeMap::new(),
+                None,
+                Some(&long_prompt)
+            )
+            .as_deref(),
+            Some("Fix the retry ladder")
+        );
+        let custom = BTreeMap::from([("a".to_owned(), "  Renamed\n session  ".to_owned())]);
+        assert_eq!(
+            titlebar_session_title(
+                &[session("a", "New session", true)],
+                Some("a"),
+                &custom,
+                None,
+                Some("Fix the retry ladder, and also look at the flaky CI tests")
+            )
+            .as_deref(),
+            Some("Renamed session")
+        );
+        assert_eq!(
+            titlebar_session_title(&[], Some("a"), &custom, Some("New session"), None).as_deref(),
+            Some("Renamed session")
+        );
     }
 
     #[test]

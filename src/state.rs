@@ -616,6 +616,8 @@ pub struct App {
     /// Whether the status bar's thinking-effort dropdown is open.
     pub effort_picker: bool,
     pub workspace_picker: WorkspacePicker,
+    /// Whether the title bar's environment dropdown is open.
+    pub environment_picker: bool,
     pub palette: CommandPalette,
     pub window_title: Option<String>,
     pub focused_once: bool,

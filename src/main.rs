@@ -142,6 +142,27 @@ fn main() {
             session_workspaces_scene(s);
             s.workspace_picker.open = true;
         }),
+        ("environment-picker", |s: &mut App| {
+            remote_settings_scene(s);
+            let now = now_ms();
+            s.active_session = Some("local-active".into());
+            s.multi_session = true;
+            s.active.title = Some("Add workspace groups to the session sidebar".into());
+            s.sessions = vec![state::SessionRow {
+                path: "local-active".into(),
+                title: "Add workspace groups to the session sidebar".into(),
+                saved_ms: now.saturating_sub(65_000),
+                active: true,
+                workspace: Some("/home/dev/prjs/rhema".into()),
+            }];
+            s.prefs.environments.push(crate::remote::RemoteEnvironment {
+                name: "box".into(),
+                icon: "laptop".into(),
+                host: "box@example.com".into(),
+                ..crate::remote::RemoteEnvironment::empty()
+            });
+            s.environment_picker = true;
+        }),
         ("session-concurrency", |s: &mut App| {
             demo_rows(s);
             let now = now_ms();
@@ -656,6 +677,7 @@ fn initial_state(
         picker: state::ModelPicker::default(),
         effort_picker: false,
         workspace_picker: state::WorkspacePicker::default(),
+        environment_picker: false,
         palette: state::CommandPalette::default(),
         pending: Vec::new(),
         drafts,
@@ -1352,6 +1374,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 s.picker.open = false;
                 s.effort_picker = false;
                 s.workspace_picker.open = false;
+                s.environment_picker = false;
                 s.session_menu = None;
             }
             true

@@ -1450,7 +1450,7 @@ fn environment_row(
         .child(actions)
 }
 
-fn select_environment(s: &mut App, target: Option<String>) {
+pub(crate) fn select_environment(s: &mut App, target: Option<String>) {
     if s.environment_connecting {
         return;
     }
