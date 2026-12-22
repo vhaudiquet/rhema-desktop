@@ -243,6 +243,11 @@ fn profiles_pane(s: &App, t: &Theme, k: &Kit) -> El {
 }
 
 fn profile_provider_label(kind: &str) -> String {
+    // SubQ has one catalog row per access route, so the generic
+    // provider name stays plain outside the add dialog.
+    if kind == "subq" {
+        return "SubQ".to_owned();
+    }
     crate::state::lookup_provider_entry(kind)
         .map(|entry| entry.label.to_owned())
         .unwrap_or_else(|| kind.to_owned())
@@ -1875,10 +1880,15 @@ fn model_provider_label(entry: Option<&'static ProviderEntry>, instance: &str) -
         || normalized
             .strip_prefix(entry.kind)
             .is_some_and(|rest| rest.starts_with('-'));
-    if canonical {
-        entry.label.to_owned()
+    let label = if entry.kind == "subq" {
+        "SubQ"
     } else {
-        format!("{} · {instance}", entry.label)
+        entry.label
+    };
+    if canonical {
+        label.to_owned()
+    } else {
+        format!("{label} · {instance}")
     }
 }
 

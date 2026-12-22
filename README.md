@@ -26,9 +26,10 @@ rendered) instead of a terminal grid.
   uses; unmodeled commands render as "Ran command <command>". Every row
   carries its exit code and expands to the full output.
 - **Icons** use Lucide for controls and environment glyphs. Provider
-  marks come from OpenCode's provider sprite, except the llama.cpp mark
-  from llama.app. The Providers page, add-provider catalog, and form
-  all draw them as SVG tinted by the element color.
+  marks come from OpenCode's provider sprite, except the SubQ mark from
+  SubQ's brand symbol and the llama.cpp mark from llama.app. The
+  Providers page, add-provider catalog, and form all draw them as SVG
+  tinted by the element color.
 - **Startup** opens the window immediately on a light config; the
   secret store, backend, and session list resolve in the background
   and fill in.
@@ -72,8 +73,9 @@ rendered) instead of a terminal grid.
   access kind (subscription, api, local), and asks for what the pick
   needs; ChatGPT and GitHub Copilot sign in through the browser
   instead of asking for a key, and saving rebuilds the backend
-  without a restart. Twelve kinds are supported, from Anthropic and
-  OpenAI to a local llama.cpp server.
+  without a restart. Thirteen kinds are supported, from Anthropic and
+  OpenAI to a local llama.cpp server. SubQ is listed for both its
+  subscription plans and its pay-as-you-go API.
 - **Models** come from the active environment's live session selects
   across every provider instance. Click a row to switch. The picker
   opens on favorites across every provider, searches by name or id,

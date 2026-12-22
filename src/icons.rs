@@ -87,6 +87,7 @@ provider!(GITHUB_COPILOT, "github-copilot");
 provider!(OPENROUTER, "openrouter");
 provider!(GOOGLE, "google");
 provider!(DEEPSEEK, "deepseek");
+provider!(SUBQ, "subq");
 provider!(LLAMA, "llama");
 
 /// Looks up one of the icons offered by the environment editor.
@@ -136,6 +137,7 @@ mod tests {
             &OPENROUTER,
             &GOOGLE,
             &DEEPSEEK,
+            &SUBQ,
             &LLAMA,
         ] {
             assert!(

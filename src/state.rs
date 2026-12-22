@@ -338,11 +338,20 @@ pub fn provider_uses_login(kind: &str) -> bool {
 }
 
 /// Kinds whose instance can point at a custom route.
-pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "zai", "mistral", "mistral-vibe", "llama-cpp"];
+pub const KIND_TAKES_BASE_URL: &[&str] = &[
+    "openai",
+    "zai",
+    "mistral",
+    "mistral-vibe",
+    "subq",
+    "llama-cpp",
+];
 
-/// The add dialog's catalog, one entry per kind the registry serves,
-/// in the order the dialog lists them: subscriptions, api keys,
-/// local servers.
+/// The add dialog's catalog, one entry per kind and access route the
+/// registry serves, in the order the dialog lists them: subscriptions,
+/// api keys, local servers. SubQ appears under both access kinds
+/// because its API key serves the pay-as-you-go credits and the
+/// subscription plans through the same endpoint.
 pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
     ProviderEntry {
         kind: "chatgpt",
@@ -355,6 +364,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         label: "Z.ai (GLM)",
         access: ProviderAccess::Subscription,
         icon: &crate::icons::ZAI,
+    },
+    ProviderEntry {
+        kind: "subq",
+        label: "SubQ Subscription",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::SUBQ,
     },
     ProviderEntry {
         kind: "mistral-vibe",
@@ -409,6 +424,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         label: "Mistral",
         access: ProviderAccess::Api,
         icon: &crate::icons::MISTRAL,
+    },
+    ProviderEntry {
+        kind: "subq",
+        label: "SubQ API",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::SUBQ,
     },
     ProviderEntry {
         kind: "llama-cpp",
@@ -1014,7 +1035,29 @@ mod settings_section_tests {
             instance_provider_icon("mistral-vibe-work").unwrap(),
             &crate::icons::MISTRAL
         ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("subq").unwrap(),
+            &crate::icons::SUBQ
+        ));
         assert!(instance_provider_icon("personal").is_none());
+    }
+
+    #[test]
+    fn subq_is_listed_for_both_api_and_subscription_access() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "subq")
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|entry| std::ptr::eq(entry.icon, &crate::icons::SUBQ))
+        );
+        assert!(
+            rows.iter()
+                .any(|entry| entry.access == ProviderAccess::Subscription)
+        );
+        assert!(rows.iter().any(|entry| entry.access == ProviderAccess::Api));
     }
 
     #[test]
