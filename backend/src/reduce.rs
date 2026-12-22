@@ -3,7 +3,7 @@
 use crate::state;
 use crate::state::{
     BackendSnapshot, BackendState, CatalogState, LivePhase, LiveTurn, McpUi, Notice, NoticeKind,
-    Row, SessionView, ToolRow, UiEvent,
+    Row, SessionView, ToolRow, TurnOutcome, UiEvent,
 };
 
 pub fn resume_live_turn(
@@ -43,6 +43,7 @@ fn begin_turn(s: &mut SessionView, automatic: bool) {
     if s.running {
         return;
     }
+    s.outcome = None;
     if !automatic {
         reveal_user_bubble(&mut s.rows, &mut s.awaiting_turn, &mut s.queued);
     }
@@ -121,7 +122,7 @@ pub fn steer_transcript(
     true
 }
 
-fn finish_turn(s: &mut SessionView, _ok: bool, error: Option<String>, cost: f64, automatic: bool) {
+fn finish_turn(s: &mut SessionView, ok: bool, error: Option<String>, cost: f64, automatic: bool) {
     s.running = false;
     s.cancel = None;
     if let Some(live) = s.live.take() {
@@ -131,9 +132,14 @@ fn finish_turn(s: &mut SessionView, _ok: bool, error: Option<String>, cost: f64,
         s.awaiting_turn = false;
     }
     s.cost = cost;
-    if let Some(err) = error {
+    s.outcome = Some(if let Some(err) = error {
         s.rows.push(Row::TurnError(err));
-    }
+        TurnOutcome::Failed
+    } else if ok {
+        TurnOutcome::Done
+    } else {
+        TurnOutcome::Interrupted
+    });
 }
 
 pub fn set_qualified_model(backend: &mut state::BackendInfo, qualified: &str) {
@@ -189,6 +195,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.active = SessionView {
         workspace,
         title: None,
+        outcome: None,
         rows,
         live,
         activity,
@@ -380,6 +387,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
         }
         UiEvent::AutomaticTurnStart => begin_turn(v, true),
         UiEvent::ResumedTurn { automatic: _, text } => {
+            v.outcome = None;
             resume_live_turn(
                 &mut v.rows,
                 &mut v.live,
@@ -398,6 +406,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 v.rows.pop();
             }
             v.rows.push(Row::TurnError(error));
+            v.outcome = Some(TurnOutcome::Failed);
         }
         UiEvent::StepStart { iteration: _ } => {
             if let Some(live) = v.live.as_mut() {
@@ -591,6 +600,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             v.rows = rows;
             v.activity = state::LiveActivity::default();
             v.live = None;
+            v.outcome = None;
             v.running = false;
             v.awaiting_turn = false;
             v.queued.clear();
@@ -971,6 +981,8 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             );
         }
     }
+    // The shown session has been visited, so its sidebar status stays clear.
+    s.active.outcome = None;
 }
 
 /// An older broker omits a session row's workspace. The active row
@@ -1416,6 +1428,68 @@ mod tests {
         );
         assert!(state.running, "the shown session still runs");
         assert!(!state.open_sessions["b"].running);
+        assert_eq!(state.session_outcome("b"), Some(TurnOutcome::Done));
+        assert_eq!(state.session_outcome("a"), None);
+        assert!(
+            state.active.outcome.is_none(),
+            "the shown turn has no badge"
+        );
+
+        // Opening the finished session clears its status.
+        assert!(state.switch_session("b"));
+        assert_eq!(state.session_outcome("b"), None);
+        assert!(state.active.outcome.is_none());
+    }
+
+    #[test]
+    fn hidden_turn_statuses_track_failure_and_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let load = |session: &str| UiEvent::SessionEvent {
+            session: session.into(),
+            event: Box::new(UiEvent::SessionLoaded {
+                rows: Vec::new(),
+                checkpoint: None,
+                cost: 0.0,
+                usage: None,
+                model: None,
+                thinking: rhema_core::request::ThinkingEffort::Medium,
+                workspace: None,
+            }),
+        };
+        apply_event(&mut state, load("a"));
+        apply_event(&mut state, load("b"));
+        apply_event(&mut state, load("c"));
+        assert_eq!(state.active_session.as_deref(), Some("c"));
+
+        let finish = |session: &str, ok: bool, error: Option<&str>| UiEvent::SessionEvent {
+            session: session.into(),
+            event: Box::new(UiEvent::TurnDone {
+                ok,
+                error: error.map(str::to_owned),
+                cost: 0.0,
+            }),
+        };
+        apply_event(&mut state, finish("a", true, None));
+        apply_event(&mut state, finish("b", false, Some("boom")));
+        assert_eq!(state.session_outcome("a"), Some(TurnOutcome::Done));
+        assert_eq!(state.session_outcome("b"), Some(TurnOutcome::Failed));
+        assert_eq!(state.session_outcome("c"), None);
+        assert!(state.active.outcome.is_none());
+
+        // An interrupted hidden turn reports its own status.
+        apply_event(&mut state, finish("a", false, None));
+        assert_eq!(state.session_outcome("a"), Some(TurnOutcome::Interrupted));
+
+        // A new Running generation clears the old status while the turn runs.
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "a".into(),
+                event: Box::new(UiEvent::TurnStart),
+            },
+        );
+        assert_eq!(state.session_outcome("a"), None);
     }
 
     #[test]

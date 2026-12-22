@@ -2271,12 +2271,16 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 }
             }
             shared.refresh_busy();
-            let error = match &idle.stop_reason {
-                Some(StopReason::Error(details)) => Some(details.error.as_ref().map_or_else(
-                    || "the agent stopped with an error".to_owned(),
-                    |err| err.to_string(),
-                )),
-                _ => None,
+            let (ok, error) = match &idle.stop_reason {
+                Some(StopReason::Error(details)) => (
+                    false,
+                    Some(details.error.as_ref().map_or_else(
+                        || "the agent stopped with an error".to_owned(),
+                        |err| err.to_string(),
+                    )),
+                ),
+                Some(StopReason::Cancelled) => (false, None),
+                _ => (true, None),
             };
             let done = |ok, error, cost| {
                 if automatic && steered == 0 {
@@ -2285,7 +2289,7 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                     UiEvent::TurnDone { ok, error, cost }
                 }
             };
-            shared.emit_session(session, done(error.is_none(), error, cost));
+            shared.emit_session(session, done(ok, error, cost));
             if !shared.core().steering_supported {
                 let _ = shared.cmds.send(Cmd::PromptSettled(session.to_owned()));
             }
@@ -4710,7 +4714,9 @@ mod tests {
         send_update(
             &cx,
             &session,
-            SessionUpdate::StateUpdate(StateUpdate::Idle(IdleStateUpdate::new())),
+            SessionUpdate::StateUpdate(StateUpdate::Idle(
+                IdleStateUpdate::new().stop_reason(StopReason::Cancelled),
+            )),
         );
         let _ = responder.respond(PromptResponse::new(MessageId::new("third")));
         assert!(
@@ -4721,8 +4727,16 @@ mod tests {
         );
         let mut cancelled_seen = Vec::new();
         assert!(wait_for(&ui_rx, &mut cancelled_seen, |seen| {
-            seen.iter()
-                .any(|event| matches!(event, UiEvent::TurnDone { .. }))
+            seen.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::TurnDone {
+                        ok: false,
+                        error: None,
+                        ..
+                    }
+                )
+            })
         }));
         assert_eq!(total_accepted(&acp.shared), 0);
 

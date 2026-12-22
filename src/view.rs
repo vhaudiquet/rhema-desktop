@@ -755,6 +755,7 @@ fn session_row(
     let key = session.path.to_string_lossy().into_owned();
     let active = session.active;
     let running = s.session_busy(&key) || (active && s.turn_pending());
+    let outcome = s.session_outcome(&key);
     let drafted = s.session_has_draft(&key);
     let default_title = one_line(&session.title);
     let title = one_line(s.session_title(&key, &default_title));
@@ -848,6 +849,13 @@ fn session_row(
     row = row.child(
         if running {
             text("Running").color(t.running)
+        } else if let Some(outcome) = outcome {
+            let (label, color) = match outcome {
+                crate::state::TurnOutcome::Done => ("Done", t.ok),
+                crate::state::TurnOutcome::Failed => ("Failed", t.error),
+                crate::state::TurnOutcome::Interrupted => ("Interrupted", t.warn),
+            };
+            text(label).color(color)
         } else if drafted {
             text("Drafted").color(t.info)
         } else {

@@ -308,6 +308,16 @@ pub struct McpUi {
     pub remove: Option<String>,
 }
 
+/// How a session's turn ended while the window was showing another
+/// session. The sidebar shows it until the session is opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Done,
+    Failed,
+    Interrupted,
+}
+
 /// One open session's view. The active session's view is stored on
 /// [`BackendState::active`]; other open sessions stay in
 /// [`BackendState::open_sessions`] and keep reducing their events while
@@ -318,6 +328,9 @@ pub struct SessionView {
     pub workspace: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// A finished hidden turn's outcome, cleared when the session is shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TurnOutcome>,
     pub rows: Vec<Row>,
     pub live: Option<LiveTurn>,
     #[serde(default)]
@@ -352,6 +365,7 @@ impl Default for SessionView {
         Self {
             workspace: PathBuf::new(),
             title: None,
+            outcome: None,
             rows: Vec::new(),
             live: None,
             activity: LiveActivity::default(),
@@ -481,6 +495,14 @@ impl BackendState {
             .is_some_and(SessionView::turn_pending)
     }
 
+    /// The finished turn outcome a hidden session still has to show.
+    pub fn session_outcome(&self, id: &str) -> Option<TurnOutcome> {
+        if self.active_session.as_deref() == Some(id) {
+            return self.active.outcome;
+        }
+        self.open_sessions.get(id).and_then(|view| view.outcome)
+    }
+
     /// Switches the shown session to another already-open one, keeping
     /// the current session's view for later. Returns false when `id` is
     /// not open or the backend is single-session.
@@ -509,6 +531,7 @@ impl BackendState {
         }
         self.cfg.workspace = target.workspace.clone();
         self.backend = target.backend.clone();
+        target.outcome = None;
         self.active = target;
         self.mcp.snapshot = None;
         self.mcp.loading = false;

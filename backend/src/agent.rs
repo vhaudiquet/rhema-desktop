@@ -1719,7 +1719,9 @@ impl Worker {
                 waker: waker.clone(),
             };
             if images.is_empty() {
-                agent.turn_with_cancel(prompt, &mut sink, cancel).await
+                agent
+                    .turn_with_cancel(prompt, &mut sink, cancel.clone())
+                    .await
             } else {
                 let message = rhema_core::message::Message::text_with_images(
                     rhema_core::message::Role::User,
@@ -1727,15 +1729,19 @@ impl Worker {
                     images,
                 );
                 agent
-                    .turn_message_with_cancel(message, &mut sink, cancel)
+                    .turn_message_with_cancel(message, &mut sink, cancel.clone())
                     .await
             }
         });
         self.busy = false;
         self.cancel_flag = None;
-        let (ok, error) = match result {
-            Ok(_output) => (true, None),
-            Err(err) => (false, Some(format!("{err}"))),
+        let (ok, error) = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            (false, None)
+        } else {
+            match result {
+                Ok(_output) => (true, None),
+                Err(err) => (false, Some(format!("{err}"))),
+            }
         };
         let cost = self
             .agent
