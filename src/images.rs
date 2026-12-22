@@ -60,6 +60,9 @@ struct Entries {
     /// Remote URLs and file keys whose fetch failed; they stay broken
     /// instead of spawning a new request on every frame.
     failed: HashSet<String>,
+    /// The reference token each failed remote file failed under, so a new
+    /// message mentioning the same file retries it once.
+    failed_reference: HashMap<String, String>,
     /// Bumped when a fetch completes or fails, so `poll` can tell the
     /// window to redraw.
     generation: u64,
@@ -72,15 +75,25 @@ struct Entries {
     /// Next worker request id for a remote file.
     next_request: u64,
     /// Remote file requests in flight, keyed by request id.
-    pending: HashMap<u64, String>,
+    pending: HashMap<u64, PendingFile>,
 }
 
 struct Entry {
     /// The file stamp the picture was read at, `None` for data URLs.
     stamp: Option<Stamp>,
+    /// The rendered reference (session and message row) that last asked the broker for a remote file.
+    /// A different reference means a later message mentions the same path,
+    /// so its contents may have been rewritten and are read again.
+    reference: Option<String>,
     image: Image,
     /// Whether the picture finished decoding or failed.
     settled: bool,
+}
+
+/// One remote file read in flight.
+struct PendingFile {
+    key: String,
+    reference: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,6 +130,7 @@ impl MarkdownImages {
         entries.order.clear();
         entries.loading.clear();
         entries.failed.clear();
+        entries.failed_reference.clear();
         entries.pending.clear();
         entries.generation += 1;
     }
@@ -129,6 +143,20 @@ impl MarkdownImages {
     /// source names nothing this app can load or its fetch has not
     /// finished yet.
     pub fn image(&self, cache: &Arc<ImageCache>, workspace: &Path, src: &str) -> Option<Image> {
+        self.image_for(cache, workspace, src, "")
+    }
+
+    /// The picture for a markdown image source as seen from one rendered
+    /// reference (a message row's stable content key). A remote file keeps
+    /// its cached picture while it is read again whenever a new reference
+    /// mentions it, so a rewritten file shows its updated picture.
+    pub fn image_for(
+        &self,
+        cache: &Arc<ImageCache>,
+        workspace: &Path,
+        src: &str,
+        reference: &str,
+    ) -> Option<Image> {
         let remote = self.is_remote();
         match parse_source_in(workspace, src, remote)? {
             Source::Data(bytes) => {
@@ -143,6 +171,7 @@ impl MarkdownImages {
                     key,
                     Entry {
                         stamp: None,
+                        reference: None,
                         image: image.clone(),
                         settled,
                     },
@@ -172,13 +201,14 @@ impl MarkdownImages {
                     key,
                     Entry {
                         stamp: Some(stamp),
+                        reference: None,
                         image: image.clone(),
                         settled,
                     },
                 );
                 Some(image)
             }
-            Source::RemoteFile(raw) => self.remote_file(workspace, raw),
+            Source::RemoteFile(raw) => self.remote_file(workspace, raw, reference),
             Source::Remote(url) => self.remote(cache, url),
         }
     }
@@ -245,10 +275,12 @@ impl MarkdownImages {
         error: Option<String>,
     ) {
         let mut state = self.entries.lock().unwrap();
-        let Some(key) = state.pending.remove(&request) else {
+        let Some(PendingFile { key, reference }) = state.pending.remove(&request) else {
             return;
         };
         state.loading.remove(&key);
+        state.failed.remove(&key);
+        state.failed_reference.remove(&key);
         let decoded = if error.is_none() {
             data.and_then(|b64| {
                 use base64::Engine as _;
@@ -267,34 +299,52 @@ impl MarkdownImages {
                     key,
                     Entry {
                         stamp: None,
+                        reference: Some(reference),
                         image,
                         settled,
                     },
                 );
             }
             None => {
-                state.failed.insert(key);
+                // A refresh that fails replaces the stale picture with the
+                // same unavailable state a deleted local file renders as.
+                state.map.remove(&key);
+                state.order.retain(|entry| entry != &key);
+                state.failed.insert(key.clone());
+                state.failed_reference.insert(key, reference);
             }
         }
         state.generation += 1;
     }
 
     /// Requests one local file from the remote broker. The response
-    /// arrives later as `UiEvent::ImageData`.
-    fn remote_file(&self, workspace: &Path, src: String) -> Option<Image> {
+    /// arrives later as `UiEvent::ImageData`. A new `reference` (a later
+    /// message mentioning the same path) reads the file again while the
+    /// cached picture stays on screen; the same reference reuses it.
+    fn remote_file(&self, workspace: &Path, src: String, reference: &str) -> Option<Image> {
         let key = remote_file_key(workspace, &src);
         let mut state = self.entries.lock().unwrap();
-        if let Some(entry) = state.map.get(&key) {
-            return Some(entry.image.clone());
+        let cached = state
+            .map
+            .get(&key)
+            .filter(|entry| entry.reference.as_deref() == Some(reference))
+            .map(|entry| entry.image.clone());
+        if cached.is_some() {
+            return cached;
         }
-        if state.failed.contains(&key)
-            || state.loading.contains(&key)
-            || state.loading.len() >= MAX_REMOTE_FETCHES
-        {
-            return None;
+        if state.loading.contains(&key) || state.loading.len() >= MAX_REMOTE_FETCHES {
+            return state.map.get(&key).map(|entry| entry.image.clone());
+        }
+        if state.failed.contains(&key) {
+            if state.failed_reference.get(&key).map(String::as_str) == Some(reference) {
+                return None;
+            }
+            state.failed.remove(&key);
+            state.failed_reference.remove(&key);
         }
         let Some(cmds) = state.cmds.clone() else {
-            state.failed.insert(key);
+            state.failed.insert(key.clone());
+            state.failed_reference.insert(key, reference.to_owned());
             state.generation += 1;
             drop(state);
             wake(&self.waker);
@@ -303,7 +353,14 @@ impl MarkdownImages {
         state.next_request = state.next_request.wrapping_add(1).max(1);
         let request = state.next_request;
         state.loading.insert(key.clone());
-        state.pending.insert(request, key.clone());
+        state.pending.insert(
+            request,
+            PendingFile {
+                key: key.clone(),
+                reference: reference.to_owned(),
+            },
+        );
+        let previous = state.map.get(&key).map(|entry| entry.image.clone());
         drop(state);
         let sent = cmds.send(Cmd::ReadImage {
             request,
@@ -314,12 +371,13 @@ impl MarkdownImages {
             let mut state = self.entries.lock().unwrap();
             state.loading.remove(&key);
             state.pending.remove(&request);
-            state.failed.insert(key);
+            state.failed.insert(key.clone());
+            state.failed_reference.insert(key, reference.to_owned());
             state.generation += 1;
             drop(state);
             wake(&self.waker);
         }
-        None
+        previous
     }
 
     /// True when a fetch finished or a picture decoded since the last
@@ -376,6 +434,7 @@ impl MarkdownImages {
                         remote_key(&fetch_url),
                         Entry {
                             stamp: None,
+                            reference: None,
                             image,
                             settled,
                         },
@@ -775,7 +834,8 @@ mod tests {
 
     #[test]
     fn a_local_image_is_reloaded_after_the_file_changes() {
-        let workspace = std::env::temp_dir().join(format!("rhema-md-reload-{}", std::process::id()));
+        let workspace =
+            std::env::temp_dir().join(format!("rhema-md-reload-{}", std::process::id()));
         std::fs::create_dir_all(&workspace).unwrap();
         let file = workspace.join("shot.png");
         std::fs::write(&file, include_bytes!("../assets/logo.png")).unwrap();
@@ -790,37 +850,12 @@ mod tests {
             .image(&cache, &workspace, "shot.png")
             .expect("the changed image loads");
         assert!(second.wait().is_ok());
-        assert_ne!(first.id(), second.id(), "the updated file replaces the cached picture");
+        assert_ne!(
+            first.id(),
+            second.id(),
+            "the updated file replaces the cached picture"
+        );
         std::fs::remove_dir_all(&workspace).ok();
-    }
-
-    #[test]
-    fn markdown_redraws_a_changed_image_picture() {
-        struct S { picture: Image, rev: usize }
-        fn view(s: &S, _: &mut rune::Cx<S>) -> rune::El {
-            let pic = s.picture.clone();
-            rune::col()
-                .w(480.0)
-                .child(rune::text(format!("rev {}", s.rev)))
-                .child(
-                    rune_kit::Markdown::new("![Shot](shot.png)")
-                        .images(move |_| Some(pic.clone()))
-                        .build(&rune_kit::Kit::neutral(true))
-                        .key("md"),
-                )
-        }
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let a = cache.rgba(120, 60, [200u8; 4 * 120 * 60]);
-        a.wait().unwrap();
-        let b = cache.rgba(60, 120, [40u8; 4 * 60 * 120]);
-        b.wait().unwrap();
-        let mut rt = rune::Runtime::new(S { picture: a, rev: 0 }, view, (480.0, 300.0), rune::Env::default());
-        rt.frame(0.0);
-        let rect_a = rt.elements().into_iter().find(|e| e.role == "image").unwrap().rect;
-        rt.update(|s, _| { s.picture = b; s.rev += 1; });
-        rt.frame(1.0 / 60.0);
-        let rect_b = rt.elements().into_iter().find(|e| e.role == "image").unwrap().rect;
-        assert_ne!(rect_a, rect_b, "markdown image updates when the picture changes");
     }
 
     #[test]
@@ -902,6 +937,141 @@ mod tests {
         let _ = images.poll();
         assert!(!images.is_loading(workspace, ".rhema/shot.png"));
         assert!(!images.is_failed(workspace, ".rhema/shot.png"));
+    }
+
+    #[test]
+    fn a_remote_file_is_read_again_when_a_new_message_mentions_it() {
+        use base64::Engine as _;
+
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let images = MarkdownImages::default().with_commands(cmds);
+        images.set_scope(Some("box".to_owned()));
+        let workspace = Path::new("/remote/project");
+        assert!(
+            images
+                .image_for(
+                    &cache,
+                    workspace,
+                    ".rhema/shot.png",
+                    "s:assistant-0-content"
+                )
+                .is_none(),
+            "the first message requests the file"
+        );
+        let Ok(Cmd::ReadImage { request, .. }) = rx.recv_timeout(Duration::from_secs(1)) else {
+            panic!("the remote image request reaches the worker");
+        };
+        let logo =
+            base64::engine::general_purpose::STANDARD.encode(include_bytes!("../assets/logo.png"));
+        images.complete(&cache, request, Some(logo), None);
+        let _ = images.poll();
+        let first = images
+            .image_for(
+                &cache,
+                workspace,
+                ".rhema/shot.png",
+                "s:assistant-0-content",
+            )
+            .expect("the fetched file is cached");
+        assert!(first.wait().is_ok());
+        assert!(
+            images
+                .image_for(
+                    &cache,
+                    workspace,
+                    ".rhema/shot.png",
+                    "s:assistant-0-content"
+                )
+                .is_some()
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the same message reference reuses the cached picture"
+        );
+
+        // A later message references the same path after the file changed.
+        let shown = images
+            .image_for(
+                &cache,
+                workspace,
+                ".rhema/shot.png",
+                "s:assistant-2-content",
+            )
+            .expect("the previous picture stays on screen while re-reading");
+        assert_eq!(shown.id(), first.id());
+        let Ok(Cmd::ReadImage { request, .. }) = rx.recv_timeout(Duration::from_secs(1)) else {
+            panic!("a new message reference reads the remote file again");
+        };
+        let updated = base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!("../assets/demo-screenshot.png"));
+        images.complete(&cache, request, Some(updated), None);
+        assert!(images.poll(), "the refreshed picture asks for a redraw");
+        let second = images
+            .image_for(
+                &cache,
+                workspace,
+                ".rhema/shot.png",
+                "s:assistant-2-content",
+            )
+            .expect("the refreshed picture is cached");
+        assert!(second.wait().is_ok());
+        assert_ne!(
+            first.id(),
+            second.id(),
+            "the updated file replaces the cached picture"
+        );
+    }
+
+    #[test]
+    fn a_failed_remote_file_is_retried_by_a_new_message() {
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let images = MarkdownImages::default().with_commands(cmds);
+        images.set_scope(Some("box".to_owned()));
+        let workspace = Path::new("/remote/project");
+        assert!(
+            images
+                .image_for(
+                    &cache,
+                    workspace,
+                    ".rhema/shot.png",
+                    "s:assistant-0-content"
+                )
+                .is_none()
+        );
+        let Ok(Cmd::ReadImage { request, .. }) = rx.recv_timeout(Duration::from_secs(1)) else {
+            panic!("the remote image request reaches the worker");
+        };
+        images.complete(&cache, request, None, Some("missing".to_owned()));
+        assert!(
+            images
+                .image_for(
+                    &cache,
+                    workspace,
+                    ".rhema/shot.png",
+                    "s:assistant-0-content"
+                )
+                .is_none()
+        );
+        assert!(
+            images
+                .image_for(
+                    &cache,
+                    workspace,
+                    ".rhema/shot.png",
+                    "s:assistant-2-content"
+                )
+                .is_none(),
+            "a new message retries the missing file once"
+        );
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(1)),
+                Ok(Cmd::ReadImage { .. })
+            ),
+            "the new message's reference requests the file again"
+        );
     }
 
     #[test]

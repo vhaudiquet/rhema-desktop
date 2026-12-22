@@ -142,7 +142,7 @@ fn content_kit(s: &App, k: &rune_kit::Kit) -> rune_kit::Kit {
 
 /// A message's markdown, with its pictures resolved from the session's
 /// workspace and a press opening the full-window preview.
-fn markdown(s: &App, text: &str) -> Markdown {
+fn markdown(s: &App, text: &str, reference: &str) -> Markdown {
     let text = crate::gallery::link_images(text);
     let mut m = Markdown::new(text)
         .selectable(true)
@@ -151,7 +151,8 @@ fn markdown(s: &App, text: &str) -> Markdown {
     if let Some(cache) = s.images.clone() {
         let images = s.markdown_images.clone();
         let workspace = s.cfg.workspace.clone();
-        m = m.images(move |src| images.image(&cache, &workspace, src));
+        let reference = reference.to_owned();
+        m = m.images(move |src| images.image_for(&cache, &workspace, src, &reference));
     }
     let workspace = s.cfg.workspace.clone();
     let remote = s.prefs.active_environment.is_some();
@@ -185,9 +186,11 @@ fn markdown(s: &App, text: &str) -> Markdown {
 /// Assistant markdown, turning runs of image-only paragraphs into a
 /// paginated gallery.
 fn assistant_content(s: &App, t: &Theme, k: &rune_kit::Kit, text: &str, prefix: &str) -> El {
+    let session = s.active_session.as_deref().unwrap_or("");
+    let reference = format!("{session}:{prefix}");
     let segments = crate::gallery::segments(text);
     if let [crate::gallery::Segment::Markdown(markdown_text)] = segments.as_slice() {
-        return markdown(s, markdown_text)
+        return markdown(s, markdown_text, &reference)
             .build(&content_kit(s, k))
             .min_w(0.0);
     }
@@ -200,15 +203,14 @@ fn assistant_content(s: &App, t: &Theme, k: &rune_kit::Kit, text: &str, prefix: 
         match segment {
             crate::gallery::Segment::Markdown(markdown_text) => {
                 content = content.child(
-                    markdown(s, &markdown_text)
+                    markdown(s, &markdown_text, &reference)
                         .key(format!("{prefix}-md-{index}"))
                         .build(&content_kit(s, k))
                         .min_w(0.0),
                 );
             }
             crate::gallery::Segment::Gallery(items) => {
-                let session = s.active_session.as_deref().unwrap_or("");
-                let key = format!("{session}:{prefix}-gallery-{index}");
+                let key = format!("{reference}-gallery-{index}");
                 content = content.child(crate::gallery::view(s, t, &items, &key));
             }
         }

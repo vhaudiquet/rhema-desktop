@@ -585,11 +585,11 @@ fn placeholder_metrics() -> TileMetrics {
     }
 }
 
-fn loaded_size(s: &App, item: &GalleryItem) -> Option<[u32; 2]> {
+fn loaded_size(s: &App, item: &GalleryItem, reference: &str) -> Option<[u32; 2]> {
     let cache = s.images.as_ref()?;
     let image = s
         .markdown_images
-        .image(cache, &s.cfg.workspace, &item.src)?;
+        .image_for(cache, &s.cfg.workspace, &item.src, reference)?;
     if image.is_ready() && image.error().is_none() {
         image.size()
     } else {
@@ -666,7 +666,7 @@ pub fn view(s: &App, t: &Theme, items: &[GalleryItem], key: &str) -> El {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            let metrics = loaded_size(s, item)
+            let metrics = loaded_size(s, item, key)
                 .map(loaded_metrics)
                 .unwrap_or_else(placeholder_metrics);
             Cell {
@@ -705,7 +705,13 @@ pub fn view(s: &App, t: &Theme, items: &[GalleryItem], key: &str) -> El {
             .justify_center()
             .flex_wrap();
         for &index in row_indices {
-            image_row = image_row.child(tile(s, t, &items[index], format!("{key}-tile-{index}")));
+            image_row = image_row.child(tile(
+                s,
+                t,
+                &items[index],
+                format!("{key}-tile-{index}"),
+                key,
+            ));
         }
         block = block.child(image_row);
     }
@@ -716,7 +722,7 @@ pub fn view(s: &App, t: &Theme, items: &[GalleryItem], key: &str) -> El {
     block
 }
 
-fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String) -> El {
+fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String, reference: &str) -> El {
     let alt = if item.alt.trim().is_empty() {
         "Enlarge image".to_owned()
     } else {
@@ -724,7 +730,7 @@ fn tile(s: &App, t: &Theme, item: &GalleryItem, key: String) -> El {
     };
     let loaded = s.images.as_ref().and_then(|cache| {
         s.markdown_images
-            .image(cache, &s.cfg.workspace, &item.src)
+            .image_for(cache, &s.cfg.workspace, &item.src, reference)
             .filter(|image| image.is_ready() && image.error().is_none())
             .and_then(|image| Some((image.size()?, image)))
     });
