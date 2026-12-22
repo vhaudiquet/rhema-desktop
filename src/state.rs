@@ -556,6 +556,8 @@ pub struct App {
     /// The background provider sign-in, when one is running or failed.
     pub login: Option<ProviderLogin>,
     pub picker: ModelPicker,
+    /// Whether the status bar's thinking-effort dropdown is open.
+    pub effort_picker: bool,
     pub workspace_picker: WorkspacePicker,
     pub window_title: Option<String>,
     pub focused_once: bool,

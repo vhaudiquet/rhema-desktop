@@ -648,6 +648,10 @@ pub struct BackendInfo {
     pub model: Option<String>,
     /// Whether the model accepts image blocks.
     pub vision: Option<bool>,
+    /// The named thinking levels the active model offers, quietest first.
+    /// Empty means unknown; older brokers omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<ThinkingEffort>,
 }
 
 impl BackendInfo {
@@ -830,6 +834,8 @@ pub enum Cmd {
     SelectSession(Option<String>),
     /// Switch the model (no restart, next turn).
     SetModel(String),
+    /// Switch the thinking effort (no restart, next turn).
+    SetEffort(ThinkingEffort),
     /// Add a provider to the active environment's own rhema profile.
     AddProvider {
         name: String,

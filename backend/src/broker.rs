@@ -364,6 +364,7 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::NewSession
             | Cmd::SelectSession(_)
             | Cmd::SetModel(_)
+            | Cmd::SetEffort(_)
             | Cmd::AddProvider { .. }
             | Cmd::RemoveProvider(_)
             | Cmd::FetchCatalog
@@ -405,6 +406,7 @@ fn command_session(app: &BackendState, command: &Cmd) -> Option<String> {
         Cmd::Submit { session: None, .. }
         | Cmd::Cancel
         | Cmd::SetModel(_)
+        | Cmd::SetEffort(_)
         | Cmd::FetchCatalog
         | Cmd::Mcp(_)
         | Cmd::NewSession => app.active_session.clone(),

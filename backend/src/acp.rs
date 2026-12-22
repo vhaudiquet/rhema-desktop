@@ -112,6 +112,10 @@ enum Cmd {
         session: Option<String>,
         value: String,
     },
+    SetEffort {
+        session: Option<String>,
+        effort: ThinkingEffort,
+    },
     Catalog {
         session: Option<String>,
     },
@@ -541,6 +545,13 @@ impl Acp {
         let value = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
         let session = self.session_id();
         let _ = self.cmds.send(Cmd::SetModel { session, value });
+    }
+
+    /// Switches the selected session's thinking effort through its
+    /// config select.
+    pub fn set_effort(&self, effort: ThinkingEffort) {
+        let session = self.session_id();
+        let _ = self.cmds.send(Cmd::SetEffort { session, effort });
     }
 
     /// Reads or changes the selected session's MCP settings.
@@ -1017,6 +1028,9 @@ async fn run_loop(
                     Cmd::NewSession => fresh_session(cx, shared).await,
                     Cmd::SetModel { session, value } => {
                         switch_model(cx, shared, session, value).await;
+                    }
+                    Cmd::SetEffort { session, effort } => {
+                        switch_effort(cx, shared, session, effort).await;
                     }
                     Cmd::Catalog { session } => emit_catalog_rows(shared, session.as_deref()),
                     Cmd::List => list_sessions(cx, shared).await,
@@ -1784,6 +1798,47 @@ fn emit_catalog_rows(shared: &Shared, target: Option<&str>) {
     }
 }
 
+/// Switches the target session's thinking effort through its config
+/// select; the response refreshes the effort chip.
+async fn switch_effort(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    target: Option<String>,
+    effort: ThinkingEffort,
+) {
+    let Some(session_id) = target.or_else(|| session(shared)) else {
+        return;
+    };
+    let response: Result<SetSessionConfigOptionResponse, _> = cx
+        .send_request(SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            SessionConfigId::new("thinking"),
+            SessionConfigOptionValue::Id {
+                value: SessionConfigValueId::new(effort.as_str()),
+            },
+        ))
+        .block_task()
+        .await;
+    match response {
+        Ok(response) => {
+            let thinking = {
+                let mut core = shared.core();
+                let entry = core.session_mut(&session_id);
+                entry.options = response.config_options;
+                effort_from_options(&entry.options)
+            };
+            shared.emit_session(&session_id, UiEvent::ThinkingChanged(thinking));
+        }
+        Err(err) => shared.emit_session(
+            &session_id,
+            UiEvent::Notice(
+                format!("the thinking effort switch failed: {err}"),
+                NoticeKind::Error,
+            ),
+        ),
+    }
+}
+
 /// The backend chip's facts, off the session's selects.
 fn emit_backend(shared: &Shared, session: &str) {
     let info = {
@@ -1811,6 +1866,7 @@ fn emit_backend(shared: &Shared, session: &str) {
             instance,
             model,
             vision,
+            reasoning_levels: effort_options(&entry.options),
         }
     };
     shared.emit_session(session, UiEvent::BackendReady(info));
@@ -1920,6 +1976,23 @@ fn effort_from_options(options: &[SessionConfigOption]) -> ThinkingEffort {
         }
         None => ThinkingEffort::Medium,
     }
+}
+
+/// The named thinking levels the session's thinking select advertises,
+/// quietest first. Empty when the agent exposes no thinking select or
+/// only the provider's default.
+fn effort_options(options: &[SessionConfigOption]) -> Vec<ThinkingEffort> {
+    let Some(select) = select_of(options, "thinking") else {
+        return Vec::new();
+    };
+    let offered: Vec<ThinkingEffort> = select_options(&select)
+        .into_iter()
+        .filter_map(|option| ThinkingEffort::parse(option.value.0.as_ref()))
+        .collect();
+    ThinkingEffort::NAMED
+        .into_iter()
+        .filter(|level| offered.contains(level))
+        .collect()
 }
 
 /// One config select by its id, cloned.
@@ -3575,6 +3648,32 @@ mod tests {
             info.qualified_model().as_deref(),
             Some("glm-coding-plan/glm-5.3-flash")
         );
+    }
+
+    #[test]
+    fn thinking_options_follow_the_selects_named_levels_in_scale_order() {
+        let options = vec![SessionConfigOption::select(
+            "thinking",
+            "Thinking",
+            "medium",
+            vec![
+                SessionConfigSelectOption::new("high", "High"),
+                SessionConfigSelectOption::new("low", "Low"),
+                SessionConfigSelectOption::new("none", "None"),
+                SessionConfigSelectOption::new("medium", "Medium"),
+                SessionConfigSelectOption::new("max", "Max"),
+            ],
+        )];
+        assert_eq!(
+            effort_options(&options),
+            vec![
+                ThinkingEffort::Low,
+                ThinkingEffort::Medium,
+                ThinkingEffort::High,
+                ThinkingEffort::Max,
+            ]
+        );
+        assert!(effort_options(&[]).is_empty());
     }
 
     #[test]

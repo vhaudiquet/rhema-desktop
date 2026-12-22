@@ -337,6 +337,11 @@ fn main() {
             s.catalog = CatalogState::Ready(fake_catalog());
             s.prefs.favorite_models = demo_favorites();
         }),
+        ("effort-picker", |s: &mut App| {
+            demo_rows(s);
+            s.thinking = rhema_core::request::ThinkingEffort::High;
+            s.effort_picker = true;
+        }),
         ("attachments", |s: &mut App| {
             demo_rows(s);
             // A picked image waiting in the composer's strip.
@@ -565,6 +570,7 @@ fn initial_state(
         },
         login: None,
         picker: state::ModelPicker::default(),
+        effort_picker: false,
         workspace_picker: state::WorkspacePicker::default(),
         pending: Vec::new(),
         drafts,
@@ -779,6 +785,7 @@ fn demo_rows(s: &mut App) {
         instance: Some("personal".into()),
         model: Some("glm-5.3-flash".into()),
         vision: Some(true),
+        reasoning_levels: rhema_core::request::ThinkingEffort::NAMED.to_vec(),
     });
     s.provider_allowances.insert(
         "personal".into(),
@@ -1135,6 +1142,11 @@ fn apply_event(s: &mut App, event: UiEvent) {
             }
             UiEvent::ModelChanged(_) => {
                 s.picker.open = false;
+                s.effort_picker = false;
+                false
+            }
+            UiEvent::ThinkingChanged(_) => {
+                s.effort_picker = false;
                 false
             }
             UiEvent::EnvironmentChanged { .. } => {
@@ -1459,6 +1471,7 @@ mod tests {
             instance: Some("rhema".to_owned()),
             model: Some("old-model".to_owned()),
             vision: None,
+            reasoning_levels: Vec::new(),
         };
         set_qualified_model(&mut backend, "glm-coding-plan/glm-5.3-flash");
         assert_eq!(

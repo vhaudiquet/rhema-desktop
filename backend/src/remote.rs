@@ -1231,6 +1231,10 @@ impl RemoteConnection {
         let _ = self.send(crate::state::Cmd::SetModel(model));
     }
 
+    pub fn set_effort(&self, effort: rhema_core::request::ThinkingEffort) {
+        let _ = self.send(crate::state::Cmd::SetEffort(effort));
+    }
+
     pub fn catalog(&self) {
         let _ = self.send(crate::state::Cmd::FetchCatalog);
     }

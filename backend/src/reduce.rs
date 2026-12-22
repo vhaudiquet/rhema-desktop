@@ -1131,6 +1131,7 @@ mod tests {
             instance: Some("one".into()),
             model: Some("old".into()),
             vision: None,
+            reasoning_levels: Vec::new(),
         });
 
         apply_event(&mut state, UiEvent::ModelChanged("one/new".into()));
@@ -1160,6 +1161,7 @@ mod tests {
             instance: Some("old".into()),
             model: Some("old-model".into()),
             vision: None,
+            reasoning_levels: Vec::new(),
         });
         state.rows.push(Row::User {
             text: "old prompt".into(),

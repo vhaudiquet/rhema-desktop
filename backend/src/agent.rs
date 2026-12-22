@@ -377,6 +377,13 @@ impl Connection {
         }
     }
 
+    fn set_effort(&self, effort: rhema_core::request::ThinkingEffort) {
+        match self {
+            Self::Acp(connection) => connection.set_effort(effort),
+            Self::Remote(connection) => connection.set_effort(effort),
+        }
+    }
+
     fn catalog(&self) {
         match self {
             Self::Acp(connection) => connection.catalog(),
@@ -669,6 +676,7 @@ impl Worker {
                 Cmd::Resume(path) => self.resume(path),
                 Cmd::NewSession => self.new_session(),
                 Cmd::SetModel(model) => self.set_model(model),
+                Cmd::SetEffort(effort) => self.set_effort(effort),
                 Cmd::FetchCatalog => self.fetch_catalog(rt),
                 Cmd::Mcp(command) => {
                     let _ = self.events.send(UiEvent::McpFailed {
@@ -749,6 +757,7 @@ impl Worker {
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
             Cmd::NewSession => acp.new_session(),
             Cmd::SetModel(qualified) => acp.set_model(qualified),
+            Cmd::SetEffort(effort) => acp.set_effort(effort),
             Cmd::FetchCatalog => acp.catalog(),
             Cmd::Mcp(command) => acp.mcp(command),
             Cmd::RebuildBackend if self.busy_running() => {
@@ -1697,6 +1706,7 @@ impl Worker {
             instance: profile.instance.clone(),
             model: (!model.is_empty()).then_some(model),
             vision: self.vision,
+            reasoning_levels: self.reasoning_levels.clone(),
         })
     }
 
@@ -1821,6 +1831,33 @@ impl Worker {
             Err(err) => {
                 let _ = self.events.send(UiEvent::Notice(
                     format!("cannot switch to {qualified}: {err:#}"),
+                    crate::state::NoticeKind::Error,
+                ));
+            }
+        }
+        wake(&self.waker);
+    }
+
+    fn set_effort(&mut self, effort: ThinkingEffort) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; the thinking effort switches after it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        let effort = effort.nearest(&self.reasoning_levels);
+        let previous = self.thinking;
+        self.thinking = effort;
+        let session = self.agent.as_ref().map(|agent| agent.session().clone());
+        match self.build_agent(session) {
+            Ok(()) => {
+                let _ = self.events.send(UiEvent::ThinkingChanged(effort));
+            }
+            Err(err) => {
+                self.thinking = previous;
+                let _ = self.events.send(UiEvent::Notice(
+                    format!("cannot switch the thinking effort: {err:#}"),
                     crate::state::NoticeKind::Error,
                 ));
             }

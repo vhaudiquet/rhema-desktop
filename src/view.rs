@@ -68,6 +68,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
     crate::settings::dialog(s, &t, &k, &mut overlays);
     crate::settings::model_popover(s, &t, &k, &mut overlays);
+    effort_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
     image_preview(s, cx, &k, &mut overlays);
     root(shell, overlays)
@@ -1855,6 +1856,7 @@ fn status_model(s: &App, t: &Theme) -> El {
         .hover(t.elevated)
         .press(t.border)
         .on_press(|s: &mut App| {
+            s.effort_picker = false;
             if s.backend.is_some() {
                 if s.picker.open {
                     s.picker.open = false;
@@ -1884,12 +1886,119 @@ fn status_model(s: &App, t: &Theme) -> El {
 /// The thinking effort, shown only when the level changes the request.
 fn status_effort(s: &App, t: &Theme) -> Option<El> {
     let word = effort_word(s.thinking)?;
+    let open = s.effort_picker;
     Some(
         status_item("status-effort")
+            .role("button")
+            .label("Switch thinking effort".to_owned())
             .help(format!("Thinking effort: {word}"))
-            .child(icon(&icons::BRAIN, 13.0).color(t.text3))
-            .child(text(word).font(mono_ui()).color(t.text3)),
+            .shrink()
+            .min_w(0.0)
+            .radius(radius::SM)
+            .hover(t.elevated)
+            .press(t.border)
+            .on_press(move |s: &mut App| {
+                s.picker.open = false;
+                s.effort_picker = !open;
+            })
+            .child(icon(&icons::LIGHTBULB, 13.0).color(t.text3))
+            .child(text(word).font(mono_ui()).color(t.text3))
+            .child(icon(&icons::CHEVRON_DOWN, 11.0).color(t.text3)),
     )
+}
+
+/// The named thinking levels the active model offers, in scale order.
+/// Older brokers omit the list; offer every named level then.
+fn effort_levels(s: &App) -> Vec<rhema_core::request::ThinkingEffort> {
+    use rhema_core::request::ThinkingEffort as E;
+    s.backend
+        .as_ref()
+        .map(|backend| backend.reasoning_levels.clone())
+        .filter(|levels| !levels.is_empty())
+        .unwrap_or_else(|| E::NAMED.to_vec())
+}
+
+/// Switches the session's thinking effort and closes the dropdown.
+fn select_effort(s: &mut App, effort: rhema_core::request::ThinkingEffort) {
+    if s.turn_pending() {
+        s.notices.push(crate::state::Notice {
+            text: "Wait for the current turn before changing the thinking effort.".to_owned(),
+            kind: crate::state::NoticeKind::Error,
+        });
+        return;
+    }
+    if s.cmds.send(crate::state::Cmd::SetEffort(effort)).is_err() {
+        s.notices.push(crate::state::Notice {
+            text: "The agent connection is closed.".to_owned(),
+            kind: crate::state::NoticeKind::Error,
+        });
+        return;
+    }
+    s.effort_picker = false;
+}
+
+/// The thinking-effort dropdown above the status bar.
+fn effort_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+    if !s.effort_picker {
+        return;
+    }
+    let current = s.thinking;
+    let rows: Vec<El> = effort_levels(s)
+        .into_iter()
+        .enumerate()
+        .map(|(index, effort)| {
+            let word = effort_word(effort).unwrap_or("Default");
+            let selected = effort == current;
+            row()
+                .key(format!("effort-option-{index}"))
+                .role("button")
+                .label(format!("Use {word} thinking effort"))
+                .checked(selected)
+                .w_full()
+                .px(space::S3)
+                .py(7.0)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if selected {
+                    t.accent.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if selected {
+                    t.accent.alpha(0.14)
+                } else {
+                    t.elevated
+                })
+                .on_press(move |s: &mut App| select_effort(s, effort))
+                .child(
+                    text(word)
+                        .font(mono_ui())
+                        .color(if selected { t.accent_text } else { t.text })
+                        .grow(1.0),
+                )
+                .child(if selected {
+                    icon(&icons::CHECK, 14.0).color(t.accent_text)
+                } else {
+                    el()
+                })
+        })
+        .collect();
+    rune_kit::Popover::new("effort-picker")
+        .anchor_key("status-effort")
+        .placement(rune_kit::Placement::TopEnd)
+        .open(true)
+        .width(200.0)
+        .surface_fill(t.surface)
+        .on_close(|s: &mut App| s.effort_picker = false)
+        .child(
+            col()
+                .key("effort-picker-body")
+                .w_full()
+                .gap(2.0)
+                .children(rows),
+        )
+        .build(k, layer);
 }
 
 /// The provider mark for the model the active backend serves.
@@ -2148,11 +2257,11 @@ fn effort_word(effort: rhema_core::request::ThinkingEffort) -> Option<&'static s
     use rhema_core::request::ThinkingEffort as E;
     match effort {
         E::Default => None,
-        E::Minimal => Some("minimal"),
-        E::Low => Some("low"),
-        E::Medium => Some("medium"),
-        E::High => Some("high"),
-        E::Max => Some("max"),
+        E::Minimal => Some("Minimal"),
+        E::Low => Some("Low"),
+        E::Medium => Some("Medium"),
+        E::High => Some("High"),
+        E::Max => Some("Max"),
     }
 }
 
@@ -2480,10 +2589,10 @@ mod tests {
     fn effort_words_show_only_when_the_level_changes() {
         use rhema_core::request::ThinkingEffort as E;
         assert_eq!(effort_word(E::Default), None);
-        assert_eq!(effort_word(E::Minimal), Some("minimal"));
-        assert_eq!(effort_word(E::Low), Some("low"));
-        assert_eq!(effort_word(E::Medium), Some("medium"));
-        assert_eq!(effort_word(E::High), Some("high"));
-        assert_eq!(effort_word(E::Max), Some("max"));
+        assert_eq!(effort_word(E::Minimal), Some("Minimal"));
+        assert_eq!(effort_word(E::Low), Some("Low"));
+        assert_eq!(effort_word(E::Medium), Some("Medium"));
+        assert_eq!(effort_word(E::High), Some("High"));
+        assert_eq!(effort_word(E::Max), Some("Max"));
     }
 }
