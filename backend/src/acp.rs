@@ -2314,9 +2314,18 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 }),
             );
         }
-        SessionUpdate::SessionInfoUpdate(_) => {
-            // A title was earned or the activity stamp moved: the
-            // sidebar re-reads.
+        SessionUpdate::SessionInfoUpdate(update) => {
+            // Apply a title update directly so the sidebar reflects a
+            // generated title without waiting for the next list refresh.
+            if let agent_client_protocol::schema::MaybeUndefined::Value(title) = &update.title
+                && !title.is_empty()
+            {
+                shared.emit(UiEvent::SessionTitleChanged {
+                    session: session.to_owned(),
+                    title: title.clone(),
+                });
+            }
+            // The activity stamp moved: the sidebar re-reads.
             let _ = shared.cmds.send(Cmd::List);
         }
         SessionUpdate::ConfigOptionUpdate(update) => {
@@ -5123,6 +5132,7 @@ mod tests {
             UiEvent::EnvironmentFailed { .. } => "EnvironmentFailed",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
             UiEvent::Sessions(_) => "Sessions",
+            UiEvent::SessionTitleChanged { .. } => "SessionTitleChanged",
             UiEvent::SessionEvent { event, .. } => event_kind(event),
             UiEvent::StepStart { .. } => "StepStart",
         }
