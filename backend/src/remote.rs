@@ -424,13 +424,18 @@ fn launch_broker_once(environment: &RemoteEnvironment) -> Result<Output> {
     )
 }
 
-fn launcher_socket(output: Output) -> Result<String> {
+fn launcher_success(output: &Output) -> Result<()> {
     if !output.status.success() {
         bail!(
             "the SSH launcher failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
+    Ok(())
+}
+
+fn launcher_socket(output: &Output) -> Result<String> {
+    launcher_success(output)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()
@@ -443,6 +448,7 @@ fn launcher_socket(output: Output) -> Result<String> {
 }
 
 fn launcher_home(output: &Output) -> Result<PathBuf> {
+    launcher_success(output)?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     stdout
         .lines()
@@ -463,7 +469,7 @@ fn launch_broker(environment: &RemoteEnvironment) -> Result<(String, PathBuf)> {
         output = launch_broker_once(environment)?;
     }
     let home = launcher_home(&output)?;
-    Ok((launcher_socket(output)?, home))
+    Ok((launcher_socket(&output)?, home))
 }
 
 /// Stops a persistent broker whose wire build predates the uploaded one.
@@ -1538,7 +1544,24 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             launcher_home(&output).unwrap(),
             PathBuf::from("/home/remote user")
         );
-        assert_eq!(launcher_socket(output).unwrap(), "/tmp/k6.sock");
+        assert_eq!(launcher_socket(&output).unwrap(), "/tmp/k6.sock");
+    }
+
+    #[test]
+    fn a_failed_launcher_reports_its_ssh_error_instead_of_a_missing_home() {
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf 'Permission denied (publickey).\n' >&2; exit 255")
+            .output()
+            .unwrap();
+        let home_error = launcher_home(&output).unwrap_err().to_string();
+        let socket_error = launcher_socket(&output).unwrap_err().to_string();
+        for error in [home_error, socket_error] {
+            assert!(
+                error.contains("the SSH launcher failed: Permission denied"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
