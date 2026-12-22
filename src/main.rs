@@ -204,6 +204,15 @@ fn main() {
                 streaming: false,
             }];
         }),
+        ("markdown-linked", |s: &mut App| {
+            s.cfg.workspace = env!("CARGO_MANIFEST_DIR").into();
+            s.rows = vec![Row::Assistant {
+                text:
+                    "Preview shots: [light](assets/logo.png), [dark](assets/demo-screenshot.png)."
+                        .into(),
+                streaming: false,
+            }];
+        }),
         ("markdown-gallery", |s: &mut App| {
             s.cfg.workspace = env!("CARGO_MANIFEST_DIR").into();
             let mut text = String::new();

@@ -72,8 +72,8 @@ pub fn segments(text: &str) -> Vec<Segment> {
             let mut consumed_next = false;
             if !had_link {
                 if let Some(next) = lines.get(i + 1) {
-                    if let Some(label) = parse_link_line(next.trim()) {
-                        if labels_match(&label, &item.alt) {
+                    if let Some((label, src)) = parse_link(next.trim()) {
+                        if labels_match(&label, &item.alt) && !is_image_source(&src) {
                             consumed_next = true;
                         }
                     }
@@ -88,6 +88,21 @@ pub fn segments(text: &str) -> Vec<Segment> {
             }
             gallery.push(item);
             i += if consumed_next { 2 } else { 1 };
+            continue;
+        }
+
+        if let Some((prefix, items)) = parse_prose_image_line(trimmed) {
+            flush_gallery(&mut segments, &mut markdown, &mut gallery);
+            if !prefix.is_empty() {
+                markdown.push_str(&prefix);
+                markdown.push('\n');
+            }
+            if !markdown.trim().is_empty() {
+                segments.push(Segment::Markdown(markdown.trim().to_owned()));
+                markdown.clear();
+            }
+            gallery.extend(items);
+            i += 1;
             continue;
         }
 
@@ -135,6 +150,13 @@ fn labels_match(label: &str, alt: &str) -> bool {
 /// link whose label matches the image's alt text. Returns the item and
 /// whether the line carried such a link.
 fn parse_image_line(line: &str) -> Option<(GalleryItem, bool)> {
+    if line.starts_with('[') {
+        let (alt, src) = parse_link(line)?;
+        if !is_image_source(&src) {
+            return None;
+        }
+        return Some((GalleryItem { alt, src }, false));
+    }
     if !line.starts_with("![") {
         return None;
     }
@@ -170,8 +192,8 @@ fn parse_image_line(line: &str) -> Option<(GalleryItem, bool)> {
     ))
 }
 
-/// The label of a line that is exactly one markdown link.
-fn parse_link_line(line: &str) -> Option<String> {
+/// A line that is exactly one markdown link: its label and URL.
+fn parse_link(line: &str) -> Option<(String, String)> {
     if !line.starts_with('[') {
         return None;
     }
@@ -185,7 +207,13 @@ fn parse_link_line(line: &str) -> Option<String> {
     if !rest[url_end + 1..].trim().is_empty() {
         return None;
     }
-    Some(label.to_owned())
+    let src = source_url(&rest[1..url_end])?;
+    Some((label.to_owned(), src))
+}
+
+/// The label of a line that is exactly one markdown link.
+fn parse_link_line(line: &str) -> Option<String> {
+    parse_link(line).map(|(label, _)| label)
 }
 
 /// Index of the `close` character matching the opener at `open`, with
@@ -235,6 +263,276 @@ fn source_url(raw: &str) -> Option<String> {
         .unwrap_or(raw.len());
     let url = &raw[..end];
     (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// Whether a markdown destination names an image file.
+fn is_image_source(src: &str) -> bool {
+    let src = src.trim();
+    if src.is_empty() {
+        return false;
+    }
+    let lower = src.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return true;
+    }
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    let path = path.trim_end_matches('/');
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "svgz"
+    )
+}
+
+/// Rewrites normal markdown links that point at image files into image
+/// embeds, so `[shot](shot.png)` renders like `![shot](shot.png)`.
+/// Links inside code fences and inline code keep their original text.
+pub fn link_images(text: &str) -> String {
+    if !text.contains("](") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<u8> = None;
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = content.trim_start();
+        let fence_char = if trimmed.starts_with("```") {
+            Some(b'`')
+        } else if trimmed.starts_with("~~~") {
+            Some(b'~')
+        } else {
+            None
+        };
+        if let Some(open) = fence {
+            out.push_str(line);
+            if fence_char == Some(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_char {
+            fence = Some(open);
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&link_images_line(content));
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+struct LineImage {
+    start: usize,
+    end: usize,
+    alt: String,
+    src: String,
+    embedded: bool,
+}
+
+fn link_images_line(line: &str) -> String {
+    if !line.contains("](") {
+        return line.to_owned();
+    }
+    let images = line_images(line);
+    if !images.iter().any(|image| !image.embedded) {
+        return line.to_owned();
+    }
+    let mut out = String::with_capacity(line.len() + 1);
+    let mut cursor = 0;
+    for image in images {
+        if image.embedded {
+            continue;
+        }
+        out.push_str(&line[cursor..image.start]);
+        out.push('!');
+        cursor = image.start;
+    }
+    out.push_str(&line[cursor..]);
+    out
+}
+
+/// Image embeds and normal links to image files in one line, skipping
+/// inline code spans and links that wrap an image.
+fn line_images(line: &str) -> Vec<LineImage> {
+    let bytes = line.as_bytes();
+    let mut images = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run = i - start;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let close_start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    if i - close_start == run {
+                        break;
+                    }
+                } else {
+                    let ch = line[i..].chars().next().expect("index is in bounds");
+                    i += ch.len_utf8();
+                }
+            }
+            continue;
+        }
+        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            let escaped = i > 0 && bytes[i - 1] == b'\\';
+            if !escaped && let Some((end, alt, src)) = inline_image_at(line, i) {
+                images.push(LineImage {
+                    start: i,
+                    end,
+                    alt,
+                    src,
+                    embedded: true,
+                });
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' {
+            let escaped = i > 0 && bytes[i - 1] == b'\\';
+            let preceded_by_bang = i > 0 && bytes[i - 1] == b'!';
+            if !escaped
+                && !preceded_by_bang
+                && let Some((end, label, src)) = inline_link_at(line, i)
+            {
+                if is_image_source(&src) && !label.contains("![") {
+                    images.push(LineImage {
+                        start: i,
+                        end,
+                        alt: label,
+                        src,
+                        embedded: false,
+                    });
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().expect("index is in bounds");
+        i += ch.len_utf8();
+    }
+    images
+}
+
+/// Parses the inline image whose `!` is at `bang` in `line`, returning
+/// its exclusive end, alt text, and destination URL.
+fn inline_image_at(line: &str, bang: usize) -> Option<(usize, String, String)> {
+    let bracket = bang + 1;
+    let alt_end = closing(line, bracket, '[', ']')?;
+    let alt = line[bracket + 1..alt_end].to_owned();
+    let after = &line[alt_end + 1..];
+    let rest = after.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let paren = line.len() - rest.len();
+    let url_end = closing(line, paren, '(', ')')?;
+    let src = source_url(&line[paren + 1..url_end])?;
+    Some((url_end + 1, alt, src))
+}
+
+/// Parses the inline link whose `[` is at `open` in `line`, returning
+/// its exclusive end, label, and destination URL.
+fn inline_link_at(line: &str, open: usize) -> Option<(usize, String, String)> {
+    let label_end = closing(line, open, '[', ']')?;
+    let label = line[open + 1..label_end].to_owned();
+    let after = &line[label_end + 1..];
+    let rest = after.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let paren = line.len() - rest.len();
+    let url_end = closing(line, paren, '(', ')')?;
+    let src = source_url(&line[paren + 1..url_end])?;
+    Some((url_end + 1, label, src))
+}
+
+/// A plain prose line holding one or more image links separated by
+/// punctuation, such as `Preview shots: [light](a.png), [dark](b.png).`
+/// Returns its leading prose and the images to show below it.
+fn parse_prose_image_line(line: &str) -> Option<(String, Vec<GalleryItem>)> {
+    if is_structural_line(line) {
+        return None;
+    }
+    let images = line_images(line);
+    if images.is_empty() {
+        return None;
+    }
+    let prefix = line[..images[0].start].trim_end();
+    let mut cursor = images[0].end;
+    for image in &images[1..] {
+        if !is_separator_gap(&line[cursor..image.start]) {
+            return None;
+        }
+        cursor = image.end;
+    }
+    if !is_trailing_punctuation(&line[cursor..]) {
+        return None;
+    }
+    let items = images
+        .into_iter()
+        .map(|image| GalleryItem {
+            alt: image.alt,
+            src: image.src,
+        })
+        .collect();
+    Some((prefix.to_owned(), items))
+}
+
+fn is_structural_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with('#')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+    {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && matches!(bytes.get(i), Some(b'.' | b')'))
+}
+
+fn is_separator_gap(gap: &str) -> bool {
+    let gap = gap.trim();
+    if gap.is_empty() {
+        return true;
+    }
+    let core = gap.trim_matches(|ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                ',' | ';' | ':' | '&' | '+' | '/' | '|' | '-' | '\u{2013}' | '\u{2014}'
+            )
+    });
+    core.is_empty() || core.eq_ignore_ascii_case("and") || core.eq_ignore_ascii_case("or")
+}
+
+fn is_trailing_punctuation(tail: &str) -> bool {
+    let tail = tail.trim();
+    tail.is_empty()
+        || tail.chars().all(|ch| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\u{2026}'
+                )
+        })
 }
 
 const SMALL_MAX_SIDE: f32 = 96.0;
@@ -670,6 +968,90 @@ mod tests {
         assert_eq!(
             segments,
             vec![Segment::Markdown("![cpu](https://img/cpu.svg)".into())]
+        );
+    }
+
+    #[test]
+    fn prose_links_to_images_become_a_gallery_after_their_label() {
+        let segments = segments("Preview shots: [light](a.png), [dark](b.png).");
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Markdown("Preview shots:".into()),
+                Segment::Gallery(vec![
+                    GalleryItem {
+                        alt: "light".into(),
+                        src: "a.png".into()
+                    },
+                    GalleryItem {
+                        alt: "dark".into(),
+                        src: "b.png".into()
+                    },
+                ]),
+            ]
+        );
+    }
+
+    #[test]
+    fn standalone_image_links_join_a_gallery() {
+        let segments = segments("[a](a.png)\n\n[b](b.png)");
+        assert_eq!(
+            segments,
+            vec![Segment::Gallery(vec![
+                GalleryItem {
+                    alt: "a".into(),
+                    src: "a.png".into()
+                },
+                GalleryItem {
+                    alt: "b".into(),
+                    src: "b.png".into()
+                },
+            ])]
+        );
+    }
+
+    #[test]
+    fn link_images_rewrites_image_links_only() {
+        let text = "[shot](a.png) and [page](https://example.com/a) and [doc](https://example.com/a.png.html)";
+        assert_eq!(
+            link_images(text),
+            "![shot](a.png) and [page](https://example.com/a) and [doc](https://example.com/a.png.html)"
+        );
+    }
+
+    #[test]
+    fn link_images_handles_titles_queries_data_urls_and_code() {
+        let text = "```md\n[shot](a.png)\n```\n\nUse `[shot](a.png)` and [query](https://example.com/y.JPG?w=1 \"t\") and [data](data:image/png;base64,abc).";
+        assert_eq!(
+            link_images(text),
+            "```md\n[shot](a.png)\n```\n\nUse `[shot](a.png)` and ![query](https://example.com/y.JPG?w=1 \"t\") and ![data](data:image/png;base64,abc)."
+        );
+    }
+
+    #[test]
+    fn existing_images_and_linked_images_are_left_alone() {
+        let text = "![alt](a.png) and [![inner](a.png)](https://example.com)";
+        assert_eq!(link_images(text), text);
+    }
+
+    #[test]
+    fn prose_with_existing_image_embeds_is_split_the_same_way() {
+        let segments = segments("Preview: ![a](a.png), ![b](b.png).");
+        assert_eq!(
+            segments,
+            vec![
+                Segment::Markdown("Preview:".into()),
+                Segment::Gallery(vec![
+                    GalleryItem {
+                        alt: "a".into(),
+                        src: "a.png".into()
+                    },
+                    GalleryItem {
+                        alt: "b".into(),
+                        src: "b.png".into()
+                    },
+                ]),
+            ]
         );
     }
 

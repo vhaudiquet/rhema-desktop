@@ -138,6 +138,7 @@ fn content_kit(s: &App, k: &rune_kit::Kit) -> rune_kit::Kit {
 /// A message's markdown, with its pictures resolved from the session's
 /// workspace and a press opening the full-window preview.
 fn markdown(s: &App, text: &str) -> Markdown {
+    let text = crate::gallery::link_images(text);
     let mut m = Markdown::new(text)
         .selectable(true)
         .wrap_code(true)
