@@ -1864,8 +1864,11 @@ fn status_model(s: &App, t: &Theme) -> El {
                     s.picker.open_favorites();
                     if matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_)) {
                         s.catalog = CatalogState::Fetching;
-                        s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
                     }
+                    // Refresh every open so a catalog that came up empty
+                    // (or a provider added since) heals without a restart.
+                    // Cache-ready rows stay visible until the reply lands.
+                    s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
                 }
             } else {
                 s.settings_open = true;

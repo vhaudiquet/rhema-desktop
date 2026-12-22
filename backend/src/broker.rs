@@ -14,7 +14,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-pub(crate) const WIRE_VERSION: u32 = 3;
+// Wire 4: FetchCatalog refreshes the agent's provider catalogs instead of
+// re-emitting the model select cached at session start. Bumping the wire
+// also retires a persistent broker built before that behaviour.
+pub(crate) const WIRE_VERSION: u32 = 4;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.

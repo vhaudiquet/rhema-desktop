@@ -206,6 +206,9 @@ struct Core {
     /// MCP requests are concurrent; only the newest response may render.
     mcp_next_id: u64,
     mcp_applied_id: u64,
+    /// Catalog refreshes are concurrent; only the newest response may render.
+    catalog_next_id: u64,
+    catalog_applied_id: u64,
 }
 
 impl Core {
@@ -560,7 +563,7 @@ impl Acp {
         let _ = self.cmds.send(Cmd::Mcp { session, command });
     }
 
-    /// Re-emits the picker rows from the selected session's model select.
+    /// Asks the agent to refresh the selected session's catalog rows.
     pub fn catalog(&self) {
         let session = self.session_id();
         let _ = self.cmds.send(Cmd::Catalog { session });
@@ -1032,7 +1035,20 @@ async fn run_loop(
                     Cmd::SetEffort { session, effort } => {
                         switch_effort(cx, shared, session, effort).await;
                     }
-                    Cmd::Catalog { session } => emit_catalog_rows(shared, session.as_deref()),
+                    Cmd::Catalog { session } => {
+                        // Provider listings can wait on the network; keep
+                        // Cancel, prompts, and session commands moving.
+                        let request_id = {
+                            let mut core = shared.core();
+                            core.catalog_next_id += 1;
+                            core.catalog_next_id
+                        };
+                        let cx = cx.clone();
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            catalog_request(&cx, &shared, session, request_id).await;
+                        });
+                    }
                     Cmd::List => list_sessions(cx, shared).await,
                     Cmd::Mcp { session, command } => {
                         // Probe and save can wait on an external MCP process.
@@ -1254,6 +1270,84 @@ fn publish_status_result(shared: &Shared, result: StatusResult) {
     }
 }
 
+/// Refreshes one session's model catalog on the agent. Older agents that
+/// do not know the vendor request fall back to the cached model select,
+/// keeping the picker usable across versions.
+async fn catalog_request(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Arc<Shared>,
+    target: Option<String>,
+    request_id: u64,
+) {
+    let Some(session_id) = target
+        .filter(|id| !id.is_empty())
+        .or_else(|| session(shared))
+    else {
+        shared.emit(UiEvent::CatalogFailed("no session is open".to_owned()));
+        return;
+    };
+    let before_model = shared
+        .core()
+        .sessions
+        .get(&session_id)
+        .and_then(|entry| entry.model.clone());
+    let request = crate::catalog::Request {
+        session_id: session_id.clone(),
+    };
+    let result = cx.send_request(request).block_task().await;
+    {
+        let mut core = shared.core();
+        if request_id <= core.catalog_applied_id {
+            return;
+        }
+        core.catalog_applied_id = request_id;
+    }
+    match result {
+        Ok(snapshot) => {
+            let (current, thinking, skipped) = {
+                let mut core = shared.core();
+                let entry = core.session_mut(&session_id);
+                if entry.model != before_model {
+                    // A model switch landed while the catalog was in flight;
+                    // its response owns the selects now.
+                    (None, ThinkingEffort::Medium, true)
+                } else {
+                    entry.options = snapshot.config_options;
+                    entry.model = model_value(&entry.options);
+                    let current = if entry.model != before_model {
+                        entry.model.clone()
+                    } else {
+                        None
+                    };
+                    (current, effort_from_options(&entry.options), false)
+                }
+            };
+            if !skipped {
+                shared.emit_session(&session_id, UiEvent::ThinkingChanged(thinking));
+                if let Some(current) = current {
+                    shared.emit_session(&session_id, UiEvent::ModelChanged(current));
+                }
+                emit_backend(shared, &session_id);
+            }
+            emit_catalog_rows(shared, Some(&session_id));
+        }
+        Err(err) if err.code == AcpErrorCode::METHOD_NOT_FOUND => {
+            // Older agents only have the cached select from session setup.
+            emit_catalog_rows(shared, Some(&session_id));
+        }
+        Err(err) => {
+            shared.emit_session(
+                &session_id,
+                UiEvent::Notice(
+                    format!("the model catalog refresh failed: {err}"),
+                    NoticeKind::Error,
+                ),
+            );
+            emit_catalog_rows(shared, Some(&session_id));
+        }
+    }
+}
+
 /// Reads or changes MCP settings on the live session. The agent
 /// answers with the whole snapshot, so a mutation and its rendered
 /// rows cannot drift apart.
@@ -1401,6 +1495,7 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         core.replay_session = None;
         core.replay_accepted = 0;
         let mcp_applied_id = core.mcp_next_id;
+        let catalog_applied_id = core.catalog_next_id;
         let entry = core.session_mut(&id);
         entry.workspace = Some(workspace.clone());
         entry.options = session.config_options;
@@ -1416,6 +1511,7 @@ async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: 
         core.selected = Some(id.clone());
         core.current_workspace = Some(workspace.clone());
         core.mcp_applied_id = mcp_applied_id;
+        core.catalog_applied_id = catalog_applied_id;
         (model, thinking)
     };
     shared.refresh_busy();
@@ -1511,6 +1607,7 @@ async fn resume_session_request(
         core.selected = Some(id.clone());
         core.current_workspace = Some(workspace.clone());
         let mcp_applied_id = core.mcp_next_id;
+        let catalog_applied_id = core.catalog_next_id;
         let entry = core.session_mut(&id);
         entry.workspace = Some(workspace);
         entry.options = response.config_options;
@@ -1525,6 +1622,7 @@ async fn resume_session_request(
             accepted,
         );
         core.mcp_applied_id = mcp_applied_id;
+        core.catalog_applied_id = catalog_applied_id;
         values
     };
     shared.refresh_busy();
