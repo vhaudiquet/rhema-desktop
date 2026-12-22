@@ -774,6 +774,56 @@ mod tests {
     }
 
     #[test]
+    fn a_local_image_is_reloaded_after_the_file_changes() {
+        let workspace = std::env::temp_dir().join(format!("rhema-md-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let file = workspace.join("shot.png");
+        std::fs::write(&file, include_bytes!("../assets/logo.png")).unwrap();
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let images = MarkdownImages::default();
+        let first = images
+            .image(&cache, &workspace, "shot.png")
+            .expect("the first image loads");
+        assert!(first.wait().is_ok());
+        std::fs::write(&file, include_bytes!("../assets/demo-screenshot.png")).unwrap();
+        let second = images
+            .image(&cache, &workspace, "shot.png")
+            .expect("the changed image loads");
+        assert!(second.wait().is_ok());
+        assert_ne!(first.id(), second.id(), "the updated file replaces the cached picture");
+        std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn markdown_redraws_a_changed_image_picture() {
+        struct S { picture: Image, rev: usize }
+        fn view(s: &S, _: &mut rune::Cx<S>) -> rune::El {
+            let pic = s.picture.clone();
+            rune::col()
+                .w(480.0)
+                .child(rune::text(format!("rev {}", s.rev)))
+                .child(
+                    rune_kit::Markdown::new("![Shot](shot.png)")
+                        .images(move |_| Some(pic.clone()))
+                        .build(&rune_kit::Kit::neutral(true))
+                        .key("md"),
+                )
+        }
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let a = cache.rgba(120, 60, [200u8; 4 * 120 * 60]);
+        a.wait().unwrap();
+        let b = cache.rgba(60, 120, [40u8; 4 * 60 * 120]);
+        b.wait().unwrap();
+        let mut rt = rune::Runtime::new(S { picture: a, rev: 0 }, view, (480.0, 300.0), rune::Env::default());
+        rt.frame(0.0);
+        let rect_a = rt.elements().into_iter().find(|e| e.role == "image").unwrap().rect;
+        rt.update(|s, _| { s.picture = b; s.rev += 1; });
+        rt.frame(1.0 / 60.0);
+        let rect_b = rt.elements().into_iter().find(|e| e.role == "image").unwrap().rect;
+        assert_ne!(rect_a, rect_b, "markdown image updates when the picture changes");
+    }
+
+    #[test]
     fn a_workspace_relative_file_decodes_to_a_picture() {
         let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
