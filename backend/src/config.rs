@@ -99,17 +99,17 @@ impl Cfg {
 
     /// Creates an empty profile. Creation never switches the active profile.
     pub fn add_profile(&mut self, name: &str) -> Result<()> {
-        let name = name.trim();
+        let name = name.trim().to_lowercase();
         if name.is_empty() {
             anyhow::bail!("a profile needs a name");
         }
-        if self.doc.settings.profiles.contains_key(name) {
+        if self.doc.settings.profiles.contains_key(&name) {
             anyhow::bail!("a profile named {name} already exists");
         }
         self.doc
             .settings
             .profiles
-            .insert(name.to_owned(), Profile::default());
+            .insert(name, Profile::default());
         self.save()
     }
 
@@ -839,6 +839,9 @@ mod profile_tests {
         let saved = SettingsDocument::load_from(&cfg.home.config_file()).unwrap();
         assert!(saved.settings.profiles.contains_key("side"));
         assert!(cfg.add_profile("  ").is_err());
+        cfg.add_profile("  Extra  ").unwrap();
+        assert!(cfg.doc.settings.profiles.contains_key("extra"));
+        assert!(cfg.add_profile("EXTRA").is_err());
     }
 
     #[test]

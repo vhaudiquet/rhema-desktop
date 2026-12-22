@@ -1806,7 +1806,7 @@ fn status_item(key: &'static str) -> El {
     row().key(key).h_full().px(space::S2).gap(6.0).center_y()
 }
 
-fn capitalize_first(value: &str) -> String {
+pub(crate) fn capitalize_first(value: &str) -> String {
     let mut chars = value.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),

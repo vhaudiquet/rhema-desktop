@@ -267,7 +267,7 @@ fn profile_row(
 ) -> El {
     let active = profile.name == active_name;
     let switching = profile.name.clone();
-    let copy = profile.name.clone();
+    let copy = crate::view::capitalize_first(&profile.name);
     let actions = row().gap(space::S2).center_y().child(if active {
         text("Active").font(type_::LABEL).color(t.accent_text)
     } else {
@@ -386,7 +386,7 @@ fn save_profile(s: &mut App) {
     let Some(add) = s.settings.profile_add.as_ref() else {
         return;
     };
-    let name = add.name.text.trim().to_owned();
+    let name = add.name.text.trim().to_lowercase();
     if name.is_empty() {
         if let Some(add) = s.settings.profile_add.as_mut() {
             add.error = Some("Give the profile a name.".to_owned());
