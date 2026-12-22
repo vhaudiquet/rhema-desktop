@@ -629,7 +629,7 @@ fn remote_settings_scene(s: &mut App) {
 
 /// A catalog over two instances, for the picker scene's snapshot.
 fn fake_catalog() -> Vec<crate::state::ModelRow> {
-    let card = |id: &str, name: &str, limit: u64| rhema_provider::ModelCard {
+    let card = |id: &str, name: &str, limit: u64, price: (f64, f64)| rhema_provider::ModelCard {
         id: id.into(),
         display_name: name.into(),
         description: String::new(),
@@ -637,7 +637,11 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
         output_token_limit: Some(8192),
         supports_vision: Some(true),
         supports_chat: true,
-        pricing: None,
+        pricing: Some(rhema_provider::Pricing {
+            input_per_mtok: price.0,
+            output_per_mtok: price.1,
+            cached_input_per_mtok: None,
+        }),
         family: None,
         release_date: None,
         reasoning_levels: Vec::new(),
@@ -647,23 +651,23 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
         (
             "glm-coding-plan",
             [
-                ("glm-5.3-flash", "GLM 5.3 Flash", 204_000),
-                ("glm-5.3", "GLM 5.3", 204_000),
-                ("glm-4.9-air", "GLM 4.9 Air", 132_000),
+                ("glm-5.3-flash", "GLM 5.3 Flash", 204_000, (0.15, 0.60)),
+                ("glm-5.3", "GLM 5.3", 204_000, (0.80, 2.40)),
+                ("glm-4.9-air", "GLM 4.9 Air", 132_000, (0.20, 0.90)),
             ],
         ),
         (
             "opencode-go",
             [
-                ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 168_000),
-                ("deepseek-v4.1", "DeepSeek V4.1", 168_000),
-                ("kimi-k3", "Kimi K3", 262_000),
+                ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 168_000, (0.28, 0.42)),
+                ("deepseek-v4.1", "DeepSeek V4.1", 168_000, (0.55, 2.19)),
+                ("kimi-k3", "Kimi K3", 262_000, (0.60, 2.50)),
             ],
         ),
     ] {
-        for (id, name, limit) in picks {
+        for (id, name, limit, price) in picks {
             rows.push(crate::state::ModelRow {
-                card: card(id, name, limit),
+                card: card(id, name, limit, price),
                 instance: instance.into(),
                 selected: id == "glm-5.3-flash" && instance == "glm-coding-plan",
             });

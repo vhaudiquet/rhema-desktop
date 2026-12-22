@@ -5,7 +5,7 @@
 use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField};
+use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField, TextInput};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -332,7 +332,7 @@ pub fn add_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// The catalog step: a filter field, access chips, one row per kind.
-fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvider) -> El {
+fn provider_catalog(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -> El {
     let needle = s.settings.add_filter.text.to_lowercase();
     let mut list = col().key("provider-list").w_full().gap(2.0);
     let mut shown = 0;
@@ -387,13 +387,13 @@ fn provider_catalog(s: &App, t: &Theme, _k: &Kit, add: &crate::state::AddProvide
         .py(space::S3)
         .gap(space::S2)
         .child(
-            rune::text_input(&s.settings.add_filter, type_::LABEL)
-                .key("provider-filter")
+            TextInput::new(&s.settings.add_filter)
                 .label("Filter")
-                .w_full()
-                .placeholder("Filter providers…", t.text3)
-                .color(t.text)
-                .on_edit(|s: &mut App| &mut s.settings.add_filter),
+                .placeholder("Filter providers…")
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.settings.add_filter)
+                .build(k)
+                .key("provider-filter"),
         );
     pane = pane.child(
         row().key("access-chips").w_full().gap(4.0).children(
@@ -1541,13 +1541,13 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
         // field is read fresh each frame so typing keeps up.
         let needle = s.picker.filter.text.to_lowercase();
         pane = pane.child(
-            rune::text_input(&s.picker.filter, type_::LABEL)
-                .key("model-filter")
+            TextInput::new(&s.picker.filter)
                 .label("Filter")
-                .w_full()
-                .placeholder("Filter models…", t.text3)
-                .color(t.text)
-                .on_edit(|s: &mut App| &mut s.picker.filter),
+                .placeholder("Filter models…")
+                .width(None)
+                .on_edit(|s: &mut App| &mut s.picker.filter)
+                .build(k)
+                .key("model-filter"),
         );
         let mut shown = 0;
         for (index, model) in rows.iter().enumerate() {
@@ -1584,17 +1584,12 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
     let context = model
         .card
         .input_token_limit
-        .map(|limit| crate::view::format_tokens(Some(limit)))
-        .unwrap_or_else(|| "?".to_owned());
+        .map(|limit| format!("{} context", crate::view::format_tokens(Some(limit))))
+        .unwrap_or_else(|| "context n/a".to_owned());
     let price = model
         .card
         .pricing
-        .map(|p| {
-            format!(
-                "${:.2}/${:.2} per Mtok",
-                p.input_per_mtok, p.output_per_mtok
-            )
-        })
+        .map(|p| format!("${:.2}/${:.2} per 1M", p.input_per_mtok, p.output_per_mtok))
         .unwrap_or_else(|| "price n/a".to_owned());
     let selected = model.selected;
     row()
@@ -1631,33 +1626,32 @@ fn model_row(_s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) 
         })
         .child(
             col()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(model.card.display_name.clone())
+                        .truncate()
                         .font(type_::LABEL)
                         .color(if selected { t.accent_text } else { t.text }),
                 )
                 .child(
                     row()
+                        .w_full()
                         .gap(space::S2)
                         .center_y()
                         .child(
-                            text(model.instance.clone())
-                                .font(type_::SECTION)
-                                .color(t.text3),
+                            el().grow(1.0).min_w(0.0).child(
+                                text(model.instance.clone())
+                                    .truncate()
+                                    .font(type_::SECTION)
+                                    .color(t.text3),
+                            ),
                         )
-                        .child(
-                            text(model.card.id.clone())
-                                .truncate()
-                                .font(crate::view::mono_ui())
-                                .color(t.text3),
-                        ),
+                        .child(text(context).font(crate::view::mono_ui()).color(t.text3))
+                        .child(text(price).font(crate::view::mono_ui()).color(t.text3)),
                 ),
         )
-        .child(rune::el().grow(1.0).min_w(0.0))
-        .child(text(context).font(crate::view::mono_ui()).color(t.text3))
-        .child(text(price).font(crate::view::mono_ui()).color(t.text3))
-        .children(selected.then(|| icon(&icons::SPARKLES, 13.0).color(t.accent_text)))
 }
 
 // --- MCP -----------------------------------------------------------------
@@ -2493,26 +2487,27 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
                 .padding(space::S3),
         ],
     };
-    let filter = rune::text_input(&s.picker.filter, type_::LABEL)
-        .key("model-filter")
+    let filter = TextInput::new(&s.picker.filter)
         .label("Filter")
-        .w_full()
-        .placeholder("Filter models…", t.text3)
-        .color(t.text)
-        .on_edit(|s: &mut App| &mut s.picker.filter);
+        .placeholder("Filter models…")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.picker.filter)
+        .build(k)
+        .key("model-filter");
     rune_kit::Popover::new("model-picker")
         .anchor_key("status-model")
         .placement(rune_kit::Placement::TopStart)
         .open(true)
         .width(420.0)
         .child(
-            col()
-                .w_full()
-                .child(filter.padding(space::S3))
-                .max_h(420.0)
-                .scroll(rune::ScrollSpec::default())
-                .gap(2.0)
-                .children(rows),
+            col().w_full().gap(space::S2).child(filter).child(
+                col()
+                    .w_full()
+                    .max_h(360.0)
+                    .scroll(rune::ScrollSpec::default())
+                    .gap(2.0)
+                    .children(rows),
+            ),
         )
         .build(k, layer);
 }
