@@ -329,18 +329,20 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
             },
         ));
     if s.sidebar_open {
-        sidebar_controls = sidebar_controls.w(SIDEBAR_W).child(spacer());
+        sidebar_controls = sidebar_controls
+            .w(SIDEBAR_W)
+            .child(spacer())
+            .child(title_button(
+                s,
+                "tb-new",
+                "New conversation (Ctrl+N)",
+                &icons::PLUS,
+                t,
+                |s: &mut App| {
+                    s.cmds.send(crate::state::Cmd::NewSession).ok();
+                },
+            ));
     }
-    sidebar_controls = sidebar_controls.child(title_button(
-        s,
-        "tb-new",
-        "New conversation (Ctrl+N)",
-        &icons::PLUS,
-        t,
-        |s: &mut App| {
-            s.cmds.send(crate::state::Cmd::NewSession).ok();
-        },
-    ));
 
     let mut bar = row()
         .key("titlebar")
