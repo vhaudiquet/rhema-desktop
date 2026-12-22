@@ -1074,13 +1074,15 @@ impl Worker {
             || self.prefs.content_font != incoming.content_font
             || self.prefs.content_size != incoming.content_size
             || self.prefs.environment_models != incoming.environment_models
-            || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id;
+            || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id
+            || self.prefs.favorite_models != incoming.favorite_models;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
         self.prefs.window_size = incoming.window_size;
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;
+        self.prefs.favorite_models = incoming.favorite_models;
         self.prefs.chatgpt_host_id = incoming
             .chatgpt_host_id
             .or(self.prefs.chatgpt_host_id.take());
@@ -2364,6 +2366,22 @@ mod tests {
                     .get(&config::model_scope(Some("other")))
                     .map(String::as_str),
                 Some("other/new")
+            );
+        }
+
+        #[test]
+        fn favorite_models_replace_from_ui_prefs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, _events) = worker(dir.path(), None, LocalBackend::Embedded);
+            worker.prefs.favorite_models = vec!["old/model".to_owned()];
+            worker.prefs_changed(config::Prefs {
+                favorite_models: vec!["zai/glm-5.3".to_owned()],
+                ..Default::default()
+            });
+            assert_eq!(worker.prefs.favorite_models, vec!["zai/glm-5.3".to_owned()]);
+            assert_eq!(
+                config::load_prefs(&worker.cfg.home).favorite_models,
+                vec!["zai/glm-5.3".to_owned()]
             );
         }
 

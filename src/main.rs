@@ -329,11 +329,13 @@ fn main() {
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::Models;
             s.catalog = CatalogState::Ready(fake_catalog());
+            s.prefs.favorite_models = demo_favorites();
         }),
         ("picker", |s: &mut App| {
             demo_rows(s);
             s.picker.open = true;
             s.catalog = CatalogState::Ready(fake_catalog());
+            s.prefs.favorite_models = demo_favorites();
         }),
         ("attachments", |s: &mut App| {
             demo_rows(s);
@@ -636,6 +638,14 @@ fn remote_settings_scene(s: &mut App) {
     );
 }
 
+/// Two starred picks in the picker and remote-models fixtures.
+fn demo_favorites() -> Vec<String> {
+    vec![
+        "zai/glm-5.3".to_owned(),
+        "opencode/deepseek-v4.1-flash".to_owned(),
+    ]
+}
+
 /// A catalog over two instances, for the picker scene's snapshot.
 fn fake_catalog() -> Vec<crate::state::ModelRow> {
     let card = |id: &str, name: &str, limit: u64, price: (f64, f64)| rhema_provider::ModelCard {
@@ -658,7 +668,7 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
     let mut rows = Vec::new();
     for (instance, picks) in [
         (
-            "glm-coding-plan",
+            "zai",
             [
                 ("glm-5.3-flash", "GLM 5.3 Flash", 204_000, (0.15, 0.60)),
                 ("glm-5.3", "GLM 5.3", 204_000, (0.80, 2.40)),
@@ -666,9 +676,14 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
             ],
         ),
         (
-            "opencode-go",
+            "opencode",
             [
-                ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 168_000, (0.28, 0.42)),
+                (
+                    "deepseek-v4.1-flash",
+                    "DeepSeek V4.1 Flash",
+                    168_000,
+                    (0.28, 0.42),
+                ),
                 ("deepseek-v4.1", "DeepSeek V4.1", 168_000, (0.55, 2.19)),
                 ("kimi-k3", "Kimi K3", 262_000, (0.60, 2.50)),
             ],
@@ -678,7 +693,7 @@ fn fake_catalog() -> Vec<crate::state::ModelRow> {
             rows.push(crate::state::ModelRow {
                 card: card(id, name, limit, price),
                 instance: instance.into(),
-                selected: id == "glm-5.3-flash" && instance == "glm-coding-plan",
+                selected: id == "glm-5.3-flash" && instance == "zai",
             });
         }
     }

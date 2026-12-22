@@ -442,6 +442,9 @@ pub struct Prefs {
     /// Stable `ext_agent_host_id` sent on every ChatGPT sign-in.
     #[serde(default)]
     pub chatgpt_host_id: Option<String>,
+    /// Qualified model picks starred in the model picker.
+    #[serde(default)]
+    pub favorite_models: Vec<String>,
 }
 
 const LOCAL_MODEL_SCOPE: &str = "local";
@@ -597,6 +600,21 @@ mod prefs_tests {
             host: "dev@example.com".to_owned(),
             ..crate::remote::RemoteEnvironment::empty()
         }
+    }
+
+    #[test]
+    fn favorites_survive_a_prefs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under_home(dir.path());
+        let prefs = Prefs {
+            favorite_models: vec!["zai/glm-5.3".to_owned(), "opencode/kimi-k3".to_owned()],
+            ..Prefs::default()
+        };
+        save_prefs(&home, &prefs);
+        assert_eq!(
+            load_prefs(&home).favorite_models,
+            vec!["zai/glm-5.3".to_owned(), "opencode/kimi-k3".to_owned()]
+        );
     }
 
     #[test]

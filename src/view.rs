@@ -1801,24 +1801,31 @@ fn active_provider_icon(s: &App) -> &'static rune::Icon {
 /// becomes `opencode-go`). Match that against the provider rows first, then
 /// the local profile, then the catalog kinds.
 fn provider_icon_for_instance(s: &App, instance: &str) -> Option<&'static rune::Icon> {
-    use crate::state::{lookup_provider_icon, normalize_instance_name};
+    provider_entry_for_instance(s, instance).map(|entry| entry.icon)
+}
+
+/// The catalog entry behind a model row's instance namespace, matching the
+/// provider rows first and then the local profile's saved instances.
+pub(crate) fn provider_entry_for_instance(
+    s: &App,
+    instance: &str,
+) -> Option<&'static crate::state::ProviderEntry> {
+    use crate::state::{lookup_provider_entry, normalize_instance_name};
     let wanted = normalize_instance_name(instance);
     if let Some(rows) = s.provider_rows.as_ref()
         && let Some(row) = rows
             .iter()
             .find(|row| normalize_instance_name(&row.name) == wanted)
-        && let Some(icon) = lookup_provider_icon(&row.kind)
+        && let Some(entry) = lookup_provider_entry(&row.kind)
     {
-        return Some(icon);
+        return Some(entry);
     }
     let profile = s.cfg.profile();
-    if let Some((name, entry)) = profile.active_instance()
-        && normalize_instance_name(name) == wanted
-        && let Some(icon) = lookup_provider_icon(&entry.provider)
-    {
-        return Some(icon);
-    }
-    None
+    profile
+        .instances
+        .iter()
+        .find(|(name, _)| normalize_instance_name(name) == wanted)
+        .and_then(|(_, entry)| lookup_provider_entry(&entry.provider))
 }
 
 /// The model name the status bar spells: the catalog's display name when

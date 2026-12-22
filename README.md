@@ -54,10 +54,13 @@ rendered) instead of a terminal grid.
   without a restart. Twelve kinds are supported, from Anthropic and
   OpenAI to a local llama.cpp server.
 - **Models** come from the active environment's live session selects
-  across every provider instance. Click a row to switch. The desktop
-  saves the qualified choice per environment and reapplies it when that
-  environment attaches or loads a session. Pricing, context window, and
-  the vision verdict follow the agent's model metadata.
+  across every provider instance. Click a row to switch. The picker
+  searches by name or id, filters by provider from its left rail, and
+  stars favorites, which save in the desktop prefs and sort above the
+  rest. The desktop saves the qualified choice per environment and
+  reapplies it when that environment attaches or loads a session.
+  Pricing, context window, and the vision verdict follow the agent's
+  model metadata.
 - **MCP** settings live in the same store as the terminal. The
   settings sheet lists stdio and HTTP servers, adds and removes them,
   and mutes them without exposing environment or header values.

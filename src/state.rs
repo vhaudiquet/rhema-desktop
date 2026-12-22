@@ -401,10 +401,12 @@ pub fn provider_icon(kind: &str) -> &'static rune::Icon {
 
 /// The catalog mark for a provider kind, when the kind is known.
 pub fn lookup_provider_icon(kind: &str) -> Option<&'static rune::Icon> {
-    PROVIDER_CATALOG
-        .iter()
-        .find(|entry| entry.kind == kind)
-        .map(|entry| entry.icon)
+    lookup_provider_entry(kind).map(|entry| entry.icon)
+}
+
+/// The catalog entry for a provider kind, when the kind is known.
+pub fn lookup_provider_entry(kind: &str) -> Option<&'static ProviderEntry> {
+    PROVIDER_CATALOG.iter().find(|entry| entry.kind == kind)
 }
 
 /// The spelling ACP model namespaces use for an instance name: lowercased,
@@ -421,8 +423,14 @@ pub fn normalize_instance_name(name: &str) -> String {
 /// the longest catalog kind that prefixes the normalized namespace (so
 /// `opencode-go` resolves to OpenCode Go rather than falling back to bot).
 pub fn instance_provider_icon(namespace: &str) -> Option<&'static rune::Icon> {
-    if let Some(icon) = lookup_provider_icon(namespace) {
-        return Some(icon);
+    instance_provider_entry(namespace).map(|entry| entry.icon)
+}
+
+/// The catalog entry for an ACP instance namespace: exact kinds win, else
+/// the longest catalog kind that prefixes the normalized name.
+pub fn instance_provider_entry(namespace: &str) -> Option<&'static ProviderEntry> {
+    if let Some(entry) = lookup_provider_entry(namespace) {
+        return Some(entry);
     }
     let normalized = normalize_instance_name(namespace);
     PROVIDER_CATALOG
@@ -433,7 +441,6 @@ pub fn instance_provider_icon(namespace: &str) -> Option<&'static rune::Icon> {
                 .is_some_and(|rest| rest.starts_with('-'))
         })
         .max_by_key(|entry| entry.kind.len())
-        .map(|entry| entry.icon)
 }
 
 /// The access chips: all, then one per access kind.
@@ -447,6 +454,11 @@ pub struct ModelPicker {
     /// The filter field, read fresh each frame so typing narrows the
     /// list.
     pub filter: rune::TextEdit,
+    /// The provider namespace the left rail narrows to, or every provider
+    /// when unset.
+    pub provider: Option<String>,
+    /// Whether the rail's star shows only favorited models.
+    pub favorites_only: bool,
 }
 
 /// The project switcher popover's state.
