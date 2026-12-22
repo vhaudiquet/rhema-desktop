@@ -1985,7 +1985,7 @@ fn status_cost(s: &App, t: &Theme) -> El {
 /// one for the profile's active instance.
 fn status_allowance(s: &App, t: &Theme) -> Option<El> {
     let instance = s.backend.as_ref()?.instance.as_deref()?;
-    let allowance = s.provider_allowances.get(instance)?;
+    let (name, allowance) = allowance_for_instance(&s.provider_allowances, instance)?;
     let mut badge = allowance.amount.clone();
     if !allowance.kind.is_empty() {
         badge.push(' ');
@@ -1993,7 +1993,7 @@ fn status_allowance(s: &App, t: &Theme) -> Option<El> {
     }
     Some(
         status_item("status-allowance")
-            .help(format!("{instance} allowance: {badge}"))
+            .help(format!("{name} allowance: {badge}"))
             .shrink()
             .child(icon(&icons::WALLET, 13.0).color(t.text3))
             .child(
@@ -2004,6 +2004,31 @@ fn status_allowance(s: &App, t: &Theme) -> Option<El> {
                     .truncate(),
             ),
     )
+}
+
+/// The active instance's reported allowance. ACP names the backend
+/// instance by its normalized model namespace (`opencode-go`), while the
+/// usage map is keyed by the user's instance name (`OpenCode Go`).
+fn allowance_for_instance<'a>(
+    allowances: &'a std::collections::BTreeMap<String, crate::state::ProviderAllowance>,
+    instance: &str,
+) -> Option<(&'a str, &'a crate::state::ProviderAllowance)> {
+    if let Some((name, allowance)) = allowances.get_key_value(instance)
+        && !allowance.amount.trim().is_empty()
+    {
+        return Some((name.as_str(), allowance));
+    }
+    let wanted = crate::state::normalize_instance_name(instance);
+    if wanted.is_empty() {
+        return None;
+    }
+    allowances
+        .iter()
+        .find(|(name, allowance)| {
+            crate::state::normalize_instance_name(name) == wanted
+                && !allowance.amount.trim().is_empty()
+        })
+        .map(|(name, allowance)| (name.as_str(), allowance))
 }
 
 /// The live agent state: connecting, a disconnected remote environment, or
@@ -2369,6 +2394,44 @@ mod tests {
         let (label, fraction) = context_status(Some(900), Some(1_000)).unwrap();
         assert_eq!(label, "900/1000 (90.0%)");
         assert!(fraction >= 0.85);
+    }
+
+    #[test]
+    fn allowance_lookup_matches_normalized_instance_names() {
+        let map = std::collections::BTreeMap::from([
+            (
+                "OpenCode Go".to_owned(),
+                crate::state::ProviderAllowance {
+                    amount: "$4.12".to_owned(),
+                    kind: String::new(),
+                },
+            ),
+            (
+                "Z.ai Plan".to_owned(),
+                crate::state::ProviderAllowance {
+                    amount: "238/300".to_owned(),
+                    kind: "premium".to_owned(),
+                },
+            ),
+        ]);
+        let (name, allowance) = allowance_for_instance(&map, "opencode-go").unwrap();
+        assert_eq!(name, "OpenCode Go");
+        assert_eq!(allowance.amount, "$4.12");
+        let (name, allowance) = allowance_for_instance(&map, "z.ai-plan").unwrap();
+        assert_eq!(name, "Z.ai Plan");
+        assert_eq!(allowance.kind, "premium");
+        assert!(allowance_for_instance(&map, "OpenCode Go").is_some());
+        assert!(allowance_for_instance(&map, "unsupported").is_none());
+
+        let empty = std::collections::BTreeMap::from([(
+            "Unsupported".to_owned(),
+            crate::state::ProviderAllowance {
+                amount: "  ".to_owned(),
+                kind: String::new(),
+            },
+        )]);
+        assert!(allowance_for_instance(&empty, "unsupported").is_none());
+        assert!(allowance_for_instance(&empty, "Unsupported").is_none());
     }
 
     #[test]
