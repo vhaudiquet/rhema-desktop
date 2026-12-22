@@ -520,6 +520,27 @@ pub struct ViewingImage {
     pub natural: [f32; 2],
 }
 
+/// The inline rename field over one sidebar session.
+#[derive(Debug, Clone)]
+pub struct RenamingSession {
+    /// The session's path key.
+    pub key: String,
+    /// The session's generated title, used to clear a custom name.
+    pub default_title: String,
+    pub edit: TextEdit,
+}
+
+/// The open sidebar context menu and the session it targets.
+#[derive(Debug, Clone)]
+pub struct SessionMenu {
+    pub key: String,
+    /// The session's current sidebar name.
+    pub title: String,
+    /// The session's generated title.
+    pub default_title: String,
+    pub point: rune::PointerPress,
+}
+
 /// The whole window state. Shared fields are reached through `Deref`;
 /// chrome and edit controls remain local to this window.
 pub struct App {
@@ -554,6 +575,10 @@ pub struct App {
     pub image_zoom: rune_kit::ImageZoom,
     /// The markdown image open in the preview, if any.
     pub viewing: Option<ViewingImage>,
+    /// The open sidebar session context menu, if any.
+    pub session_menu: Option<SessionMenu>,
+    /// The sidebar session being renamed inline, if any.
+    pub renaming_session: Option<RenamingSession>,
 }
 
 impl Deref for App {
@@ -571,6 +596,63 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// The sidebar name for a session: its saved custom name, else the
+    /// title the agent reports.
+    pub fn session_title<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.prefs
+            .session_titles
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(fallback)
+    }
+
+    /// Opens the inline rename field over a sidebar session with the
+    /// cursor in it and its current name selected.
+    pub fn begin_session_rename(&mut self, key: &str, current: &str, default_title: &str) {
+        self.session_menu = None;
+        let mut edit = TextEdit::default();
+        edit.replace_text(current.to_owned());
+        edit.focused = true;
+        self.renaming_session = Some(RenamingSession {
+            key: key.to_owned(),
+            default_title: default_title.to_owned(),
+            edit,
+        });
+    }
+
+    /// Saves the typed sidebar name. An empty name, or the session's own
+    /// generated title, clears the custom name.
+    pub fn commit_session_rename(&mut self) {
+        let Some(rename) = self.renaming_session.take() else {
+            return;
+        };
+        let title = rename
+            .edit
+            .text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let next = (!title.is_empty() && title != rename.default_title).then_some(title);
+        let previous = self.prefs.session_titles.get(&rename.key).cloned();
+        if previous == next {
+            return;
+        }
+        match next {
+            Some(title) => {
+                self.prefs.session_titles.insert(rename.key, title);
+            }
+            None => {
+                self.prefs.session_titles.remove(&rename.key);
+            }
+        }
+        crate::save_ui_prefs(self);
+    }
+
+    /// Closes the inline rename field without saving the edit.
+    pub fn cancel_session_rename(&mut self) {
+        self.renaming_session = None;
+    }
+
     /// Whether session `id` has an unsent composer prompt or attachment.
     pub fn session_has_draft(&self, id: &str) -> bool {
         if self.active_session.as_deref() == Some(id) {

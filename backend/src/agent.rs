@@ -1073,7 +1073,8 @@ impl Worker {
             || self.prefs.content_size != incoming.content_size
             || self.prefs.environment_models != incoming.environment_models
             || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id
-            || self.prefs.favorite_models != incoming.favorite_models;
+            || self.prefs.favorite_models != incoming.favorite_models
+            || self.prefs.session_titles != incoming.session_titles;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
@@ -1081,6 +1082,7 @@ impl Worker {
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;
         self.prefs.favorite_models = incoming.favorite_models;
+        self.prefs.session_titles = incoming.session_titles;
         self.prefs.chatgpt_host_id = incoming
             .chatgpt_host_id
             .or(self.prefs.chatgpt_host_id.take());
@@ -2388,6 +2390,34 @@ mod tests {
             assert_eq!(
                 config::load_prefs(&worker.cfg.home).favorite_models,
                 vec!["zai/glm-5.3".to_owned()]
+            );
+        }
+
+        #[test]
+        fn session_titles_replace_from_ui_prefs() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, _events) = worker(dir.path(), None, LocalBackend::Embedded);
+            worker.prefs_changed(config::Prefs {
+                session_titles: std::collections::BTreeMap::from([(
+                    "session.json".to_owned(),
+                    "Renamed session".to_owned(),
+                )]),
+                ..Default::default()
+            });
+            assert_eq!(
+                worker
+                    .prefs
+                    .session_titles
+                    .get("session.json")
+                    .map(String::as_str),
+                Some("Renamed session")
+            );
+            assert_eq!(
+                config::load_prefs(&worker.cfg.home)
+                    .session_titles
+                    .get("session.json")
+                    .map(String::as_str),
+                Some("Renamed session")
             );
         }
 

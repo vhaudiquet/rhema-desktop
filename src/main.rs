@@ -574,6 +574,8 @@ fn initial_state(
         gallery_pages: std::collections::HashMap::new(),
         image_zoom: rune_kit::ImageZoom::new(),
         viewing: None,
+        session_menu: None,
+        renaming_session: None,
         window_title: None,
         focused_once: false,
     }
@@ -1186,6 +1188,10 @@ fn now_ms() -> u64 {
 /// Ctrl+, opens settings, Ctrl+B the sidebar.
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match ev.key {
+        Key::Escape if s.renaming_session.is_some() => {
+            s.cancel_session_rename();
+            true
+        }
         Key::Escape if s.turn_pending() => {
             if let Some(cancel) = s.cancel.clone() {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1203,6 +1209,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
         }
         Key::Command('b') => {
             s.sidebar_open = !s.sidebar_open;
+            if !s.sidebar_open {
+                s.session_menu = None;
+            }
             s.prefs.sidebar_open = Some(s.sidebar_open);
             save_ui_prefs(s);
             true

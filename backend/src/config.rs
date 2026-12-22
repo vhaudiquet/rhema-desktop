@@ -445,6 +445,9 @@ pub struct Prefs {
     /// Qualified model picks starred in the model picker.
     #[serde(default)]
     pub favorite_models: Vec<String>,
+    /// Custom sidebar names for saved sessions, keyed by session path.
+    #[serde(default)]
+    pub session_titles: BTreeMap<String, String>,
 }
 
 const LOCAL_MODEL_SCOPE: &str = "local";
@@ -531,6 +534,9 @@ pub fn retain_model_scopes(prefs: &mut Prefs) {
 /// to attach to a target the UI cannot display.
 fn sanitize_prefs(mut prefs: Prefs) -> Prefs {
     retain_model_scopes(&mut prefs);
+    prefs
+        .session_titles
+        .retain(|_, title| !title.trim().is_empty());
     if prefs.active_environment.as_ref().is_some_and(|active| {
         !prefs
             .environments
@@ -615,6 +621,36 @@ mod prefs_tests {
             load_prefs(&home).favorite_models,
             vec!["zai/glm-5.3".to_owned(), "opencode/kimi-k3".to_owned()]
         );
+    }
+
+    #[test]
+    fn session_titles_survive_a_prefs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under_home(dir.path());
+        let prefs = Prefs {
+            session_titles: BTreeMap::from([(
+                "/cache/sessions/ws/one.json".to_owned(),
+                "Release checklist".to_owned(),
+            )]),
+            ..Prefs::default()
+        };
+        save_prefs(&home, &prefs);
+        assert_eq!(
+            load_prefs(&home)
+                .session_titles
+                .get("/cache/sessions/ws/one.json")
+                .map(String::as_str),
+            Some("Release checklist")
+        );
+    }
+
+    #[test]
+    fn blank_session_titles_are_dropped_on_load() {
+        let prefs = Prefs {
+            session_titles: BTreeMap::from([("session.json".to_owned(), "   ".to_owned())]),
+            ..Prefs::default()
+        };
+        assert!(sanitize_prefs(prefs).session_titles.is_empty());
     }
 
     #[test]

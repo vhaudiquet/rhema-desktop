@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Loader, Markdown, ScrollBar, Spinner, root};
+use rune_kit::{Loader, Markdown, ScrollBar, Spinner, TextInput, context_menu, root};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -43,11 +43,15 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(el().w_full().h(TITLEBAR_H))
         .child(el().key("hairline-title").w_full().h(HAIR).fill(t.border))
         .child(main_pane(s, cx, &t, &k));
+    let sidebar_el = s.sidebar_open.then(|| {
+        let el = sidebar(s, &t, &k);
+        session_menu(s, &t, &k, el, &mut overlays)
+    });
     let body = row()
         .key("body")
         .grow(1.0)
         .min_h(0.0)
-        .children(s.sidebar_open.then(|| sidebar(s, &t)))
+        .children(sidebar_el)
         .child(main_column);
 
     let shell = col()
@@ -287,6 +291,9 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
             t,
             |s: &mut App| {
                 s.sidebar_open = !s.sidebar_open;
+                if !s.sidebar_open {
+                    s.session_menu = None;
+                }
             },
         ));
     if s.sidebar_open {
@@ -350,7 +357,7 @@ fn title_button(
 
 // --- Sidebar -------------------------------------------------------------
 
-fn sidebar(s: &App, t: &Theme) -> El {
+fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let sessions = s.sidebar_sessions();
     let mut list = col()
         .key("session-list")
@@ -381,7 +388,7 @@ fn sidebar(s: &App, t: &Theme) -> El {
             ));
         if !collapsed {
             for &index in &group.sessions {
-                block = block.child(session_row(s, t, &sessions, index));
+                block = block.child(session_row(s, t, k, &sessions, index));
             }
         }
         list = list.child(block);
@@ -616,21 +623,32 @@ fn workspace_header(
         )
 }
 
-fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index: usize) -> El {
+fn session_row(
+    s: &App,
+    t: &Theme,
+    k: &rune_kit::Kit,
+    sessions: &[crate::state::SessionRow],
+    index: usize,
+) -> El {
     let session = &sessions[index];
     let path = session.path.clone();
     let key = session.path.to_string_lossy().into_owned();
     let active = session.active;
     let running = s.session_busy(&key) || (active && s.turn_pending());
     let drafted = s.session_has_draft(&key);
-    let title = one_line(&session.title);
+    let default_title = one_line(&session.title);
+    let title = one_line(s.session_title(&key, &default_title));
+    let editing = s
+        .renaming_session
+        .as_ref()
+        .is_some_and(|rename| rename.key == key);
     let metadata = ago_text(session.saved_ms);
     let bg = if active {
         t.elevated
     } else {
         Color::TRANSPARENT
     };
-    row()
+    let mut row = row()
         .key(format!("session-{index}"))
         .w_full()
         .pl(space::S2 + 14.0 + space::S2)
@@ -640,16 +658,65 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
         .center_y()
         .radius(radius::SM)
         .fill(bg)
-        .hover(t.elevated)
-        .on_press(move |s: &mut App| {
-            if s.multi_session && s.is_session_open(&key) {
-                crate::switch_to_open_session(s, &key);
-            } else if !s.loading_session {
-                s.loading_session = true;
-                s.cmds.send(crate::state::Cmd::Resume(path.clone())).ok();
-            }
-        })
-        .child(
+        .hover(t.elevated);
+    if !editing {
+        let press_key = key.clone();
+        let press_path = path.clone();
+        let menu_key = key.clone();
+        let menu_title = title.clone();
+        let menu_default_title = default_title.clone();
+        row = row
+            .on_press(move |s: &mut App| {
+                if s.multi_session && s.is_session_open(&press_key) {
+                    crate::switch_to_open_session(s, &press_key);
+                } else if !s.loading_session {
+                    s.loading_session = true;
+                    let _ = s.cmds.send(crate::state::Cmd::Resume(press_path.clone()));
+                }
+            })
+            .on_secondary_press(
+                move |s: &mut App, press: rune::PointerPress, _tx: &mut Tx| {
+                    s.session_menu = Some(crate::state::SessionMenu {
+                        key: menu_key.clone(),
+                        title: menu_title.clone(),
+                        default_title: menu_default_title.clone(),
+                        point: press,
+                    });
+                },
+            );
+    }
+    let mut row = if editing {
+        let edit = &s
+            .renaming_session
+            .as_ref()
+            .expect("the rename field is open")
+            .edit;
+        row.child(
+            TextInput::new(edit)
+                .label("Session name")
+                .plain()
+                .width(None)
+                .select_all_on_focus(true)
+                .without_field_menu()
+                .on_edit_opt(|s: &mut App| {
+                    s.renaming_session.as_mut().map(|rename| &mut rename.edit)
+                })
+                .on_submit(|s: &mut App, _tx: &mut Tx| s.commit_session_rename())
+                .on_blur(|s: &mut App, _tx: &mut Tx| s.commit_session_rename())
+                .on_key(|s: &mut App, ev: &rune::KeyEvent, _tx: &mut Tx| {
+                    if ev.key == rune::Key::Escape {
+                        s.cancel_session_rename();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .build(k)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+    } else {
+        row.child(
             text(title)
                 .font(type_::LABEL)
                 .truncate()
@@ -657,16 +724,37 @@ fn session_row(s: &App, t: &Theme, sessions: &[crate::state::SessionRow], index:
                 .min_w(0.0)
                 .color(if active { t.accent_text } else { t.text }),
         )
-        .child(
-            if running {
-                text("Running").color(t.running)
-            } else if drafted {
-                text("Drafted").color(t.info)
-            } else {
-                text(metadata).color(t.text3)
-            }
-            .font(type_::MONO_CAPTION.mono()),
+    };
+    row = row.child(
+        if running {
+            text("Running").color(t.running)
+        } else if drafted {
+            text("Drafted").color(t.info)
+        } else {
+            text(metadata).color(t.text3)
+        }
+        .font(type_::MONO_CAPTION.mono()),
+    );
+    row
+}
+
+/// The sidebar's session context menu. It mounts over the sidebar's own
+/// trigger element and closes on an outside press, Escape, or a pick.
+fn session_menu(s: &App, _t: &Theme, k: &rune_kit::Kit, trigger: El, layer: &mut Vec<El>) -> El {
+    let Some(menu) = &s.session_menu else {
+        return trigger;
+    };
+    let key = menu.key.clone();
+    let title = menu.title.clone();
+    let default_title = menu.default_title.clone();
+    context_menu("session-menu", trigger, Some(menu.point))
+        .item(
+            rune_kit::MenuItem::new("Rename").on_select(move |s: &mut App| {
+                s.begin_session_rename(&key, &title, &default_title);
+            }),
         )
+        .on_close(|s: &mut App| s.session_menu = None)
+        .build(k, layer)
 }
 
 // --- Main pane -----------------------------------------------------------
