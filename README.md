@@ -130,8 +130,9 @@ optional. SSH keys and agent forwarding stay in OpenSSH's own configuration and
 stores. The launcher finds `rhema-broker` and `rhema` with `command -v` using
 the remote SSH session's `PATH`, in its existing order. The automatically
 installed `~/.local/bin/rhema-broker` is a fallback when `PATH` has no broker.
-Interactive shell profiles do not always run for SSH commands, so make the
-executable directories available to the remote SSH `PATH`. Each saved
+SSH commands skip interactive shell profiles, so when the SSH `PATH` has no
+`rhema` the launcher runs the user's login shell to read the `PATH` from its
+startup files and searches that too. Each saved
 environment has an Edit button for its fields and title-bar icon. Icon edits
 keep the current attachment. Name, SSH, and identity-file edits reconnect an
 active environment; a new name or SSH destination does not inherit the old

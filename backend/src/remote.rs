@@ -164,6 +164,9 @@ pub fn shell_quote(value: &str) -> String {
 /// The launcher prints the remote home and the absolute socket path.
 /// Both executables are found on the remote PATH in order. The installed
 /// broker at ~/.local/bin is only a fallback when PATH has no rhema-broker.
+/// SSH commands skip interactive shell profiles, so when PATH has no rhema
+/// the launcher asks the user's login shell for its PATH (login interactive
+/// first, then interactive) and searches that too.
 fn launcher_script(environment: &RemoteEnvironment) -> String {
     let acp_args = shell_quote("acp --protocol v2");
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
@@ -206,8 +209,57 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
          if command -v \"$rhema_command\" >/dev/null 2>&1; then\n\
            rhema_command=$(command -v \"$rhema_command\")\n\
          else\n\
-           printf 'remote rhema is not installed: %s\\n' \"$rhema_command\" >&2\n\
-           exit 1\n\
+           shell=\n\
+           for candidate in \"${{SHELL:-}}\" /bin/bash /usr/bin/bash /bin/zsh /usr/bin/zsh /bin/sh; do\n\
+             [ -n \"$candidate\" ] || continue\n\
+             case \"$candidate\" in\n\
+               */*) ;;\n\
+               *) candidate=$(command -v \"$candidate\" 2>/dev/null || true) ;;\n\
+             esac\n\
+             if [ -n \"$candidate\" ] && [ -x \"$candidate\" ]; then\n\
+               shell=$candidate\n\
+               break\n\
+             fi\n\
+           done\n\
+           found=\n\
+           if [ -n \"$shell\" ]; then\n\
+             case \"${{shell##*/}}\" in\n\
+               fish) probe='string join : -- $PATH' ;;\n\
+               *) probe='printf \"%s\\n\" \"$PATH\"' ;;\n\
+             esac\n\
+             nl='\n'\n\
+             for flags in -ilc -ic; do\n\
+               if command -v timeout >/dev/null 2>&1; then\n\
+                 shell_path=$(timeout 3 \"$shell\" \"$flags\" \"$probe\" </dev/null 2>/dev/null || true)\n\
+               else\n\
+                 shell_path=$(\"$shell\" \"$flags\" \"$probe\" </dev/null 2>/dev/null || true)\n\
+               fi\n\
+               shell_path=${{shell_path##*\"$nl\"}}\n\
+               case \"$shell_path\" in\n\
+                 /*) ;;\n\
+                 *) continue ;;\n\
+               esac\n\
+               old_ifs=$IFS\n\
+               IFS=:\n\
+               for entry in $shell_path; do\n\
+                 [ -n \"$entry\" ] || continue\n\
+                 [ \"$entry\" = / ] || entry=${{entry%/}}\n\
+                 if [ -x \"$entry/$rhema_command\" ] && [ ! -d \"$entry/$rhema_command\" ]; then\n\
+                   rhema_command=\"$entry/$rhema_command\"\n\
+                   PATH=\"$shell_path\"\n\
+                   export PATH\n\
+                   found=1\n\
+                   break\n\
+                 fi\n\
+               done\n\
+               IFS=$old_ifs\n\
+               [ -z \"$found\" ] || break\n\
+             done\n\
+           fi\n\
+           if [ -z \"$found\" ]; then\n\
+             printf 'remote rhema is not installed: %s\\n' \"$rhema_command\" >&2\n\
+             exit 1\n\
+           fi\n\
          fi\n\
          nohup env RHEMA_DESKTOP_ACP_COMMAND=\"$rhema_command\" RHEMA_DESKTOP_ACP_ARGS={acp_args} \\\n\"$broker\" --broker --socket \"$socket\" --workspace \"$HOME\"{resume} \\\n>>\"$log\" 2>&1 </dev/null &\n\
          broker_pid=$!\n\
@@ -1436,7 +1488,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         write_executable(
             &ssh,
             &format!(
-                "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nHOME={}\nPATH={}\nexport HOME PATH\nexec /bin/sh -c \"$2\"\n",
+                "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\nHOME={}\nPATH={}\nSHELL=/bin/bash\nexport HOME PATH SHELL\nexec /bin/sh -c \"$2\"\n",
                 shell_quote(&remote_home.to_string_lossy()),
                 shell_quote(path)
             ),
@@ -1574,6 +1626,57 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(
             std::fs::read_to_string(home.join("selected-rhema")).unwrap(),
             format!("{}\n", path_dir.join("rhema").display())
+        );
+    }
+
+    #[test]
+    fn the_launcher_finds_rhema_through_the_users_shell_path() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        let shell_bin = temp.path().join("shell bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&shell_bin).unwrap();
+        write_broker_mock(&path_dir.join("rhema-broker"));
+        link_launcher_utilities(&path_dir);
+        write_executable(&shell_bin.join("rhema"), "#!/bin/sh\nexit 0\n");
+        std::fs::write(
+            home.join(".profile"),
+            "if [ -n \"$BASH_VERSION\" ] && [ -f \"$HOME/.bashrc\" ]; then . \"$HOME/.bashrc\"; fi\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".bashrc"),
+            format!(
+                "case $- in\n  *i*) ;;\n  *) return ;;\nesac\nexport PATH=\"$PATH:{}\"\n",
+                shell_bin.display()
+            ),
+        )
+        .unwrap();
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("selected-rhema")).unwrap(),
+            format!("{}\n", shell_bin.join("rhema").display())
         );
     }
 
