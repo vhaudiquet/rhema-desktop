@@ -1806,13 +1806,22 @@ fn status_item(key: &'static str) -> El {
     row().key(key).h_full().px(space::S2).gap(6.0).center_y()
 }
 
+fn capitalize_first(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// The current profile, shown in the sidebar section of the status bar.
 fn status_profile(s: &App, t: &Theme) -> El {
-    let label = if s.cfg.profile_name.is_empty() {
-        "local".to_owned()
+    let name = if s.cfg.profile_name.is_empty() {
+        "local"
     } else {
-        s.cfg.profile_name.clone()
+        &s.cfg.profile_name
     };
+    let label = capitalize_first(name);
     status_item("status-profile")
         .role("button")
         .label("Profile settings".to_owned())
@@ -1826,7 +1835,6 @@ fn status_profile(s: &App, t: &Theme) -> El {
             s.settings_open = true;
             s.settings.section = SettingsSection::Environments;
         })
-        .child(icon(&icons::SPARKLES, 13.0).color(t.accent_text))
         .child(
             text(label)
                 .font(mono_ui())
@@ -2358,6 +2366,13 @@ pub fn footer_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_label_starts_with_a_capital() {
+        assert_eq!(capitalize_first("personal"), "Personal");
+        assert_eq!(capitalize_first("OpenCode Go"), "OpenCode Go");
+        assert_eq!(capitalize_first(""), "");
+    }
 
     #[test]
     fn attachment_tiles_keep_their_image_aspect_ratio() {

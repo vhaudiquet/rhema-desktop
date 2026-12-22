@@ -22,7 +22,6 @@ lucide!(PANEL_LEFT, "panel-left");
 lucide!(ARROW_UP, "arrow-up");
 lucide!(PAPERCLIP, "paperclip");
 lucide!(X, "x");
-lucide!(SPARKLES, "sparkles");
 lucide!(SQUARE_TERMINAL, "square-terminal");
 lucide!(FILE_TEXT, "file-text");
 lucide!(FILE_PLUS, "file-plus");
