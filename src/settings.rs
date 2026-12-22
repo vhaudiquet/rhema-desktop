@@ -1366,7 +1366,6 @@ fn environment_row(
     let target = environment
         .as_ref()
         .map(|environment| environment.name.clone());
-    let removable = environment.is_some();
     let glyph = environment.as_ref().map(|environment| {
         icon(
             icons::environment_icon(&environment.icon).unwrap_or(&icons::GLOBE),
@@ -1389,16 +1388,6 @@ fn environment_row(
                 .variant(ButtonVariant::Outline)
                 .disabled(s.environment_connecting)
                 .on_press(move |s: &mut App| select_environment(s, target.clone()))
-                .build(k),
-        );
-    }
-    if removable && selected {
-        let reset_name = name.clone();
-        actions = actions.child(
-            Button::new("Start new")
-                .variant(ButtonVariant::Ghost)
-                .disabled(s.environment_connecting)
-                .on_press(move |s: &mut App| reset_environment_session(s, &reset_name))
                 .build(k),
         );
     }
@@ -1469,21 +1458,6 @@ fn select_environment(s: &mut App, target: Option<String>) {
         .is_err()
     {
         s.environment_connecting = false;
-        s.settings.environment_error = Some("The agent connection is closed.".to_owned());
-    }
-}
-
-fn reset_environment_session(s: &mut App, name: &str) {
-    if s.environment_connecting {
-        return;
-    }
-    s.reconnect_attempt = 0;
-    s.reconnect_due = None;
-    s.settings.environment_error = None;
-    if s.cmds
-        .send(crate::state::Cmd::ResetEnvironmentSession(name.to_owned()))
-        .is_err()
-    {
         s.settings.environment_error = Some("The agent connection is closed.".to_owned());
     }
 }
