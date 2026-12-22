@@ -579,7 +579,23 @@ pub struct App {
     pub session_menu: Option<SessionMenu>,
     /// The sidebar session being renamed inline, if any.
     pub renaming_session: Option<RenamingSession>,
+    /// How many automatic reconnect attempts have run since the last
+    /// successful attachment or manual refresh.
+    pub reconnect_attempt: usize,
+    /// When the next automatic reconnect attempt is due.
+    pub reconnect_due: Option<std::time::Instant>,
+    /// The last host network reachability reported by the window, used to
+    /// refresh a dropped remote attachment when the network returns.
+    pub network_online: Option<bool>,
 }
+
+/// Delays before the three automatic reconnect attempts after the active
+/// remote connection drops.
+pub const RECONNECT_DELAYS: [std::time::Duration; 3] = [
+    std::time::Duration::from_millis(10),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(3),
+];
 
 impl Deref for App {
     type Target = BackendState;
@@ -596,6 +612,77 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// Reconnects the active environment now, or rebuilds the local backend.
+    /// Resets the automatic retry ladder so the user gets a fresh attempt.
+    pub fn refresh_connection(&mut self) {
+        if self.environment_connecting {
+            return;
+        }
+        self.reconnect_attempt = 0;
+        self.reconnect_due = None;
+        if self.active_environment().is_some() {
+            self.send_remote_connect();
+            return;
+        }
+        self.settings.environment_error = None;
+        if self.cmds.send(Cmd::RebuildBackend).is_err() {
+            self.settings.environment_error = Some("The agent connection is closed.".to_owned());
+        }
+    }
+
+    /// Schedules the next automatic reconnect attempt after a remote failure.
+    pub fn schedule_reconnect(&mut self) {
+        if self.environment_connecting || self.active_environment().is_none() {
+            return;
+        }
+        let Some(delay) = RECONNECT_DELAYS.get(self.reconnect_attempt).copied() else {
+            return;
+        };
+        self.reconnect_attempt += 1;
+        self.reconnect_due = Some(std::time::Instant::now() + delay);
+    }
+
+    /// Sends the reconnect command for the active environment.
+    fn send_remote_connect(&mut self) {
+        let Some(target) = self
+            .active_environment()
+            .map(|environment| environment.name.clone())
+        else {
+            return;
+        };
+        self.settings.environment_error = None;
+        self.environment_connecting = true;
+        if self
+            .cmds
+            .send(Cmd::SelectEnvironment(Some(target)))
+            .is_err()
+        {
+            self.environment_connecting = false;
+            self.settings.environment_error = Some("The agent connection is closed.".to_owned());
+        }
+    }
+
+    /// Sends a due automatic reconnect attempt. Returns the time to wait
+    /// until the next attempt, if one is scheduled.
+    pub fn poll_reconnect(&mut self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let due = self.reconnect_due?;
+        if now < due {
+            return Some(due - now);
+        }
+        self.reconnect_due = None;
+        if self.environment_connecting || self.active_environment().is_none() {
+            return None;
+        }
+        self.send_remote_connect();
+        None
+    }
+
+    /// Clears the automatic retry ladder after the connection comes back.
+    pub fn cancel_reconnect(&mut self) {
+        self.reconnect_attempt = 0;
+        self.reconnect_due = None;
+    }
+
     /// The sidebar name for a session: its saved custom name, else the
     /// title the agent reports.
     pub fn session_title<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {

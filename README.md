@@ -196,11 +196,14 @@ socket directory is private, and the desktop passes an explicit forward
 that SSH config cannot clear. Closing the window closes only the SSH
 client. The remote broker keeps the session, running turn, and jobs
 alive; reopening the environment attaches to the current transcript,
-including its prompts, partial answer, and running indicator. **Start
-new** clears a stale learned session and attaches a fresh one. Removing
-the active environment returns to this machine. Quitting a local window
-still stops its local agent subprocess. The desktop waits for the worker
-and transport to close before exiting.
+including its prompts, partial answer, and running indicator. A dropped
+connection retries automatically three times after 10 ms, 1 s, and 3 s,
+and the status bar's Refresh button retries immediately. When the host
+network returns while the active environment is disconnected, the
+desktop retries too. **Start new** clears a stale learned session and
+attaches a fresh one. Removing the active environment returns to this
+machine. Quitting a local window still stops its local agent subprocess.
+The desktop waits for the worker and transport to close before exiting.
 
 ## Keys
 

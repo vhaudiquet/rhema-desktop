@@ -447,7 +447,7 @@ fn main() {
         }),
     ];
 
-    let app = rune::App::new_with(spec, move || state);
+    let app = rune::App::new_with(spec, move || state).on_network_change(on_network_change);
     let app = app
         .titlebar(rune::Titlebar::new(view::TITLEBAR_H))
         .chrome(rune::Chrome {
@@ -578,6 +578,9 @@ fn initial_state(
         renaming_session: None,
         window_title: None,
         focused_once: false,
+        reconnect_attempt: 0,
+        reconnect_due: None,
+        network_online: None,
     }
 }
 
@@ -932,6 +935,12 @@ fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
         apply_window_event(s, event);
         changed = true;
     }
+    let had_reconnect = s.reconnect_due.is_some();
+    if let Some(wait) = s.poll_reconnect(std::time::Instant::now()) {
+        tx.wake_after(wait);
+    } else if had_reconnect {
+        changed = true;
+    }
     s.markdown_images
         .set_scope(s.prefs.active_environment.clone());
     if crate::settings::poll_login(s, tx) {
@@ -962,6 +971,15 @@ fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Refreshes a dropped remote attachment when the host network returns.
+fn on_network_change(s: &mut App, status: rune::NetworkStatus, _tx: &mut Tx) {
+    let online = status.is_online();
+    let was_online = s.network_online.replace(online);
+    if online && was_online.is_some() && s.active_environment().is_some() && s.backend.is_none() {
+        s.refresh_connection();
+    }
 }
 
 /// Routes one worker event: scoped events pass the generation fence,
@@ -1070,6 +1088,16 @@ fn apply_event(s: &mut App, event: UiEvent) {
     let before_session = s.active_session.clone();
     let inner = event_payload(&event);
     let model_changed = matches!(inner, UiEvent::ModelChanged(_));
+    let connection_restored = matches!(
+        inner,
+        UiEvent::EnvironmentChanged { .. } | UiEvent::BackendReady(_) | UiEvent::BackendSnapshot(_)
+    );
+    let environment_connecting = matches!(inner, UiEvent::EnvironmentConnecting(true));
+    let backend_failed = matches!(inner, UiEvent::BackendFailed(_));
+    let failed_target = match inner {
+        UiEvent::EnvironmentFailed { target, .. } => Some(target.clone()),
+        _ => None,
+    };
     let restore_scoped_model = active_target
         && match inner {
             UiEvent::BackendReady(_) => true,
@@ -1150,6 +1178,24 @@ fn apply_event(s: &mut App, event: UiEvent) {
         stash_draft(s, before_session.as_deref());
         restore_draft(s, after_session.as_deref());
         persist_drafts(s);
+    }
+    if connection_restored {
+        s.cancel_reconnect();
+    }
+    if environment_connecting {
+        s.reconnect_due = None;
+    }
+    if (backend_failed || failed_target.is_some())
+        && s.backend.is_none()
+        && s.active_environment().is_some()
+    {
+        let retry = match &failed_target {
+            Some(target) => target.as_deref() == s.prefs.active_environment.as_deref(),
+            None => true,
+        };
+        if retry {
+            s.schedule_reconnect();
+        }
     }
     if model_changed && active_target {
         save_ui_prefs(s);

@@ -66,6 +66,7 @@ lucide!(CPU, "cpu");
 
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");
+lucide!(REFRESH_CW, "refresh-cw");
 
 macro_rules! provider {
     ($name:ident, $file:literal) => {

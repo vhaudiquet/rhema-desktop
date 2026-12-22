@@ -1217,6 +1217,8 @@ fn select_environment(s: &mut App, target: Option<String>) {
     if s.environment_connecting {
         return;
     }
+    s.reconnect_attempt = 0;
+    s.reconnect_due = None;
     s.environment_connecting = true;
     s.settings.environment_error = None;
     if s.cmds
@@ -1232,6 +1234,8 @@ fn reset_environment_session(s: &mut App, name: &str) {
     if s.environment_connecting {
         return;
     }
+    s.reconnect_attempt = 0;
+    s.reconnect_due = None;
     s.settings.environment_error = None;
     if s.cmds
         .send(crate::state::Cmd::ResetEnvironmentSession(name.to_owned()))

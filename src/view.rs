@@ -874,13 +874,35 @@ fn empty_state(s: &App, t: &Theme, _k: &rune_kit::Kit) -> El {
         parts.push(
             text(if s.environment_connecting {
                 format!("Connecting to {}…", environment.host)
+            } else if s.reconnect_due.is_some() {
+                format!("Reconnecting to {}…", environment.host)
             } else {
-                "The remote broker is not connected. Open Settings, then Environments, to retry."
-                    .to_owned()
+                "The remote broker is not connected.".to_owned()
             })
             .font(type_::BODY)
             .color(t.text2)
             .wrap(),
+        );
+    }
+    if remote_disconnected && !s.environment_connecting {
+        parts.push(
+            el().key("refresh-connection")
+                .role("button")
+                .label("Refresh connection")
+                .h(30.0)
+                .px(space::S3)
+                .center_y()
+                .gap(6.0)
+                .radius(radius::SM)
+                .fill(t.accent)
+                .hover(t.accent.alpha(0.85))
+                .on_press(|s: &mut App| s.refresh_connection())
+                .child(icon(&icons::REFRESH_CW, 14.0).color(t.on_accent))
+                .child(
+                    text("Refresh connection")
+                        .font(type_::LABEL)
+                        .color(t.on_accent),
+                ),
         );
     }
     if onboarding {
@@ -2040,7 +2062,11 @@ fn status_state(s: &App, t: &Theme) -> Option<El> {
         if s.active_environment().is_none() {
             return None;
         }
-        ("Disconnected".to_owned(), t.error, false)
+        if s.reconnect_due.is_some() {
+            ("Reconnecting…".to_owned(), t.warn, false)
+        } else {
+            ("Disconnected".to_owned(), t.error, false)
+        }
     } else if s.turn_pending() {
         let (mut label, color) = if let Some(live) = s.live.as_ref() {
             match live.phase {
@@ -2074,15 +2100,31 @@ fn status_state(s: &App, t: &Theme) -> Option<El> {
                 .build(&palette::kit(*t)),
         );
     }
-    Some(
-        item.child(
-            text(label)
-                .font(mono_ui())
-                .color(color)
-                .min_w(0.0)
-                .truncate(),
-        ),
-    )
+    item = item.child(
+        text(label)
+            .font(mono_ui())
+            .color(color)
+            .min_w(0.0)
+            .truncate(),
+    );
+    if s.backend.is_none() && s.active_environment().is_some() && !s.environment_connecting {
+        item = item.child(
+            el().key("status-refresh")
+                .role("button")
+                .label("Refresh connection")
+                .help("Refresh connection")
+                .h(20.0)
+                .px(space::S2)
+                .center_y()
+                .gap(5.0)
+                .radius(radius::SM)
+                .hover(t.elevated)
+                .on_press(|s: &mut App| s.refresh_connection())
+                .child(icon(&icons::REFRESH_CW, 12.0).color(t.text2))
+                .child(text("Refresh").font(type_::LABEL).color(t.text2)),
+        );
+    }
+    Some(item)
 }
 
 fn spacer() -> El {
