@@ -39,6 +39,12 @@ rendered) instead of a terminal grid.
   mark, model name, and chevron), thinking effort, context gauge,
   session cost, and remaining allowance on the right. The model item
   opens the catalog above the bar.
+- **Command palette**: Cmd+K on macOS and Ctrl+K on Windows and Linux
+  opens a filterable list of window actions: new conversation, cancel the
+  running turn, attach images, switch model, thinking effort, theme,
+  settings pages, projects, and saved sessions. Type to filter, Up and Down
+  move the highlight, Enter runs the command, and Escape or the same
+  shortcut closes it.
 - **Profiles** live in the shared config's `profiles` map. The Profiles
   settings page lists each profile with its provider, model, key state,
   and the active one. Switch rebuilds the backend on the selected
@@ -227,6 +233,7 @@ The desktop waits for the worker and transport to close before exiting.
 | ctrl+n | new conversation |
 | ctrl+b | toggle the session sidebar |
 | ctrl+, | open settings |
+| cmd+k / ctrl+k | open the command palette |
 
 ## Layout
 

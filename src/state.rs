@@ -534,6 +534,38 @@ pub struct WorkspacePicker {
     pub open: bool,
 }
 
+/// The command palette's state: whether it is open, its filter field, and
+/// the highlighted row.
+#[derive(Debug, Clone, Default)]
+pub struct CommandPalette {
+    pub open: bool,
+    pub filter: TextEdit,
+    pub active: usize,
+}
+
+impl CommandPalette {
+    /// Opens the palette with an empty filter and the first row highlighted.
+    pub fn show(&mut self) {
+        self.open = true;
+        self.filter.replace_text("");
+        self.active = 0;
+    }
+
+    /// Closes the palette.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Opens a closed palette, closes an open one.
+    pub fn toggle(&mut self) {
+        if self.open {
+            self.close();
+        } else {
+            self.show();
+        }
+    }
+}
+
 /// A markdown image open in the full-window preview.
 #[derive(Clone)]
 pub struct ViewingImage {
@@ -584,6 +616,7 @@ pub struct App {
     /// Whether the status bar's thinking-effort dropdown is open.
     pub effort_picker: bool,
     pub workspace_picker: WorkspacePicker,
+    pub palette: CommandPalette,
     pub window_title: Option<String>,
     pub focused_once: bool,
     pub test_prompt: Option<String>,

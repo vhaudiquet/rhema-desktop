@@ -71,6 +71,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     effort_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
     image_preview(s, cx, &k, &mut overlays);
+    crate::commands::palette(s, &t, &k, &mut overlays);
     root(shell, overlays)
 }
 
@@ -523,7 +524,10 @@ fn visible_sessions(
         .collect()
 }
 
-fn workspace_label(workspace: Option<&std::path::Path>, home: Option<&std::path::Path>) -> String {
+pub(crate) fn workspace_label(
+    workspace: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> String {
     let Some(workspace) = workspace else {
         return "Other workspaces".to_owned();
     };
@@ -541,16 +545,16 @@ fn workspace_key(workspace: Option<&std::path::Path>) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkspaceOption {
-    workspace: std::path::PathBuf,
-    label: String,
-    sessions: usize,
+pub(crate) struct WorkspaceOption {
+    pub workspace: std::path::PathBuf,
+    pub label: String,
+    pub sessions: usize,
 }
 
 /// Every project offered by the title-bar switcher. The current project
 /// leads, then the workspaces with their newest sessions first. Sessions
 /// without a saved workspace stay in the sidebar's ungrouped bucket.
-fn workspace_options(
+pub(crate) fn workspace_options(
     sessions: &[crate::state::SessionRow],
     current: &std::path::Path,
     home: Option<&std::path::Path>,
@@ -1475,7 +1479,7 @@ fn live_job_row(t: &Theme, job: &LiveJob) -> El {
         )
 }
 
-fn one_line(value: &str) -> String {
+pub(crate) fn one_line(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1558,38 +1562,7 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .size(28.0, 28.0)
         .center()
         .radius(radius::SM)
-        .on_press(|s: &mut App, tx: &mut Tx| {
-            if !s.vision_enabled() {
-                s.notices.push(crate::state::Notice {
-                    text: "this agent or model does not accept images".to_owned(),
-                    kind: crate::state::NoticeKind::Info,
-                });
-                return;
-            }
-            let options = rune::FileDialogOptions {
-                title: "Attach images".into(),
-                filters: vec![(
-                    "Images".into(),
-                    ["png", "jpg", "jpeg", "gif", "webp"]
-                        .iter()
-                        .map(|ext| (*ext).to_owned())
-                        .collect(),
-                )],
-                ..Default::default()
-            };
-            tx.pick_files(
-                options,
-                |s: &mut App, answer: rune::FileHandlesResult, _tx: &mut Tx| {
-                    let Ok(Some(handles)) = answer else {
-                        return;
-                    };
-                    let room = 6usize.saturating_sub(s.pending.len());
-                    for handle in handles.into_iter().take(room) {
-                        attach_file(s, &handle);
-                    }
-                },
-            );
-        })
+        .on_press(pick_images)
         .child(icon(&icons::PAPERCLIP, 14.0).color(if can_attach { t.text2 } else { t.text3 }));
 
     let send_button = el()
@@ -1692,6 +1665,40 @@ fn pending_chip(t: &Theme, image: &crate::state::PendingImage, n: usize) -> El {
                 .radius(7.0)
                 .fill(t.ground.alpha(0.9)),
         )
+}
+
+/// Opens the image picker and attaches the chosen files to the next prompt.
+pub(crate) fn pick_images(s: &mut App, tx: &mut Tx) {
+    if !s.vision_enabled() {
+        s.notices.push(crate::state::Notice {
+            text: "this agent or model does not accept images".to_owned(),
+            kind: crate::state::NoticeKind::Info,
+        });
+        return;
+    }
+    let options = rune::FileDialogOptions {
+        title: "Attach images".into(),
+        filters: vec![(
+            "Images".into(),
+            ["png", "jpg", "jpeg", "gif", "webp"]
+                .iter()
+                .map(|ext| (*ext).to_owned())
+                .collect(),
+        )],
+        ..Default::default()
+    };
+    tx.pick_files(
+        options,
+        |s: &mut App, answer: rune::FileHandlesResult, _tx: &mut Tx| {
+            let Ok(Some(handles)) = answer else {
+                return;
+            };
+            let room = 6usize.saturating_sub(s.pending.len());
+            for handle in handles.into_iter().take(room) {
+                attach_file(s, &handle);
+            }
+        },
+    );
 }
 
 /// Reads a picked file into the pending strip.
@@ -2043,7 +2050,7 @@ fn status_effort(s: &App, t: &Theme) -> Option<El> {
 
 /// The named thinking levels the active model offers, in scale order.
 /// Older brokers omit the list; offer every named level then.
-fn effort_levels(s: &App) -> Vec<rhema_core::request::ThinkingEffort> {
+pub(crate) fn effort_levels(s: &App) -> Vec<rhema_core::request::ThinkingEffort> {
     use rhema_core::request::ThinkingEffort as E;
     s.backend
         .as_ref()
@@ -2053,7 +2060,7 @@ fn effort_levels(s: &App) -> Vec<rhema_core::request::ThinkingEffort> {
 }
 
 /// Switches the session's thinking effort and closes the dropdown.
-fn select_effort(s: &mut App, effort: rhema_core::request::ThinkingEffort) {
+pub(crate) fn select_effort(s: &mut App, effort: rhema_core::request::ThinkingEffort) {
     if s.turn_pending() {
         s.notices.push(crate::state::Notice {
             text: "Wait for the current turn before changing the thinking effort.".to_owned(),
@@ -2136,7 +2143,7 @@ fn effort_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
 }
 
 /// The provider mark for the model the active backend serves.
-fn active_provider_icon(s: &App) -> &'static rune::Icon {
+pub(crate) fn active_provider_icon(s: &App) -> &'static rune::Icon {
     let Some(backend) = s.backend.as_ref() else {
         return &icons::BOT;
     };
@@ -2387,7 +2394,7 @@ fn folder_label(prefix: &str, parents: &[String], folder: &str) -> String {
     out
 }
 
-fn effort_word(effort: rhema_core::request::ThinkingEffort) -> Option<&'static str> {
+pub(crate) fn effort_word(effort: rhema_core::request::ThinkingEffort) -> Option<&'static str> {
     use rhema_core::request::ThinkingEffort as E;
     match effort {
         E::Default => None,

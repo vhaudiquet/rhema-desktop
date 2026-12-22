@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod commands;
 mod gallery;
 mod icons;
 mod images;
@@ -416,6 +417,15 @@ fn main() {
             s.thinking = rhema_core::request::ThinkingEffort::High;
             s.effort_picker = true;
         }),
+        ("command-palette", |s: &mut App| {
+            session_workspaces_scene(s);
+            s.palette.show();
+        }),
+        ("command-palette-filtered", |s: &mut App| {
+            session_workspaces_scene(s);
+            s.palette.show();
+            s.palette.filter.replace_text("settings");
+        }),
         ("attachments", |s: &mut App| {
             demo_rows(s);
             // A picked image waiting in the composer's strip.
@@ -646,6 +656,7 @@ fn initial_state(
         picker: state::ModelPicker::default(),
         effort_picker: false,
         workspace_picker: state::WorkspacePicker::default(),
+        palette: state::CommandPalette::default(),
         pending: Vec::new(),
         drafts,
         images: None,
@@ -1317,9 +1328,13 @@ fn now_ms() -> u64 {
 }
 
 /// Global keys: esc cancels a running turn, Ctrl+N a new conversation,
-/// Ctrl+, opens settings, Ctrl+B the sidebar.
+/// Ctrl+, opens settings, Ctrl+B the sidebar, Ctrl+K the command palette.
 fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     match ev.key {
+        Key::Escape if s.palette.open => {
+            s.palette.close();
+            true
+        }
         Key::Escape if s.renaming_session.is_some() => {
             s.cancel_session_rename();
             true
@@ -1329,6 +1344,16 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             crate::view::cancel(s);
+            true
+        }
+        Key::Command('k') => {
+            s.palette.toggle();
+            if s.palette.open {
+                s.picker.open = false;
+                s.effort_picker = false;
+                s.workspace_picker.open = false;
+                s.session_menu = None;
+            }
             true
         }
         Key::Command('n') => {

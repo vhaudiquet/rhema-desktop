@@ -52,6 +52,8 @@ lucide!(CODE, "code");
 lucide!(GIT_BRANCH, "git-branch");
 lucide!(GAUGE, "gauge");
 lucide!(LIGHTBULB, "lightbulb");
+lucide!(SUN, "sun");
+lucide!(MOON, "moon");
 lucide!(WALLET, "wallet");
 
 lucide!(PLAY, "play");

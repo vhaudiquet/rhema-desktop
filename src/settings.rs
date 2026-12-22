@@ -89,6 +89,24 @@ pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
     }
 }
 
+/// Opens the settings sheet on `section`, fetching the model catalog or
+/// the MCP server list when the page needs it.
+pub(crate) fn open_section(s: &mut App, section: SettingsSection) {
+    s.settings_open = true;
+    s.settings.section = section;
+    if section == SettingsSection::Mcp {
+        send_mcp(s, crate::mcp::Command::List);
+    }
+    if section == SettingsSection::Models
+        && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
+    {
+        s.catalog = CatalogState::Fetching;
+        if s.cmds.send(crate::state::Cmd::FetchCatalog).is_err() {
+            s.catalog = CatalogState::Failed("The agent connection is closed.".to_owned());
+        }
+    }
+}
+
 fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
     let active = s.settings.section == section;
     let key = format!("rail-{section:?}");
@@ -106,20 +124,7 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
             Color::TRANSPARENT
         })
         .hover(t.elevated)
-        .on_press(move |s: &mut App| {
-            s.settings.section = section;
-            if section == SettingsSection::Mcp {
-                send_mcp(s, crate::mcp::Command::List);
-            }
-            if section == SettingsSection::Models
-                && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
-            {
-                s.catalog = CatalogState::Fetching;
-                if s.cmds.send(crate::state::Cmd::FetchCatalog).is_err() {
-                    s.catalog = CatalogState::Failed("The agent connection is closed.".to_owned());
-                }
-            }
-        })
+        .on_press(move |s: &mut App| open_section(s, section))
         .child(text(section.label()).font(type_::LABEL).color(if active {
             t.accent_text
         } else {
