@@ -1097,6 +1097,7 @@ impl Worker {
         let changed = self.prefs.appearance != incoming.appearance
             || self.prefs.sidebar_open != incoming.sidebar_open
             || self.prefs.collapsed_workspaces != incoming.collapsed_workspaces
+            || self.prefs.show_older_workspaces != incoming.show_older_workspaces
             || self.prefs.window_size != incoming.window_size
             || self.prefs.content_font != incoming.content_font
             || self.prefs.content_size != incoming.content_size
@@ -1107,6 +1108,7 @@ impl Worker {
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
+        self.prefs.show_older_workspaces = incoming.show_older_workspaces;
         self.prefs.window_size = incoming.window_size;
         self.prefs.content_font = incoming.content_font;
         self.prefs.content_size = incoming.content_size;

@@ -52,7 +52,10 @@ rendered) instead of a terminal grid.
   every saved session under its workspace; click to resume, right-click
   one to rename it, collapse a workspace heading to fold its sessions,
   or open the project menu in the title bar to jump to another
-  workspace. Custom names save in the desktop preferences.
+  workspace. Each workspace shows sessions saved in the last day; when
+  all its sessions are older, it shows the day of its newest session,
+  and a toggle reveals the rest. Custom names save in the desktop
+  preferences.
 - **Providers** come from the active environment's shared config
   (`~/.config/rhema/config.yaml` on that machine) and its encrypted
   secret store. The "+" button in the settings sheet opens a dialog

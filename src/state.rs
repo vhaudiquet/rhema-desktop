@@ -825,6 +825,30 @@ impl App {
         }
     }
 
+    /// Whether the sidebar shows the sessions older than a workspace's
+    /// default window.
+    pub fn older_sessions_shown(&self, key: &str) -> bool {
+        self.prefs
+            .show_older_workspaces
+            .iter()
+            .any(|entry| entry == key)
+    }
+
+    /// Reveals or hides one workspace's older sessions and records the choice.
+    pub fn toggle_older_sessions(&mut self, key: &str) {
+        if let Some(index) = self
+            .prefs
+            .show_older_workspaces
+            .iter()
+            .position(|entry| entry == key)
+        {
+            self.prefs.show_older_workspaces.remove(index);
+        } else {
+            self.prefs.show_older_workspaces.push(key.to_owned());
+        }
+        crate::save_ui_prefs(self);
+    }
+
     /// Switches to another project: opens an already-open session there,
     /// resumes its newest saved session, or leaves the transcript alone
     /// when the project has no sessions yet. The target group unfolds so

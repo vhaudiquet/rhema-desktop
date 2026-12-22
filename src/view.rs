@@ -360,6 +360,7 @@ fn title_button(
 
 fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let sessions = s.sidebar_sessions();
+    let in_window = default_window(&sessions, now_ms());
     let mut list = col()
         .key("session-list")
         .w_full()
@@ -375,6 +376,21 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
         let key = workspace_key(workspace);
         let collapsed = s.workspace_collapsed(&key);
+        let show_older = s.older_sessions_shown(&key);
+        let mut hidden = 0;
+        let mut rows = Vec::new();
+        for &index in &group.sessions {
+            let row_key = sessions[index].path.to_string_lossy();
+            let visible = in_window[index] || s.is_session_open(&row_key);
+            if visible {
+                rows.push(session_row(s, t, k, &sessions, index));
+            } else {
+                hidden += 1;
+                if show_older {
+                    rows.push(session_row(s, t, k, &sessions, index));
+                }
+            }
+        }
         let mut block = col()
             .key(format!("workspace-group-{group_index}"))
             .w_full()
@@ -388,8 +404,11 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 collapsed,
             ));
         if !collapsed {
-            for &index in &group.sessions {
-                block = block.child(session_row(s, t, k, &sessions, index));
+            for row in rows {
+                block = block.child(row);
+            }
+            if hidden > 0 {
+                block = block.child(older_sessions_row(t, group_index, &key, hidden, show_older));
             }
         }
         list = list.child(block);
@@ -440,6 +459,66 @@ fn workspace_groups(sessions: &[crate::state::SessionRow]) -> Vec<WorkspaceGroup
         }
     }
     groups
+}
+
+/// How far back a workspace shows its sessions before the older ones
+/// collapse behind a toggle.
+const SESSION_RECENT_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The local calendar day of an epoch-millisecond timestamp.
+fn local_day(saved_ms: u64) -> Option<chrono::NaiveDate> {
+    let timestamp = i64::try_from(saved_ms).ok()?;
+    chrono::DateTime::from_timestamp_millis(timestamp)
+        .map(|utc| utc.with_timezone(&chrono::Local).date_naive())
+}
+
+/// Which sessions each workspace shows before its older toggle. A
+/// workspace shows sessions saved in the last day, or the day of its
+/// newest session when every session is older than that.
+fn default_window(sessions: &[crate::state::SessionRow], now_ms: u64) -> Vec<bool> {
+    let mut shown = vec![false; sessions.len()];
+    for group in workspace_groups(sessions) {
+        let recent: Vec<usize> = group
+            .sessions
+            .iter()
+            .copied()
+            .filter(|&index| now_ms.saturating_sub(sessions[index].saved_ms) < SESSION_RECENT_MS)
+            .collect();
+        if !recent.is_empty() {
+            for index in recent {
+                shown[index] = true;
+            }
+            continue;
+        }
+        let Some(newest) = group
+            .sessions
+            .iter()
+            .copied()
+            .max_by_key(|&index| sessions[index].saved_ms)
+        else {
+            continue;
+        };
+        let day = local_day(sessions[newest].saved_ms);
+        for &index in &group.sessions {
+            if local_day(sessions[index].saved_ms) == day {
+                shown[index] = true;
+            }
+        }
+    }
+    shown
+}
+
+/// The sessions the sidebar shows by default, across every workspace.
+fn visible_sessions(
+    sessions: &[crate::state::SessionRow],
+    now_ms: u64,
+) -> Vec<crate::state::SessionRow> {
+    let shown = default_window(sessions, now_ms);
+    sessions
+        .iter()
+        .zip(shown)
+        .filter_map(|(session, shown)| shown.then(|| session.clone()))
+        .collect()
 }
 
 fn workspace_label(workspace: Option<&std::path::Path>, home: Option<&std::path::Path>) -> String {
@@ -506,7 +585,7 @@ fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>)
     if !s.workspace_picker.open {
         return;
     }
-    let sessions = s.sidebar_sessions();
+    let sessions = visible_sessions(&s.sidebar_sessions(), now_ms());
     let rows: Vec<El> = workspace_options(&sessions, &s.cfg.workspace, s.workspace_home.as_deref())
         .into_iter()
         .enumerate()
@@ -618,6 +697,46 @@ fn workspace_header(
             text(label.to_owned())
                 .font(type_::SECTION)
                 .color(if active { t.text2 } else { t.text3 })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+fn older_sessions_row(
+    t: &Theme,
+    group_index: usize,
+    key: &str,
+    hidden: usize,
+    expanded: bool,
+) -> El {
+    let toggle_key = key.to_owned();
+    let label = if expanded {
+        "Hide older sessions".to_owned()
+    } else {
+        match hidden {
+            1 => "Show 1 older session".to_owned(),
+            n => format!("Show {n} older sessions"),
+        }
+    };
+    row()
+        .key(format!("older-sessions-{group_index}"))
+        .role("button")
+        .label(label.clone())
+        .w_full()
+        .pl(space::S2 + 14.0 + space::S2)
+        .pr(space::S2)
+        .py(4.0)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(move |s: &mut App| s.toggle_older_sessions(&toggle_key))
+        .child(
+            text(label)
+                .font(type_::LABEL)
+                .color(t.text3)
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0),
@@ -2468,6 +2587,40 @@ mod tests {
         assert_eq!(groups[1].sessions, vec![1]);
         assert_eq!(groups[2].workspace, None);
         assert_eq!(groups[2].sessions, vec![3]);
+    }
+
+    #[test]
+    fn sessions_show_the_last_day_or_the_newest_sessions_day() {
+        use chrono::TimeZone;
+
+        let at = |month, day, hour| {
+            chrono::Local
+                .with_ymd_and_hms(2026, month, day, hour, 0, 0)
+                .single()
+                .expect("a local time")
+                .timestamp_millis() as u64
+        };
+        let now = at(12, 22, 18);
+        let session = |workspace: &str, id: &str, saved_ms: u64| crate::state::SessionRow {
+            path: std::path::PathBuf::from(id),
+            title: id.to_owned(),
+            saved_ms,
+            active: false,
+            workspace: Some(std::path::PathBuf::from(workspace)),
+        };
+        let sessions = vec![
+            session("/a", "a-fresh", at(12, 22, 10)),
+            session("/a", "a-long-ago", at(12, 20, 12)),
+            session("/a", "a-boundary", now - SESSION_RECENT_MS),
+            session("/b", "b-newest", at(12, 20, 15)),
+            session("/b", "b-same-day", at(12, 20, 9)),
+            session("/b", "b-day-before", at(12, 19, 23)),
+        ];
+        let kept: Vec<String> = visible_sessions(&sessions, now)
+            .into_iter()
+            .map(|row| row.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, vec!["a-fresh", "b-newest", "b-same-day"]);
     }
 
     #[test]
