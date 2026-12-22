@@ -166,6 +166,8 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         checkpoint,
         sessions,
         providers,
+        profiles,
+        profile_name,
         provider_allowances,
         restore_model: _,
         active_session,
@@ -173,6 +175,8 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     } = snapshot;
     s.cfg.workspace = workspace.clone();
     s.provider_rows = providers;
+    s.profiles = profiles;
+    s.profile_name = profile_name;
     s.provider_allowances = provider_allowances;
     s.backend = backend.clone();
     s.catalog = catalog;
@@ -626,6 +630,8 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             let cfg = *cfg;
             s.active.thinking = cfg.profile().thinking_effort();
             s.workspace_home = Some(cfg.home.home.clone());
+            s.profiles = Some(cfg.profile_rows());
+            s.profile_name = None;
             s.cfg = cfg;
             s.provider_allowances.clear();
         }
@@ -711,6 +717,8 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.prefs.active_environment = active;
             s.cfg.workspace = workspace.clone();
             s.provider_rows = None;
+            s.profiles = None;
+            s.profile_name = None;
             s.provider_allowances.clear();
             // The old connection's transcript must not remain visible under
             // the new workspace while its replacement is being resolved.

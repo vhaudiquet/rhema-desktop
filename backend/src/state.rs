@@ -190,6 +190,15 @@ pub struct InstanceRow {
     pub has_key: bool,
 }
 
+/// One profile row in the settings' Profiles page.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProfileRow {
+    pub name: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub usable: bool,
+}
+
 /// What a provider instance reports left on its plan or balance, shaped
 /// by the adapter for a status line. Instances whose kind has no
 /// allowance endpoint report nothing.
@@ -397,6 +406,12 @@ pub struct BackendState {
     /// Provider rows from the attached remote broker. None means the local
     /// config should be read, or an older broker did not supply these rows.
     pub provider_rows: Option<Vec<InstanceRow>>,
+    /// Profile rows for the active environment. None means an older broker
+    /// did not supply them.
+    pub profiles: Option<Vec<ProfileRow>>,
+    /// The active environment's profile name when it came from a snapshot.
+    /// None reads the local config's profile.
+    pub profile_name: Option<String>,
     /// Per-instance remaining allowance, keyed by instance name. The
     /// worker fetches it for the active environment; an instance absent
     /// here either has no allowance endpoint or has not reported yet.
@@ -443,6 +458,8 @@ impl BackendState {
             sessions: Vec::new(),
             loading_session: false,
             provider_rows: None,
+            profiles: None,
+            profile_name: None,
             provider_allowances: BTreeMap::new(),
             prefs,
             environment_connecting: false,
@@ -628,6 +645,8 @@ impl BackendSnapshot {
             checkpoint: state.checkpoint.clone(),
             sessions: state.sessions.clone(),
             providers: Some(state.cfg.instance_rows()),
+            profiles: Some(state.cfg.profile_rows()),
+            profile_name: Some(state.cfg.profile_name.clone()),
             provider_allowances: state.provider_allowances.clone(),
             restore_model: true,
             active_session: state.active_session.clone(),
@@ -702,6 +721,12 @@ pub struct BackendSnapshot {
     /// The environment's own provider instances. Older brokers omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub providers: Option<Vec<InstanceRow>>,
+    /// The environment's profiles. Older brokers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles: Option<Vec<ProfileRow>>,
+    /// The profile the environment runs under. Older brokers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
     /// Per-instance remaining allowance from the environment's broker.
     /// Older brokers omit this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -727,6 +752,14 @@ fn is_zero_u64(value: &u64) -> bool {
 }
 
 impl BackendState {
+    /// The active environment's profile name. A remote snapshot supplies
+    /// its own; the local machine reads the config.
+    pub fn active_profile_name(&self) -> &str {
+        self.profile_name
+            .as_deref()
+            .unwrap_or(&self.cfg.profile_name)
+    }
+
     /// The model as the picker spells it: `instance/model-id`, the
     /// instance the backend serves over the model id.
     pub fn model_qualified(&self) -> Option<String> {
@@ -845,6 +878,10 @@ pub enum Cmd {
     },
     /// Remove a provider from the active environment's own rhema profile.
     RemoveProvider(String),
+    /// Create an empty profile in the active environment's config.
+    AddProfile(String),
+    /// Switch the active environment to a stored profile.
+    SelectProfile(String),
     /// The catalog fetch.
     FetchCatalog,
     /// Read or change the live session's MCP settings.

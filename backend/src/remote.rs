@@ -2000,6 +2000,8 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             checkpoint: None,
             sessions: Vec::new(),
             providers: None,
+            profiles: None,
+            profile_name: None,
             provider_allowances: Default::default(),
             restore_model: true,
             active_session: None,
@@ -2016,6 +2018,13 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             kind: "openai".into(),
             has_key: true,
         }]);
+        current.profiles = Some(vec![crate::state::ProfileRow {
+            name: "work".into(),
+            provider: Some("openai".into()),
+            model: Some("gpt-5.6".into()),
+            usable: true,
+        }]);
+        current.profile_name = Some("work".into());
         let encoded = serde_json::to_value(&current).unwrap();
         let decoded: BackendSnapshot = serde_json::from_value(encoded.clone()).unwrap();
         assert!(!decoded.restore_model);
@@ -2023,13 +2032,19 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "work");
         assert!(rows[0].has_key);
+        assert_eq!(decoded.profile_name.as_deref(), Some("work"));
+        assert_eq!(decoded.profiles.unwrap()[0].name, "work");
 
         let mut old = encoded;
         let object = old.as_object_mut().unwrap();
         object.remove("providers");
+        object.remove("profiles");
+        object.remove("profile_name");
         object.remove("restore_model");
         let decoded: BackendSnapshot = serde_json::from_value(old).unwrap();
         assert!(decoded.providers.is_none());
+        assert!(decoded.profiles.is_none());
+        assert!(decoded.profile_name.is_none());
         assert!(decoded.restore_model);
     }
 

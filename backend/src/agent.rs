@@ -592,6 +592,14 @@ impl Worker {
                 self.remove_provider(rt, name);
                 return;
             }
+            Cmd::AddProfile(name) => {
+                self.add_profile(name);
+                return;
+            }
+            Cmd::SelectProfile(name) => {
+                self.select_profile(rt, name);
+                return;
+            }
             Cmd::SelectEnvironment(target) => {
                 self.select_environment(rt.handle(), target);
                 return;
@@ -685,8 +693,13 @@ impl Worker {
                     });
                 }
                 Cmd::RebuildBackend => self.rebuild_local(rt),
-                Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
-                    unreachable!("provider commands are handled before embedded dispatch")
+                Cmd::AddProvider { .. }
+                | Cmd::RemoveProvider(_)
+                | Cmd::AddProfile(_)
+                | Cmd::SelectProfile(_) => {
+                    unreachable!(
+                        "provider and profile commands are handled before embedded dispatch"
+                    )
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
@@ -724,8 +737,11 @@ impl Worker {
                     });
                 }
                 Cmd::SelectSession(_) => {}
-                Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
-                    unreachable!("provider commands are handled before ACP dispatch")
+                Cmd::AddProvider { .. }
+                | Cmd::RemoveProvider(_)
+                | Cmd::AddProfile(_)
+                | Cmd::SelectProfile(_) => {
+                    unreachable!("provider and profile commands are handled before ACP dispatch")
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
@@ -768,8 +784,11 @@ impl Worker {
                 wake(&self.waker);
             }
             Cmd::RebuildBackend => self.restart_acp(rt),
-            Cmd::AddProvider { .. } | Cmd::RemoveProvider(_) => {
-                unreachable!("provider commands are handled before ACP dispatch")
+            Cmd::AddProvider { .. }
+            | Cmd::RemoveProvider(_)
+            | Cmd::AddProfile(_)
+            | Cmd::SelectProfile(_) => {
+                unreachable!("provider and profile commands are handled before ACP dispatch")
             }
             Cmd::SelectEnvironment(_)
             | Cmd::EnvironmentsChanged(_)
@@ -855,6 +874,7 @@ impl Worker {
                     self.events.clone(),
                     self.waker.clone(),
                     generation,
+                    Some(self.cfg.profile_name.clone()),
                     self.resume_on_start.take(),
                 )?;
                 (
@@ -1366,6 +1386,99 @@ impl Worker {
             return;
         }
         self.provider_saved(rt);
+    }
+
+    fn add_profile(&mut self, name: String) {
+        if self.remote_selected() {
+            self.forward_provider(Cmd::AddProfile(name));
+            return;
+        }
+        if let Err(err) = self.cfg.add_profile(&name) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot create the profile: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        let _ = self
+            .events
+            .send(UiEvent::Booted(Box::new(self.cfg.clone())));
+        wake(&self.waker);
+    }
+
+    fn select_profile(&mut self, rt: &tokio::runtime::Runtime, name: String) {
+        if !self.profile_change_allowed() {
+            return;
+        }
+        // The outgoing profile's saved model choice does not carry over.
+        let scope = config::model_scope(self.prefs.active_environment.as_deref());
+        if self.prefs.environment_models.remove(&scope).is_some() {
+            self.prefs_dirty = true;
+            self.save_prefs();
+        }
+        if self.remote_selected() {
+            self.forward_provider(Cmd::SelectProfile(name));
+            return;
+        }
+        if self.cfg.profile_name == name {
+            return;
+        }
+        if let Err(err) = self.cfg.select_profile(&name) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot switch profiles: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        let _ = self
+            .events
+            .send(UiEvent::Booted(Box::new(self.cfg.clone())));
+        self.rebuild_for_profile(rt);
+        self.refresh_provider_allowance(rt.handle());
+        wake(&self.waker);
+    }
+
+    /// Rebuilds the local backend on the selected profile. A failed switch
+    /// drops the old backend so it cannot keep serving turns under the
+    /// previous profile's keys.
+    fn rebuild_for_profile(&mut self, rt: &tokio::runtime::Runtime) {
+        #[cfg(feature = "embedded")]
+        if self.embedded_local_active() {
+            self.retire_embedded_local();
+            self.provider = None;
+            self.listing = None;
+            self.rebuild_local(rt);
+            return;
+        }
+        self.flush_environment_metadata();
+        match self.start_candidate(rt.handle(), None) {
+            Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
+            Err(err) => {
+                if let Some(old) = self.acp.take() {
+                    old.shutdown();
+                }
+                self.generation += 1;
+                let _ = self
+                    .events
+                    .send(UiEvent::BackendGeneration(self.generation));
+                let _ = self.events.send(UiEvent::BackendFailed(format!("{err:#}")));
+                wake(&self.waker);
+            }
+        }
+    }
+
+    fn profile_change_allowed(&self) -> bool {
+        if !self.busy_running() {
+            return true;
+        }
+        let _ = self.events.send(UiEvent::Notice(
+            "wait for the current turn before switching profiles".to_owned(),
+            crate::state::NoticeKind::Error,
+        ));
+        wake(&self.waker);
+        false
     }
 
     fn provider_change_allowed(&self) -> bool {
@@ -2366,6 +2479,49 @@ mod tests {
                 },
                 event_rx,
             )
+        }
+
+        #[test]
+        fn profiles_create_and_switch_through_the_worker() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) = worker(dir.path(), None, LocalBackend::Embedded);
+
+            worker.add_profile("side".to_owned());
+            assert!(worker.cfg.doc.settings.profiles.contains_key("side"));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(UiEvent::Booted(cfg)) if cfg.doc.settings.profiles.contains_key("side")
+            ));
+
+            worker
+                .prefs
+                .environment_models
+                .insert(config::model_scope(None), "personal/old-model".to_owned());
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            worker.select_profile(&rt, "side".to_owned());
+            assert_eq!(worker.cfg.profile_name, "side");
+            assert!(worker.prefs.environment_models.is_empty());
+            assert!(matches!(events.try_recv(), Ok(UiEvent::Booted(_))));
+            assert!(matches!(
+                events.try_recv(),
+                Ok(UiEvent::BackendGeneration(_))
+            ));
+            assert!(matches!(events.try_recv(), Ok(UiEvent::BackendFailed(_))));
+
+            let saved =
+                rhema_config::SettingsDocument::load_from(&worker.cfg.home.config_file()).unwrap();
+            assert!(
+                saved
+                    .rest
+                    .get("last_profile_by_workspace")
+                    .is_some_and(
+                        |map| map.get(worker.local_workspace.to_string_lossy().as_ref())
+                            == Some(&serde_json::Value::String("side".to_owned()))
+                    )
+            );
         }
 
         #[test]

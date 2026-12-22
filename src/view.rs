@@ -1816,12 +1816,8 @@ fn capitalize_first(value: &str) -> String {
 
 /// The current profile, shown in the sidebar section of the status bar.
 fn status_profile(s: &App, t: &Theme) -> El {
-    let name = if s.cfg.profile_name.is_empty() {
-        "local"
-    } else {
-        &s.cfg.profile_name
-    };
-    let label = capitalize_first(name);
+    let name = s.active_profile_name();
+    let label = capitalize_first(if name.is_empty() { "local" } else { name });
     status_item("status-profile")
         .role("button")
         .label("Profile settings".to_owned())
@@ -1833,7 +1829,7 @@ fn status_profile(s: &App, t: &Theme) -> El {
         .press(t.border)
         .on_press(|s: &mut App| {
             s.settings_open = true;
-            s.settings.section = SettingsSection::Environments;
+            s.settings.section = SettingsSection::Profiles;
         })
         .child(
             text(label)

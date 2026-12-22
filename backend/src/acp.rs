@@ -87,14 +87,21 @@ pub fn enabled() -> bool {
 
 /// The subprocess to spawn: the command path and its arguments. The
 /// argument string splits on whitespace; quoting is not supported, the
-/// two defaults need none.
-fn command_line() -> (PathBuf, Vec<String>) {
+/// two defaults need none. A named profile appends `--profile` unless
+/// the argument string already names one.
+fn command_line(profile: Option<&str>) -> (PathBuf, Vec<String>) {
     let command = std::env::var("RHEMA_DESKTOP_ACP_COMMAND").unwrap_or_else(|_| "rhema".to_owned());
-    let args = std::env::var("RHEMA_DESKTOP_ACP_ARGS")
+    let mut args: Vec<String> = std::env::var("RHEMA_DESKTOP_ACP_ARGS")
         .unwrap_or_else(|_| "acp --protocol v2".to_owned())
         .split_whitespace()
         .map(str::to_owned)
         .collect();
+    if let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty())
+        && !args.iter().any(|arg| arg == "--profile")
+    {
+        args.push("--profile".to_owned());
+        args.push(profile.to_owned());
+    }
     (PathBuf::from(command), args)
 }
 
@@ -394,9 +401,10 @@ impl Acp {
         events: Sender<UiEvent>,
         waker: crate::state::Waker,
         generation: u64,
+        profile: Option<String>,
         resume_on_start: Option<String>,
     ) -> Result<Acp> {
-        let (command, args) = command_line();
+        let (command, args) = command_line(profile.as_deref());
         let mut config = AcpAgentConfig::new(command);
         if !args.is_empty() {
             config = config.args(args);

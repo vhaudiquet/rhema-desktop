@@ -319,6 +319,80 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Models;
             s.catalog = CatalogState::Ready(fake_catalog());
         }),
+        ("settings-profiles", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Profiles;
+            s.cfg.profile_name = "personal".into();
+            s.profiles = Some(vec![
+                state::ProfileRow {
+                    name: "personal".into(),
+                    provider: Some("chatgpt".into()),
+                    model: Some("gpt-5.6".into()),
+                    usable: true,
+                },
+                state::ProfileRow {
+                    name: "work".into(),
+                    provider: Some("anthropic".into()),
+                    model: Some("claude-sonnet-4-5".into()),
+                    usable: true,
+                },
+                state::ProfileRow {
+                    name: "local".into(),
+                    provider: Some("llama-cpp".into()),
+                    model: Some("qwen3-coder".into()),
+                    usable: true,
+                },
+                state::ProfileRow {
+                    name: "side".into(),
+                    provider: None,
+                    model: None,
+                    usable: false,
+                },
+            ]);
+        }),
+        ("add-profile", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Profiles;
+            s.cfg.profile_name = "personal".into();
+            s.profiles = Some(vec![
+                state::ProfileRow {
+                    name: "personal".into(),
+                    provider: Some("chatgpt".into()),
+                    model: Some("gpt-5.6".into()),
+                    usable: true,
+                },
+                state::ProfileRow {
+                    name: "work".into(),
+                    provider: Some("anthropic".into()),
+                    model: Some("claude-sonnet-4-5".into()),
+                    usable: true,
+                },
+            ]);
+            let mut add = state::AddProfile::open();
+            add.name.text = "side".into();
+            add.error = Some("A profile named personal already exists.".into());
+            s.settings.profile_add = Some(add);
+        }),
+        ("settings-remote-profiles", |s: &mut App| {
+            remote_settings_scene(s);
+            s.profile_name = Some("work".into());
+            s.profiles = Some(vec![
+                state::ProfileRow {
+                    name: "personal".into(),
+                    provider: Some("mistral".into()),
+                    model: Some("mistral-large".into()),
+                    usable: true,
+                },
+                state::ProfileRow {
+                    name: "work".into(),
+                    provider: Some("openai".into()),
+                    model: Some("gpt-5.6".into()),
+                    usable: true,
+                },
+            ]);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Profiles;
+        }),
         ("settings-remote-providers", |s: &mut App| {
             remote_settings_scene(s);
             s.settings_open = true;

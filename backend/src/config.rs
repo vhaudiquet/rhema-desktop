@@ -74,6 +74,74 @@ impl Cfg {
             .context("cannot save the rhema config")
     }
 
+    /// Every configured profile, sorted by name, with the facts the
+    /// Profiles settings page shows.
+    pub fn profile_rows(&self) -> Vec<crate::state::ProfileRow> {
+        let secrets = self.home.secret_store();
+        self.doc
+            .settings
+            .profiles
+            .iter()
+            .map(|(name, profile)| crate::state::ProfileRow {
+                name: name.clone(),
+                provider: profile
+                    .provider
+                    .clone()
+                    .filter(|provider| !provider.trim().is_empty()),
+                model: profile
+                    .model
+                    .clone()
+                    .filter(|model| !model.trim().is_empty()),
+                usable: profile.has_credentials(Some(secrets.as_ref())),
+            })
+            .collect()
+    }
+
+    /// Creates an empty profile. Creation never switches the active profile.
+    pub fn add_profile(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            anyhow::bail!("a profile needs a name");
+        }
+        if self.doc.settings.profiles.contains_key(name) {
+            anyhow::bail!("a profile named {name} already exists");
+        }
+        self.doc
+            .settings
+            .profiles
+            .insert(name.to_owned(), Profile::default());
+        self.save()
+    }
+
+    /// Switches the active profile and remembers it for this workspace,
+    /// the same `last_profile_by_workspace` map the terminal writes.
+    pub fn select_profile(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        if !self.doc.settings.profiles.contains_key(name) {
+            anyhow::bail!("no profile named {name}");
+        }
+        self.profile_name = name.to_owned();
+        self.remember_profile(name);
+        self.save()
+    }
+
+    /// Records the profile this workspace last used. Ancestor lookup
+    /// reads the same map at startup.
+    fn remember_profile(&mut self, name: &str) {
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        let entry = self
+            .doc
+            .rest
+            .entry("last_profile_by_workspace".to_owned())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = serde_json::Value::Object(serde_json::Map::new());
+        }
+        if let Some(map) = entry.as_object_mut() {
+            map.insert(workspace, serde_json::Value::String(name.to_owned()));
+        }
+    }
+
     /// The logged-in provider instances of the running profile, with
     /// which one is active.
     pub fn instance_rows(&self) -> Vec<crate::state::InstanceRow> {
@@ -743,5 +811,49 @@ mod title_speed_tests {
             t0.elapsed()
         );
         assert!(t0.elapsed().as_secs() < 2, "title scan must stay fast");
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn config_in(root: &Path) -> Cfg {
+        Cfg {
+            home: Home::under_home(root),
+            doc: SettingsDocument::default(),
+            profile_name: rhema_config::DEFAULT_PROFILE.to_owned(),
+            workspace: root.join("project"),
+        }
+    }
+
+    #[test]
+    fn creating_a_profile_persists_without_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.add_profile("side").unwrap();
+        assert_eq!(cfg.profile_name, "personal");
+        assert!(cfg.doc.settings.profiles.contains_key("side"));
+        assert!(cfg.add_profile("side").is_err());
+
+        let saved = SettingsDocument::load_from(&cfg.home.config_file()).unwrap();
+        assert!(saved.settings.profiles.contains_key("side"));
+        assert!(cfg.add_profile("  ").is_err());
+    }
+
+    #[test]
+    fn selecting_a_profile_persists_and_remembers_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.select_profile("work").unwrap();
+        assert_eq!(cfg.profile_name, "work");
+
+        let saved = SettingsDocument::load_from(&cfg.home.config_file()).unwrap();
+        assert_eq!(
+            last_profile_in(&saved, &cfg.workspace).as_deref(),
+            Some("work")
+        );
+        assert!(cfg.select_profile("missing").is_err());
+        assert_eq!(cfg.profile_name, "work");
     }
 }

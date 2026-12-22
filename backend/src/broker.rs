@@ -14,10 +14,12 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 4: FetchCatalog refreshes the agent's provider catalogs instead of
-// re-emitting the model select cached at session start. Bumping the wire
-// also retires a persistent broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 4;
+// Wire 5: profiles join the snapshot and profile commands cross the
+// wire. Wire 4 made FetchCatalog refresh the agent's provider catalogs
+// instead of re-emitting the model select cached at session start.
+// Bumping the wire also retires a persistent broker built before that
+// behaviour.
+pub(crate) const WIRE_VERSION: u32 = 5;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -370,6 +372,8 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::SetEffort(_)
             | Cmd::AddProvider { .. }
             | Cmd::RemoveProvider(_)
+            | Cmd::AddProfile(_)
+            | Cmd::SelectProfile(_)
             | Cmd::FetchCatalog
             | Cmd::Mcp(_)
     )
@@ -763,6 +767,8 @@ mod tests {
             base_url: String::new(),
         }));
         assert!(remote_command(&Cmd::RemoveProvider("work".to_owned())));
+        assert!(remote_command(&Cmd::AddProfile("work".to_owned())));
+        assert!(remote_command(&Cmd::SelectProfile("work".to_owned())));
         assert!(!remote_command(&Cmd::SelectEnvironment(None)));
         assert!(!remote_command(&Cmd::RebuildBackend));
         assert!(!remote_command(&Cmd::PrefsChanged(Box::default())));

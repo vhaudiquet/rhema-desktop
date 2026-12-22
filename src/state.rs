@@ -51,6 +51,10 @@ pub struct SettingsUi {
     pub environment_add: Option<AddEnvironment>,
     /// The last environment connection error shown on the page.
     pub environment_error: Option<String>,
+    /// The add-profile dialog, when open.
+    pub profile_add: Option<AddProfile>,
+    /// The last profile action error shown on the page.
+    pub profile_error: Option<String>,
     /// The message-font picker, when open. Its filter text lives in
     /// `font_filter`, read fresh each frame so typing narrows the list.
     pub font_picker: bool,
@@ -73,6 +77,8 @@ impl Default for SettingsUi {
             mcp_add: None,
             environment_add: None,
             environment_error: None,
+            profile_add: None,
+            profile_error: None,
             font_picker: false,
             font_filter: rune::TextEdit::default(),
             size_field: NumberFieldState::default(),
@@ -87,6 +93,7 @@ impl Default for SettingsUi {
 pub enum SettingsSection {
     #[default]
     Environments,
+    Profiles,
     Providers,
     Models,
     Mcp,
@@ -97,6 +104,7 @@ pub enum SettingsSection {
 impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
         SettingsSection::Environments,
+        SettingsSection::Profiles,
         SettingsSection::Providers,
         SettingsSection::Models,
         SettingsSection::Mcp,
@@ -106,6 +114,7 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
+            SettingsSection::Profiles => "Profiles",
             SettingsSection::Providers => "Providers",
             SettingsSection::Models => "Models",
             SettingsSection::Environments => "Environments",
@@ -141,6 +150,22 @@ impl AddProvider {
             kind: 0,
             key: TextEdit::default(),
             base_url: TextEdit::default(),
+            error: None,
+        }
+    }
+}
+
+/// The add-profile dialog's state: one name field and its error line.
+#[derive(Debug, Clone)]
+pub struct AddProfile {
+    pub name: TextEdit,
+    pub error: Option<String>,
+}
+
+impl AddProfile {
+    pub fn open() -> Self {
+        Self {
+            name: TextEdit::default(),
             error: None,
         }
     }
@@ -886,6 +911,15 @@ mod settings_section_tests {
             Some(&SettingsSection::Environments)
         );
         assert_eq!(SettingsUi::default().section, SettingsSection::Environments);
+    }
+
+    #[test]
+    fn profiles_follow_environments_in_the_settings_rail() {
+        assert_eq!(
+            SettingsSection::ALL.get(1),
+            Some(&SettingsSection::Profiles)
+        );
+        assert_eq!(SettingsSection::Profiles.label(), "Profiles");
     }
 
     #[test]

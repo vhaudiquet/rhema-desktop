@@ -33,11 +33,19 @@ rendered) instead of a terminal grid.
   secret store, backend, and session list resolve in the background
   and fill in.
 - **Status bar**: a full-width bar under the window shows the current
-  profile in the sidebar section when the sidebar is open. The main
-  section shows the spinner and live agent state on the left, and the
-  model picker (provider mark, model name, and chevron), thinking
-  effort, context gauge, session cost, and remaining allowance on the
-  right. The model item opens the catalog above the bar.
+  profile in the sidebar section when the sidebar is open; click it to
+  open the Profiles settings page. The main section shows the spinner
+  and live agent state on the left, and the model picker (provider
+  mark, model name, and chevron), thinking effort, context gauge,
+  session cost, and remaining allowance on the right. The model item
+  opens the catalog above the bar.
+- **Profiles** live in the shared config's `profiles` map. The Profiles
+  settings page lists each profile with its provider, model, key state,
+  and the active one. Switch rebuilds the backend on the selected
+  profile, records it as this workspace's last profile, and clears the
+  environment's remembered model so the profile's own model applies.
+  Creating a profile adds an empty entry and leaves the active profile
+  alone; add its provider on the Providers page after switching.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar groups
@@ -89,7 +97,10 @@ rendered) instead of a terminal grid.
   whole-pixel size from 10 to 28, both live.
 - **Remote environments** attach over SSH to a persistent, standalone
   broker. The broker owns the remote `rhema acp` subprocess and keeps
-  the conversation state between window attachments. Settings stores the host,
+  the conversation state between window attachments. Providers,
+  Profiles, and Models follow the selected environment: its broker
+  exposes its profiles in the state snapshot and applies profile
+  commands to its own config. Settings stores the host,
   icon, port, identity file, and the learned session without storing SSH
   secrets. Closing the window detaches only its SSH forward;
   the remote turn and its jobs keep running.
