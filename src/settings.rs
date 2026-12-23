@@ -9,7 +9,7 @@ use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonMetrics, ButtonVariant, Dialog, Divider, FieldMetrics, IconButton,
+    Button, ButtonMetrics, ButtonVariant, Dialog, DialogMetrics, Divider, FieldMetrics, IconButton,
     IconButtonMetrics, IconButtonVariant, Kit, NumberField, SegmentedControl, SegmentedMetrics,
     TextField, TextInput,
 };
@@ -27,7 +27,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
         return;
     }
-    let k = &settings_kit(k);
+    let k = &settings_kit(k, t);
     let body = row()
         .key("settings-body")
         .w_full()
@@ -71,8 +71,12 @@ fn settings_title(s: &App) -> &'static str {
 
 /// A settings-local kit with 32 point push and icon buttons. The rest
 /// of the window keeps its 24 point controls.
-fn settings_kit(k: &Kit) -> Kit {
+fn settings_kit(k: &Kit, t: &Theme) -> Kit {
     let mut k = k.clone();
+    let mut dialog = k.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(&k));
+    dialog.border_width = 1.0;
+    dialog.border_color = Some(t.border_strong);
+    k.metrics.dialog = Some(dialog);
     let mut buttons = k.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(&k));
     buttons.regular.height = 32.0;
     buttons.large.height = 32.0;
