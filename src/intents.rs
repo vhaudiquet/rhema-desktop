@@ -219,31 +219,61 @@ fn joined_target(words: &[Word]) -> Target {
     )
 }
 
+/// The label a started subagent call shows, shared by the transcript row
+/// and the live activity row above the prompt bar.
+pub fn subagent_label(id: &str) -> String {
+    format!("Started subagent {id}")
+}
+
+/// The job id a background `subagent` start result names: the tool
+/// answers `started a subagent as job-3 in the background...`.
+fn subagent_job_id(output: &str) -> Option<&str> {
+    let rest = output.strip_prefix("started a subagent as ")?;
+    rest.split_whitespace().next()
+}
+
 /// A native tool call rendered in the transcript's work-log style.
 /// `zoom` reads as a zoom into older messages, with its range as the
-/// detail instead of the raw JSON arguments.
-pub fn native_summary(name: &str, args: &str) -> Option<(&'static Icon, String)> {
-    if name != "zoom" {
-        return None;
-    }
+/// detail instead of the raw JSON arguments. `subagent` reads as the
+/// delegation it performs, with the job id a start result names.
+pub fn native_summary(name: &str, args: &str, output: &str) -> Option<(&'static Icon, String)> {
     let parsed: serde_json::Value = serde_json::from_str(args).unwrap_or(serde_json::Value::Null);
-    let number_arg = |key: &str| parsed.get(key).and_then(serde_json::Value::as_u64);
-    let mut label = "Zoomed".to_owned();
-    if let Some(id) = number_arg("id") {
-        let n = number_arg("n").unwrap_or(1).max(1);
-        label.push_str(" · ");
-        if n == 1 {
-            label.push_str(&format!("message {id}"));
-        } else {
-            label.push_str(&format!("messages {id}–{} ({n})", id.saturating_add(n - 1)));
+    match name {
+        "zoom" => {
+            let number_arg = |key: &str| parsed.get(key).and_then(serde_json::Value::as_u64);
+            let mut label = "Zoomed".to_owned();
+            if let Some(id) = number_arg("id") {
+                let n = number_arg("n").unwrap_or(1).max(1);
+                label.push_str(" · ");
+                if n == 1 {
+                    label.push_str(&format!("message {id}"));
+                } else {
+                    label.push_str(&format!("messages {id}–{} ({n})", id.saturating_add(n - 1)));
+                }
+                if let Some(at) = number_arg("at")
+                    && at > 0
+                {
+                    label.push_str(&format!(" · at {at}"));
+                }
+            }
+            Some((&icons::ZOOM_IN, label))
         }
-        if let Some(at) = number_arg("at")
-            && at > 0
-        {
-            label.push_str(&format!(" · at {at}"));
+        "subagent" => {
+            let id_arg = parsed.get("id").and_then(serde_json::Value::as_str);
+            let prompt = parsed.get("prompt").and_then(serde_json::Value::as_str);
+            let label = match (id_arg, prompt) {
+                (Some(id), Some(_)) => format!("Sent follow-up to subagent {id}"),
+                (Some(id), None) => format!("Fetched subagent report {id}"),
+                (None, Some(_)) => match subagent_job_id(output) {
+                    Some(id) => subagent_label(id),
+                    None => "Started subagent".to_owned(),
+                },
+                (None, None) => "Subagent".to_owned(),
+            };
+            Some((&icons::BETA, label))
         }
+        _ => None,
     }
-    Some((&icons::ZOOM_IN, label))
 }
 
 #[cfg(test)]
@@ -346,16 +376,43 @@ mod tests {
 
     #[test]
     fn a_zoom_call_reads_as_a_message_range() {
-        let (icon, label) = native_summary("zoom", r#"{"id": 3}"#).expect("native call");
+        let (icon, label) = native_summary("zoom", r#"{"id": 3}"#, "").expect("native call");
         assert!(std::ptr::eq(icon, &icons::ZOOM_IN));
         assert_eq!(label, "Zoomed · message 3");
 
         let (_, label) =
-            native_summary("zoom", r#"{"id": 3, "n": 2, "at": 4096}"#).expect("native call");
+            native_summary("zoom", r#"{"id": 3, "n": 2, "at": 4096}"#, "").expect("native call");
         assert_eq!(label, "Zoomed · messages 3–4 (2) · at 4096");
 
-        let (_, label) = native_summary("zoom", "{}").expect("native call");
+        let (_, label) = native_summary("zoom", "{}", "").expect("native call");
         assert_eq!(label, "Zoomed");
-        assert!(native_summary("subagent", "{}").is_none());
+        assert!(native_summary("bash", "{}", "").is_none());
+    }
+
+    #[test]
+    fn a_subagent_call_reads_as_delegation() {
+        let (icon, label) = native_summary(
+            "subagent",
+            r#"{"prompt": "review the parser"}"#,
+            "started a subagent as job-1 in the background. When its report is announced, fetch it.",
+        )
+        .expect("native call");
+        assert!(std::ptr::eq(icon, &icons::BETA));
+        assert_eq!(label, "Started subagent job-1");
+
+        let (_, label) = native_summary("subagent", r#"{"prompt": "review the parser"}"#, "")
+            .expect("native call");
+        assert_eq!(label, "Started subagent");
+
+        let (_, label) = native_summary("subagent", r#"{"id": "job-2"}"#, "").expect("native call");
+        assert_eq!(label, "Fetched subagent report job-2");
+
+        let (_, label) =
+            native_summary("subagent", r#"{"id": "job-2", "prompt": "try again"}"#, "")
+                .expect("native call");
+        assert_eq!(label, "Sent follow-up to subagent job-2");
+
+        let (_, label) = native_summary("subagent", "{}", "").expect("native call");
+        assert_eq!(label, "Subagent");
     }
 }

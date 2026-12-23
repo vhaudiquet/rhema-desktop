@@ -1645,7 +1645,9 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let title = tool.display_title();
     let lines: Vec<(&'static rune::Icon, String, bool)>;
     let label_mono;
-    if let Some((icon, label)) = crate::intents::native_summary(&tool.name, &tool.args) {
+    if let Some((icon, label)) =
+        crate::intents::native_summary(&tool.name, &tool.args, &tool.output)
+    {
         lines = vec![(icon, label, false)];
         label_mono = false;
     } else if let Some(interpretations) =
@@ -1776,7 +1778,7 @@ fn live_subagent_row(t: &Theme, subagent: &LiveSubagent) -> El {
     } else {
         phase
     };
-    let identity = format!("{} ({})", one_line(&subagent.name), subagent.id);
+    let identity = crate::intents::subagent_label(&subagent.id);
     let phase_end = identity.len() + " · ".len() + phase.len();
     let line = format!("{identity} · {phase} · {}", details.join(" · "));
     row()
@@ -1786,7 +1788,7 @@ fn live_subagent_row(t: &Theme, subagent: &LiveSubagent) -> El {
         .pl(4.0)
         .gap(4.0)
         .center_y()
-        .child(icon(&icons::BOT, 13.0).color(t.text3))
+        .child(icon(&icons::BETA, 13.0).color(t.text3))
         .child(
             Spinner::new()
                 .size(12.0)

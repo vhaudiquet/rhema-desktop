@@ -42,9 +42,9 @@ use agent_client_protocol::v2::schema::{
     ImageContent, Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
     ListSessionsResponse, NewSessionRequest, NewSessionResponse, Notice, NoticeSeverity,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, RequestPermissionSubject, ResumeSessionRequest,
-    ResumeSessionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigKind,
-    SessionConfigOption, SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
+    RequestPermissionResponse, ResumeSessionRequest, ResumeSessionResponse,
+    SelectedPermissionOutcome, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionValue, SessionConfigSelect, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionConfigValueId, SessionId, SessionInfo, SessionStatusRequest,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StateUpdate,
     StopReason, TextContent, ToolCallContent, ToolCallStatus, ToolCallUpdate,
@@ -738,7 +738,7 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
                 {
                     let shared = loop_shared.clone();
                     async move |request: RequestPermissionRequest, responder, _cx| {
-                        permission(&shared, request, responder);
+                        let _ = responder.respond(permission(&shared, &request));
                         Ok(())
                     }
                 },
@@ -3008,25 +3008,16 @@ fn into_value<T>(value: MaybeUndefined<T>) -> Option<T> {
 /// Active sessions select the agent's allow option, preferring the
 /// session-wide choice. Stale sessions are rejected. If the agent offers
 /// no suitable option, the cancelled outcome refuses the operation.
-fn permission(
-    shared: &Shared,
-    request: RequestPermissionRequest,
-    responder: agent_client_protocol::v2::Responder<RequestPermissionResponse>,
-) {
+/// The permission subject is an approval prompt, not a transcript row:
+/// a subagent's tool calls carry the parent session id on the same
+/// bridge, so drawing it would mix child calls into the parent's view.
+fn permission(shared: &Shared, request: &RequestPermissionRequest) -> RequestPermissionResponse {
     let session = id_string(&request.session_id);
     let accepted = {
         let core = shared.core();
         core.replaying(&session) || core.sessions.contains_key(&session)
     };
-    if accepted
-        && let Some(RequestPermissionSubject::ToolCall(subject)) = request.subject.as_ref()
-        && let MaybeUndefined::Value(ToolCallStatus::Pending) = &subject.tool_call.status
-    {
-        tool_update(shared, &session, subject.tool_call.clone());
-    }
-    let _ = responder.respond(RequestPermissionResponse::new(permission_outcome(
-        &request, accepted,
-    )));
+    RequestPermissionResponse::new(permission_outcome(request, accepted))
 }
 
 /// Selects an advertised option, or cancels when the agent offered no
@@ -3147,9 +3138,10 @@ mod tests {
         AbsolutePath, AgentAuthCapabilities, AgentCapabilities, AuthState, AuthStatusCapabilities,
         AuthStatusResponse, ContentChunk, IdleStateUpdate, ListSessionsResponse, MessageId,
         NewSessionResponse, PromptCapabilities, PromptImageCapabilities, PromptResponse,
-        ReplayComplete, ResumeSessionResponse, RunningStateUpdate, SessionCapabilities,
-        SessionConfigSelectOption, SessionInfo, SessionStatus, SessionStatusCapabilities,
-        SessionStatusResponse, ToolCallId, UserMessage,
+        ReplayComplete, RequestPermissionSubject, ResumeSessionResponse, RunningStateUpdate,
+        SessionCapabilities, SessionConfigSelectOption, SessionInfo, SessionStatus,
+        SessionStatusCapabilities, SessionStatusResponse, ToolCallId, ToolCallPermissionSubject,
+        ToolCallStatus, ToolCallUpdate, UserMessage,
     };
     use agent_client_protocol::{Agent, Channel};
 
@@ -5107,6 +5099,28 @@ mod tests {
             permission_outcome(&request, true),
             RequestPermissionOutcome::Cancelled(_)
         ));
+    }
+
+    #[test]
+    fn a_permission_subject_never_becomes_a_transcript_tool_call() {
+        let (shared, rx) = test_shared();
+        shared.core().session_mut("session");
+        let request = permission_request(&[PermissionOptionKind::AllowAlways]).subject(Some(
+            RequestPermissionSubject::ToolCall(Box::new(ToolCallPermissionSubject::new(
+                ToolCallUpdate::new(ToolCallId::new("child-call"))
+                    .name("bash")
+                    .title("cat a-file")
+                    .status(ToolCallStatus::Pending)
+                    .raw_input(serde_json::json!({"command": "cat a-file"})),
+            )))
+            .into(),
+        ));
+        let response = permission(&shared, &request);
+        assert_eq!(selected_option(response.outcome), "option-0");
+        assert!(
+            rx.try_recv().map(payload).is_err(),
+            "a permission subject must not open a tool row in the parent transcript"
+        );
     }
 
     #[test]
