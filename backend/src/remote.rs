@@ -27,6 +27,8 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const BROKER_NOT_INSTALLED: i32 = 42;
 /// The launcher's status for a remote broker from another wire build.
 const BROKER_OUTDATED: i32 = 43;
+/// The launcher's status for a live socket from another wire build.
+const BROKER_WIRE_MISMATCH: i32 = crate::broker::PROBE_WIRE_MISMATCH;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -201,9 +203,15 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
          mkdir -p -m 700 \"$dir\"\n\
          socket=\"$dir\"/{socket_name}\n\
          log=\"$dir\"/{log_name}\n\
-         if \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1; then\n\
+         probe_status=0\n\
+         \"$broker\" --probe-socket \"$socket\" >/dev/null 2>&1 || probe_status=$?\n\
+         if [ \"$probe_status\" -eq 0 ]; then\n\
            printf '%s\\n' \"$socket\"\n\
            exit 0\n\
+         fi\n\
+         if [ \"$probe_status\" -eq {BROKER_WIRE_MISMATCH} ]; then\n\
+           printf 'remote broker speaks another wire build; retiring it\\n' >&2\n\
+           exit {BROKER_WIRE_MISMATCH}\n\
          fi\n\
          rhema_command='rhema'\n\
          if command -v \"$rhema_command\" >/dev/null 2>&1; then\n\
@@ -461,9 +469,14 @@ fn launcher_home(output: &Output) -> Result<PathBuf> {
 fn launch_broker(environment: &RemoteEnvironment) -> Result<(String, PathBuf)> {
     let mut output = launch_broker_once(environment)?;
     let code = output.status.code();
-    if matches!(code, Some(BROKER_NOT_INSTALLED | BROKER_OUTDATED)) {
-        install_broker(environment)?;
-        if code == Some(BROKER_OUTDATED) {
+    if matches!(
+        code,
+        Some(BROKER_NOT_INSTALLED | BROKER_OUTDATED | BROKER_WIRE_MISMATCH)
+    ) {
+        if code != Some(BROKER_WIRE_MISMATCH) {
+            install_broker(environment)?;
+        }
+        if matches!(code, Some(BROKER_OUTDATED | BROKER_WIRE_MISMATCH)) {
             stop_broker(environment)?;
         }
         output = launch_broker_once(environment)?;
@@ -539,12 +552,24 @@ fn local_broker() -> Result<(PathBuf, String)> {
             candidates.push(current.join("target").join(profile).join(executable));
         }
     }
-    let path = candidates.into_iter().find(|path| path.is_file()).context(
+    let mut mismatch = None;
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        match verify_local_broker(path) {
+            Ok(broker) => return Ok(broker),
+            Err(err) => mismatch = Some(err),
+        }
+    }
+    if let Some(err) = mismatch {
+        return Err(err);
+    }
+    bail!(
         "the remote rhema-broker is missing and no local broker was found. \
-             Build one with `cargo build --release -p rhema-desktop-backend --bin rhema-broker`, \
-             or set RHEMA_DESKTOP_BROKER to its path",
-    )?;
-    verify_local_broker(path)
+         Build one with `cargo build --release -p rhema-desktop-backend --bin rhema-broker`, \
+         or set RHEMA_DESKTOP_BROKER to its path"
+    )
 }
 
 fn verify_local_broker(path: PathBuf) -> Result<(PathBuf, String)> {
@@ -1575,6 +1600,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(script.contains("\"$broker\" --broker --socket"));
         assert!(script.contains("exit 42"));
         assert!(script.contains("exit 43"));
+        assert!(script.contains("exit 44"));
         assert!(script.contains("--version"));
         assert!(script.contains("remote broker is outdated"));
         assert!(script.contains("--probe-socket"));
@@ -1844,6 +1870,45 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(output.status.code(), Some(BROKER_OUTDATED));
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("remote broker is outdated"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_live_broker_from_another_wire_has_a_distinct_launcher_status() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let version = crate::broker::version_string();
+        let probe_status = crate::broker::PROBE_WIRE_MISMATCH;
+        write_executable(
+            &path_dir.join("rhema-broker"),
+            &format!(
+                "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then printf '%s\\n' {}; exit 0; fi\nif [ \"${{1:-}}\" = \"--probe-socket\" ]; then exit {}; fi\nexit 0\n",
+                shell_quote(&version),
+                probe_status
+            ),
+        );
+        write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
+        link_launcher_utilities(&path_dir);
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(BROKER_WIRE_MISMATCH));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("another wire build"),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );

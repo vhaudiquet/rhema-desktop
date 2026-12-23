@@ -196,6 +196,28 @@ fn parse_broker_args(
     Ok((socket, workspace, resume_on_start))
 }
 
+/// Exit status the broker binary prints for a live socket that speaks another
+/// wire version. The launcher translates it into `BROKER_WIRE_MISMATCH`.
+pub const PROBE_WIRE_MISMATCH: i32 = 44;
+
+/// The probe error that tells the binary to use `PROBE_WIRE_MISMATCH`.
+#[derive(Debug)]
+pub struct WireMismatch {
+    pub version: u32,
+}
+
+impl std::fmt::Display for WireMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "broker protocol {} does not match desktop protocol {}",
+            self.version, WIRE_VERSION
+        )
+    }
+}
+
+impl std::error::Error for WireMismatch {}
+
 /// Checks the cheap handshake without waiting for a potentially large
 /// snapshot. The launcher uses this to reuse a live broker.
 fn probe(path: &Path) -> Result<()> {
@@ -207,25 +229,50 @@ fn probe(path: &Path) -> Result<()> {
     let mut reader = BufReader::new(stream);
     match read_wire(&mut reader)? {
         WireMessage::Hello { version, .. } if version == WIRE_VERSION => Ok(()),
-        WireMessage::Hello { version, .. } => {
-            bail!("broker protocol {version} does not match desktop protocol {WIRE_VERSION}")
-        }
+        WireMessage::Hello { version, .. } => Err(WireMismatch { version }.into()),
         _ => bail!("the broker did not start with a hello message"),
     }
 }
 
-struct SocketGuard(PathBuf);
+/// Removes the broker socket on exit, but only while the path still names
+/// the socket this broker bound. A broker that was replaced at the same
+/// path must not unlink its successor's socket.
+struct SocketGuard {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64)>,
+}
+
+impl SocketGuard {
+    fn new(path: &Path) -> Self {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
+        };
+        Self {
+            path: path.to_path_buf(),
+            #[cfg(unix)]
+            identity,
+        }
+    }
+}
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::FileTypeExt;
-            if std::fs::symlink_metadata(&self.0)
-                .map(|meta| meta.file_type().is_socket())
-                .unwrap_or(false)
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            let Some((dev, ino)) = self.identity else {
+                return;
+            };
+            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
+                && meta.file_type().is_socket()
+                && (meta.dev(), meta.ino()) == (dev, ino)
             {
-                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.path);
             }
         }
     }
@@ -512,7 +559,7 @@ fn clone_message(message: &WireMessage) -> WireMessage {
 
 fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Result<()> {
     let listener = prepare_listener(&socket)?;
-    let _socket_guard = SocketGuard(socket);
+    let _socket_guard = SocketGuard::new(&socket);
     let (internal_tx, internal_rx) = std::sync::mpsc::channel::<BrokerMessage>();
     // The listening socket exists while ACP starts, but no client is accepted
     // until BackendReady. A launcher probe therefore cannot mistake a failed
@@ -812,8 +859,35 @@ mod tests {
             )
             .unwrap();
         });
-        assert!(probe(&path).is_err());
+        let error = probe(&path).unwrap_err();
+        assert!(error.downcast_ref::<WireMismatch>().is_some());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_socket_guard_keeps_a_replacement_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.sock");
+        let first = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let guard = SocketGuard::new(&path);
+        std::fs::remove_file(&path).unwrap();
+        // Keep the first listener open so the filesystem cannot reuse its inode.
+        let second = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(guard);
+        assert!(path.exists(), "the replaced socket was unlinked");
+        drop(second);
+        drop(first);
+    }
+
+    #[test]
+    fn a_socket_guard_removes_its_own_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broker.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let guard = SocketGuard::new(&path);
+        drop(listener);
+        drop(guard);
+        assert!(!path.exists());
     }
     #[test]
     fn wire_round_trip_carries_remote_image_reads() {
