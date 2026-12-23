@@ -14,13 +14,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 6 adds NewSessionIn, which starts a conversation in a project
-// other than the active one. Wire 5: profiles join the snapshot and
-// profile commands cross the wire. Wire 4 made FetchCatalog refresh the
-// agent's provider catalogs instead of re-emitting the model select
-// cached at session start. Bumping the wire also retires a persistent
-// broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 6;
+// Wire 7: capabilities settings join the snapshot and capability commands
+// cross the wire. Wire 6 adds NewSessionIn, which starts a conversation in
+// a project other than the active one. Wire 5 made profiles join the
+// snapshot and profile commands cross the wire. Wire 4 made FetchCatalog
+// refresh the agent's provider catalogs instead of re-emitting the model
+// select cached at session start. Bumping the wire also retires a
+// persistent broker built before that behaviour.
+pub(crate) const WIRE_VERSION: u32 = 7;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -378,6 +379,7 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::SelectProfile(_)
             | Cmd::FetchCatalog
             | Cmd::Mcp(_)
+            | Cmd::Capabilities(_)
     )
 }
 
@@ -772,6 +774,9 @@ mod tests {
         assert!(remote_command(&Cmd::RemoveProvider("work".to_owned())));
         assert!(remote_command(&Cmd::AddProfile("work".to_owned())));
         assert!(remote_command(&Cmd::SelectProfile("work".to_owned())));
+        assert!(remote_command(&Cmd::Capabilities(
+            crate::capabilities::Command::SetSubagentJobs { jobs: 4 }
+        )));
         assert!(!remote_command(&Cmd::SelectEnvironment(None)));
         assert!(!remote_command(&Cmd::RebuildBackend));
         assert!(!remote_command(&Cmd::PrefsChanged(Box::default())));

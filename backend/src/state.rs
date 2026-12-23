@@ -423,6 +423,10 @@ pub struct BackendState {
     /// Profile rows for the active environment. None means an older broker
     /// did not supply them.
     pub profiles: Option<Vec<ProfileRow>>,
+    /// Capabilities settings from the attached remote broker. None means
+    /// the local config should be read, or an older broker did not supply
+    /// them.
+    pub capabilities: Option<crate::capabilities::Snapshot>,
     /// The active environment's profile name when it came from a snapshot.
     /// None reads the local config's profile.
     pub profile_name: Option<String>,
@@ -457,6 +461,7 @@ impl BackendState {
             thinking,
             ..SessionView::default()
         };
+        let capabilities = Some(crate::capabilities::Snapshot::from_cfg(&cfg));
         Self {
             cfg,
             workspace_home,
@@ -473,6 +478,7 @@ impl BackendState {
             loading_session: false,
             provider_rows: None,
             profiles: None,
+            capabilities,
             profile_name: None,
             provider_allowances: BTreeMap::new(),
             prefs,
@@ -669,6 +675,7 @@ impl BackendSnapshot {
             sessions: state.sessions.clone(),
             providers: Some(state.cfg.instance_rows()),
             profiles: Some(state.cfg.profile_rows()),
+            capabilities: Some(crate::capabilities::Snapshot::from_cfg(&state.cfg)),
             profile_name: Some(state.cfg.profile_name.clone()),
             provider_allowances: state.provider_allowances.clone(),
             restore_model: true,
@@ -747,6 +754,10 @@ pub struct BackendSnapshot {
     /// The environment's profiles. Older brokers omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profiles: Option<Vec<ProfileRow>>,
+    /// Capabilities settings for the active environment. Older brokers
+    /// omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::capabilities::Snapshot>,
     /// The profile the environment runs under. Older brokers omit this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_name: Option<String>,
@@ -911,6 +922,9 @@ pub enum Cmd {
     FetchCatalog,
     /// Read or change the live session's MCP settings.
     Mcp(crate::mcp::Command),
+    /// Change one capability setting: sandbox, skills, subagents,
+    /// web search, or decision models.
+    Capabilities(crate::capabilities::Command),
     /// Read a local markdown image source from the active environment.
     /// Remote brokers read their own filesystem; local workers answer
     /// directly. The request id is echoed in `UiEvent::ImageData`.

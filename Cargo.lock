@@ -4542,6 +4542,7 @@ dependencies = [
  "rhema-provider-registry",
  "rhema-session-store",
  "rhema-session-store-file",
+ "rhema-skills",
  "rhema-subagents",
  "rhema-transcript",
  "rhema-websearch",

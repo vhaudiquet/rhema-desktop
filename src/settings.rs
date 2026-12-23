@@ -2,8 +2,8 @@
 //! screen carried to a floating panel with its own sidebar. Groups and
 //! order follow rhema-code, with Environment on top for this app's
 //! SSH targets: Environment (Environments), Session (Providers, Models,
-//! Profiles), Capabilities (MCP), Interface (Appearance), and System
-//! (About).
+//! Profiles), Capabilities (Sandbox, Skills, Subagents, MCP, Web search,
+//! Decision models), Interface (Appearance), and System (About).
 
 use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
@@ -58,6 +58,9 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     environment_dialog(s, t, k, layer);
     profile_dialog(s, t, k, layer);
     mcp_dialog(s, t, k, layer);
+    sandbox_dialog(s, t, k, layer);
+    websearch_dialog(s, t, k, layer);
+    decision_dialog(s, t, k, layer);
 }
 
 /// The title in the window chrome: the active section, or the page
@@ -118,9 +121,9 @@ fn rail(s: &App, t: &Theme) -> El {
         .key("settings-rail")
         .w(160.0)
         .h_full()
-        .py(space::S3)
+        .py(space::S2)
         .px(space::S2)
-        .gap(space::S6)
+        .gap(space::S3)
         .fill(Color::TRANSPARENT)
         .border_sides([0.0, 1.0, 0.0, 0.0], t.border_strong)
         .scroll(rune::ScrollSpec::default());
@@ -146,7 +149,12 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Profiles => &icons::USER,
         SettingsSection::Providers => &icons::CLOUD,
         SettingsSection::Models => &icons::CPU,
+        SettingsSection::Sandbox => &icons::PC_CASE,
+        SettingsSection::Skills => &icons::FILE_TEXT,
+        SettingsSection::Subagents => &icons::BOT,
         SettingsSection::Mcp => &icons::SQUARE_TERMINAL,
+        SettingsSection::WebSearch => &icons::SEARCH,
+        SettingsSection::Decision => &icons::BRAIN,
         SettingsSection::Appearance => &icons::SUN,
         SettingsSection::About => &icons::INFO,
     }
@@ -182,9 +190,21 @@ pub(crate) fn open_section(s: &mut App, section: SettingsSection) {
     if section == SettingsSection::Mcp {
         send_mcp(s, crate::mcp::Command::List);
     }
-    if section == SettingsSection::Models
-        && matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_))
-    {
+    if section == SettingsSection::Subagents {
+        if let Some(snapshot) = capabilities_snapshot(s) {
+            s.settings.subagent_jobs_field =
+                rune_kit::NumberFieldState::new(Some(snapshot.subagents.max_running as f64));
+        }
+        fetch_catalog(s);
+    }
+    if section == SettingsSection::Models {
+        fetch_catalog(s);
+    }
+}
+
+/// Fetches the model catalog when none is cached.
+fn fetch_catalog(s: &mut App) {
+    if matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_)) {
         s.catalog = CatalogState::Fetching;
         if s.cmds.send(crate::state::Cmd::FetchCatalog).is_err() {
             s.catalog = CatalogState::Failed("The agent connection is closed.".to_owned());
@@ -200,7 +220,7 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
         .role("button")
         .label(section.label())
         .w_full()
-        .h(36.0)
+        .h(28.0)
         .px(space::S2)
         .gap(space::S2)
         .center_y()
@@ -237,7 +257,12 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
         SettingsSection::Profiles => profiles_pane(s, t, k),
         SettingsSection::Models => models_pane(s, t, k),
         SettingsSection::Environments => environments_pane(s, t, k),
+        SettingsSection::Sandbox => sandbox_pane(s, t, k),
+        SettingsSection::Skills => skills_pane(s, t, k),
+        SettingsSection::Subagents => subagents_pane(s, t, k),
         SettingsSection::Mcp => mcp_pane(s, t, k),
+        SettingsSection::WebSearch => websearch_pane(s, t, k),
+        SettingsSection::Decision => decision_pane(s, t, k),
         SettingsSection::Appearance => appearance_pane(s, t, k),
         SettingsSection::About => about_pane(s, t),
     };
@@ -2550,6 +2575,1666 @@ fn save_mcp_server(s: &mut App) {
     }
 }
 
+// --- Capabilities --------------------------------------------------------
+
+/// The active environment's cached capabilities snapshot: refreshed
+/// from the local config on boot and after each saved change, or carried
+/// by a remote broker's state snapshot.
+fn capabilities_snapshot(s: &App) -> Option<crate::capabilities::Snapshot> {
+    s.capabilities.clone()
+}
+
+/// Sends one capability change to the worker. False when the channel
+/// is closed.
+fn send_capability(s: &mut App, command: crate::capabilities::Command) -> bool {
+    s.cmds
+        .send(crate::state::Cmd::Capabilities(command))
+        .is_ok()
+}
+
+fn capabilities_unavailable(s: &App, t: &Theme) -> El {
+    let message = if s.backend.is_none() {
+        "Connect to this environment to load its capability settings."
+    } else {
+        "This broker predates capability settings. Update the remote rhema-desktop broker to manage them here."
+    };
+    empty_note(message, t)
+}
+
+fn capability_pane(key: &'static str, fixed: El, body: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
+}
+
+const SANDBOX_CHOICES: &[(&str, &str)] = &[
+    ("Bubblewrap", "bwrap"),
+    ("Docker", "docker"),
+    ("LXD", "lxd"),
+    ("SSH", "ssh"),
+    ("Ecrou", "ecrou"),
+];
+
+const WEBSEARCH_CHOICES: &[(&str, &str)] = &[
+    ("Brave", "brave"),
+    ("Exa", "exa"),
+    ("Tavily", "tavily"),
+    ("OpenCode", "opencode"),
+    ("SearXNG", "searxng"),
+];
+
+const DECISION_CHOICES: &[(&str, &str)] = &[
+    ("Jev", "jev"),
+    ("Clef", "clef"),
+    ("OpenRouter", "openrouter"),
+    ("OpenCode", "opencode"),
+];
+
+fn choice_index(choices: &[(&'static str, &'static str)], value: &str) -> usize {
+    choices
+        .iter()
+        .position(|(_, known)| *known == value)
+        .unwrap_or(0)
+}
+
+fn bwrap_posture_detail(host: Option<&str>, network: Option<bool>) -> String {
+    let host = match host.unwrap_or("ro") {
+        "none" => "system files only",
+        "rw" => "read-write host",
+        _ => "read-only host",
+    };
+    let network = if network.unwrap_or(true) {
+        "network"
+    } else {
+        "no network"
+    };
+    format!("{host} · {network}")
+}
+
+// --- Sandbox -------------------------------------------------------------
+
+fn sandbox_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let snapshot = capabilities_snapshot(s);
+    let hint = format!("Where bash runs · {}", environment_scope(s));
+    let mut actions = Vec::new();
+    if snapshot.is_some() {
+        actions.push(
+            Button::new("Add sandbox")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
+                .on_press(|s: &mut App| {
+                    s.settings.sandbox_remove = None;
+                    s.settings.sandbox_add = Some(crate::state::AddSandboxInstance::open());
+                })
+                .build(k),
+        );
+    }
+    let fixed = fixed_top().child(page_bar(&hint, actions, t));
+    let mut body = scroll_body();
+    let Some(snapshot) = snapshot else {
+        body = body.child(capabilities_unavailable(s, t));
+        return capability_pane("sandbox-pane", fixed, body);
+    };
+    let page = &snapshot.sandbox;
+    body = body.child(
+        text("Sandbox backends are experimental.")
+            .font(type_::LABEL)
+            .color(t.warn)
+            .wrap(),
+    );
+    let mut rows = Vec::new();
+    let local_active = page.active.is_none() && page.kind == "local";
+    rows.push(sandbox_row(
+        s,
+        t,
+        k,
+        0,
+        "local",
+        "This host".to_owned(),
+        local_active,
+        "local",
+        None,
+    ));
+    let bwrap_active = page.active.is_none() && page.kind == "bwrap";
+    rows.push(sandbox_row(
+        s,
+        t,
+        k,
+        1,
+        "bubblewrap",
+        format!(
+            "bwrap · {}",
+            bwrap_posture_detail(page.bwrap_host.as_deref(), page.bwrap_network)
+        ),
+        bwrap_active,
+        "bwrap",
+        None,
+    ));
+    for (offset, instance) in page.instances.iter().enumerate() {
+        let detail = if instance.kind == "bwrap" {
+            format!(
+                "bwrap · {}",
+                bwrap_posture_detail(instance.bwrap_host.as_deref(), instance.bwrap_network)
+            )
+        } else {
+            let mut detail = instance.kind.clone();
+            if let Some(target) = &instance.target {
+                detail.push_str(&format!(" · {target}"));
+            } else if instance.kind == "docker" || instance.kind == "lxd" {
+                detail.push_str(" · named after this workspace");
+            }
+            if instance.vm {
+                detail.push_str(" · vm");
+            }
+            detail
+        };
+        rows.push(sandbox_row(
+            s,
+            t,
+            k,
+            2 + offset,
+            &instance.name,
+            detail,
+            instance.active && page.kind == instance.kind,
+            &instance.kind,
+            Some(&instance.name),
+        ));
+    }
+    body = body.child(grouped(t, rows));
+    capability_pane("sandbox-pane", fixed, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sandbox_row(
+    s: &App,
+    t: &Theme,
+    k: &Kit,
+    index: usize,
+    name: &str,
+    detail: String,
+    active: bool,
+    kind: &str,
+    remove: Option<&str>,
+) -> El {
+    let mut trailing = Vec::new();
+    if active {
+        trailing.push(text("Active").font(type_::LABEL).color(t.accent_text));
+    } else {
+        let kind = kind.to_owned();
+        let instance = remove.map(str::to_owned);
+        trailing.push(
+            Button::new("Use")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut App| {
+                    let command = match &instance {
+                        Some(name) => crate::capabilities::Command::ActivateSandboxInstance {
+                            name: name.clone(),
+                        },
+                        None => {
+                            crate::capabilities::Command::SelectSandboxKind { kind: kind.clone() }
+                        }
+                    };
+                    send_capability(s, command);
+                })
+                .build(k),
+        );
+    }
+    if let Some(name) = remove {
+        let confirming = s.settings.sandbox_remove.as_deref() == Some(name);
+        if confirming {
+            let name_owned = name.to_owned();
+            trailing.push(
+                Button::new("Confirm remove")
+                    .variant(ButtonVariant::Danger)
+                    .on_press(move |s: &mut App| {
+                        send_capability(
+                            s,
+                            crate::capabilities::Command::RemoveSandbox {
+                                name: name_owned.clone(),
+                            },
+                        );
+                        s.settings.sandbox_remove = None;
+                    })
+                    .build(k),
+            );
+        } else {
+            let name_owned = name.to_owned();
+            trailing.push(
+                IconButton::new(&icons::TRASH_2)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .label(format!("Remove {name}"))
+                    .help("Remove sandbox instance")
+                    .on_press(move |s: &mut App| {
+                        s.settings.sandbox_remove = Some(name_owned.clone());
+                    })
+                    .build(k),
+            );
+        }
+    }
+    row()
+        .key(format!("sandbox-{index}-{name}"))
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .hover(t.row_hover)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(name.to_owned())
+                        .truncate()
+                        .font(ROW_TITLE)
+                        .color(t.text),
+                )
+                .child(text(detail).truncate().font(ROW_DETAIL).color(t.text2)),
+        )
+        .child(action_slot(trailing))
+}
+
+fn cap_field(
+    label: &'static str,
+    edit: &rune::TextEdit,
+    placeholder: &str,
+    t: &Theme,
+    on_edit: fn(&mut App) -> &mut rune::TextEdit,
+) -> El {
+    field(label, edit, placeholder, t, on_edit).w_full()
+}
+
+fn sandbox_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.sandbox_add else {
+        return;
+    };
+    let kind = SANDBOX_CHOICES
+        .get(add.kind)
+        .map(|(_, value)| *value)
+        .unwrap_or("bwrap");
+    let mut form = col()
+        .key("sandbox-instance-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(cap_field("Name", &add.name, "dev", t, |s| {
+            &mut s
+                .settings
+                .sandbox_add
+                .as_mut()
+                .expect("the sandbox form is open")
+                .name
+        }))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::S3)
+                .child(text("Kind").font(type_::LABEL).color(t.text))
+                .child(rune::el().grow(1.0).min_w(0.0))
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "sandbox-kind",
+                    SANDBOX_CHOICES,
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        if let Some(add) = s.settings.sandbox_add.as_mut() {
+                            add.kind = choice_index(SANDBOX_CHOICES, value);
+                            add.error = None;
+                        }
+                    },
+                    |s: &App, value| {
+                        s.settings.sandbox_add.as_ref().is_some_and(|add| {
+                            SANDBOX_CHOICES
+                                .get(add.kind)
+                                .is_some_and(|(_, known)| *known == value)
+                        })
+                    },
+                )),
+        );
+    match kind {
+        "bwrap" => {
+            form = form
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(space::S3)
+                        .child(text("Host access").font(type_::LABEL).color(t.text))
+                        .child(rune::el().grow(1.0).min_w(0.0))
+                        .child(choice_buttons(
+                            s,
+                            t,
+                            "bwrap-host",
+                            &[("Read-only", "ro"), ("None", "none"), ("Read-write", "rw")],
+                            |s: &mut App, _tx: &mut Tx, value| {
+                                if let Some(add) = s.settings.sandbox_add.as_mut() {
+                                    add.host = match value {
+                                        "none" => 1,
+                                        "rw" => 2,
+                                        _ => 0,
+                                    };
+                                }
+                            },
+                            |s: &App, value| {
+                                s.settings.sandbox_add.as_ref().is_some_and(|add| {
+                                    matches!((add.host, value), (0, "ro") | (1, "none") | (2, "rw"))
+                                })
+                            },
+                        )),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(space::S3)
+                        .child(text("Network").font(type_::LABEL).color(t.text))
+                        .child(rune::el().grow(1.0).min_w(0.0))
+                        .child(choice_buttons(
+                            s,
+                            t,
+                            "bwrap-network",
+                            &[("On", "on"), ("Off", "off")],
+                            |s: &mut App, _tx: &mut Tx, value| {
+                                if let Some(add) = s.settings.sandbox_add.as_mut() {
+                                    add.network = value == "on";
+                                }
+                            },
+                            |s: &App, value| {
+                                s.settings
+                                    .sandbox_add
+                                    .as_ref()
+                                    .is_some_and(|add| add.network == (value == "on"))
+                            },
+                        )),
+                );
+        }
+        "docker" | "lxd" | "ssh" => {
+            let placeholder = match kind {
+                "docker" => "Container name (optional)",
+                "lxd" => "Instance name (optional)",
+                _ => "user@host",
+            };
+            form = form.child(cap_field(
+                match kind {
+                    "docker" => "Container",
+                    "lxd" => "LXD instance",
+                    _ => "SSH destination",
+                },
+                &add.target,
+                placeholder,
+                t,
+                |s| {
+                    &mut s
+                        .settings
+                        .sandbox_add
+                        .as_mut()
+                        .expect("the sandbox form is open")
+                        .target
+                },
+            ));
+            if kind == "lxd" {
+                form = form.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(space::S3)
+                        .child(text("Type").font(type_::LABEL).color(t.text))
+                        .child(rune::el().grow(1.0).min_w(0.0))
+                        .child(choice_buttons(
+                            s,
+                            t,
+                            "lxd-type",
+                            &[("Container", "container"), ("VM", "vm")],
+                            |s: &mut App, _tx: &mut Tx, value| {
+                                if let Some(add) = s.settings.sandbox_add.as_mut() {
+                                    add.vm = value == "vm";
+                                }
+                            },
+                            |s: &App, value| {
+                                s.settings
+                                    .sandbox_add
+                                    .as_ref()
+                                    .is_some_and(|add| add.vm == (value == "vm"))
+                            },
+                        )),
+                );
+            }
+        }
+        "ecrou" => {
+            form = form.child(
+                text("Runs each command in a microVM with the default ecrou image.")
+                    .font(type_::LABEL)
+                    .color(t.text3)
+                    .wrap(),
+            );
+        }
+        _ => {}
+    }
+    if let Some(error) = &add.error {
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(rune::el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.sandbox_add = None)
+                    .build(k),
+            )
+            .child(
+                Button::new("Add sandbox")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| save_sandbox(s))
+                    .build(k),
+            ),
+    );
+    Dialog::new("add-sandbox-dialog", "Add sandbox")
+        .open(true)
+        .width(600.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut App| s.settings.sandbox_add = None)
+        .child(form)
+        .build(k, layer);
+}
+
+fn save_sandbox(s: &mut App) {
+    let result = (|| {
+        let add = s
+            .settings
+            .sandbox_add
+            .as_ref()
+            .expect("the save button only exists in the form");
+        let name = add.name.text.trim().to_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "Use lowercase letters, digits, hyphens, or underscores for the name.".to_owned(),
+            );
+        }
+        if capabilities_snapshot(s).is_some_and(|snapshot| {
+            snapshot
+                .sandbox
+                .instances
+                .iter()
+                .any(|row| row.name == name)
+        }) {
+            return Err("A sandbox instance with that name already exists.".to_owned());
+        }
+        let kind = SANDBOX_CHOICES
+            .get(add.kind)
+            .map(|(_, value)| value.to_string())
+            .unwrap_or_else(|| "bwrap".to_owned());
+        let target = add.target.text.trim().to_owned();
+        let target = (!target.is_empty()).then_some(target);
+        if kind == "ssh" && target.is_none() {
+            return Err("Enter the SSH destination.".to_owned());
+        }
+        let host = match add.host {
+            1 => Some("none".to_owned()),
+            2 => Some("rw".to_owned()),
+            _ => Some("ro".to_owned()),
+        };
+        let is_bwrap = kind == "bwrap";
+        let is_lxd = kind == "lxd";
+        let command = crate::capabilities::Command::AddSandbox {
+            name,
+            kind,
+            target: (!is_bwrap).then_some(target).flatten(),
+            vm: (is_lxd && add.vm).then_some(true),
+            host: is_bwrap.then_some(host).flatten(),
+            network: is_bwrap.then_some(add.network),
+        };
+        Ok(command)
+    })();
+    match result {
+        Ok(command) => {
+            if send_capability(s, command) {
+                s.settings.sandbox_add = None;
+            } else if let Some(add) = s.settings.sandbox_add.as_mut() {
+                add.error = Some("The agent connection is closed.".to_owned());
+            }
+        }
+        Err(error) => {
+            if let Some(add) = s.settings.sandbox_add.as_mut() {
+                add.error = Some(error);
+            }
+        }
+    }
+}
+
+// --- Skills --------------------------------------------------------------
+
+fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let snapshot = capabilities_snapshot(s);
+    let hint = "Skills load from these folders and match on their description.";
+    let fixed = fixed_top().child(page_bar(hint, Vec::new(), t));
+    let mut body = scroll_body();
+    let Some(snapshot) = snapshot else {
+        body = body.child(capabilities_unavailable(s, t));
+        return capability_pane("skills-pane", fixed, body);
+    };
+    let page = &snapshot.skills;
+    let path_row = |label: &'static str, path: &str| {
+        row()
+            .w_full()
+            .padding(space::S3)
+            .gap(space::S3)
+            .center_y()
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(t.text3)
+                    .w(84.0)
+                    .shrink(),
+            )
+            .child(
+                text(path.to_owned())
+                    .font(crate::view::mono_ui())
+                    .color(t.text2)
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    };
+    body = body.child(grouped(
+        t,
+        vec![
+            path_row("Global", page.global_dir.as_deref().unwrap_or("None")),
+            path_row("Workspace", &page.workspace_dir),
+        ],
+    ));
+    if page.skills.is_empty() {
+        body = body.child(empty_note("No skills discovered.", t));
+        return capability_pane("skills-pane", fixed, body);
+    }
+    let rows = page
+        .skills
+        .iter()
+        .enumerate()
+        .map(|(index, skill)| {
+            let name = skill.name.clone();
+            let mut trailing = vec![
+                text(if skill.enabled { "On" } else { "Off" })
+                    .font(type_::LABEL)
+                    .color(if skill.enabled { t.ok } else { t.text3 }),
+            ];
+            trailing.push(
+                Button::new(if skill.enabled { "Turn off" } else { "Turn on" })
+                    .variant(ButtonVariant::Outline)
+                    .on_press(move |s: &mut App| {
+                        send_capability(
+                            s,
+                            crate::capabilities::Command::ToggleSkill { name: name.clone() },
+                        );
+                    })
+                    .build(k),
+            );
+            let mut text_col = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(space::S2)
+                        .center_y()
+                        .child(
+                            text(skill.name.clone())
+                                .truncate()
+                                .font(ROW_TITLE)
+                                .color(if skill.enabled { t.text } else { t.text3 }),
+                        )
+                        .child(
+                            text(format!("· {}", skill.source))
+                                .font(ROW_DETAIL)
+                                .color(t.text3),
+                        ),
+                )
+                .child(
+                    text(skill.description.clone())
+                        .font(ROW_DETAIL)
+                        .color(t.text2)
+                        .wrap(),
+                );
+            if let Some(license) = &skill.license {
+                text_col =
+                    text_col.child(text(license.clone()).font(ROW_DETAIL).color(t.text3).wrap());
+            }
+            row()
+                .key(format!("skill-{index}"))
+                .w_full()
+                .padding(space::S3)
+                .gap(space::S3)
+                .center_y()
+                .hover(t.row_hover)
+                .child(text_col)
+                .child(action_slot(trailing))
+        })
+        .collect::<Vec<El>>();
+    body = body.child(grouped(t, rows));
+    capability_pane("skills-pane", fixed, body)
+}
+
+// --- Subagents -----------------------------------------------------------
+
+fn subagents_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    if s.settings.subagent_model_picker {
+        return subagent_model_picker(s, t, k);
+    }
+    let snapshot = capabilities_snapshot(s);
+    let hint = "Parallel jobs and the model subagents run on.";
+    let fixed = fixed_top().child(page_bar(hint, Vec::new(), t));
+    let mut body = scroll_body();
+    let Some(snapshot) = snapshot else {
+        body = body.child(capabilities_unavailable(s, t));
+        return capability_pane("subagents-pane", fixed, body);
+    };
+    let page = &snapshot.subagents;
+    let cap_row = row()
+        .key("subagents-cap")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Maximum parallel subagents")
+                        .font(ROW_TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text(format!(
+                        "Between {} and {}. Default {}.",
+                        page.min, page.max, page.default_max
+                    ))
+                    .font(ROW_DETAIL)
+                    .color(t.text2),
+                ),
+        )
+        .child(
+            row()
+                .gap(space::S2)
+                .center_y()
+                .child(
+                    NumberField::new(&s.settings.subagent_jobs_field)
+                        .label("Maximum parallel subagents")
+                        .integer()
+                        .min(page.min as f64)
+                        .max(page.max as f64)
+                        .step(1.0)
+                        .width(Some(124.0))
+                        .stepper(true)
+                        .on_edit(|s: &mut App| &mut s.settings.subagent_jobs_field)
+                        .on_change(|s: &mut App, value| {
+                            if let Some(value) = value {
+                                send_capability(
+                                    s,
+                                    crate::capabilities::Command::SetSubagentJobs {
+                                        jobs: value.round().max(1.0) as usize,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                )
+                .child(if page.configured.is_none() {
+                    text("Default").font(type_::LABEL).color(t.text3)
+                } else {
+                    el()
+                }),
+        );
+    let model_value = page
+        .model
+        .clone()
+        .unwrap_or_else(|| "Same as the session model".to_owned());
+    let model_row = row()
+        .key("subagents-model")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Default subagent model").font(ROW_TITLE).color(t.text))
+                .child(
+                    text(model_value)
+                        .truncate()
+                        .font(crate::view::mono_ui())
+                        .color(t.text2),
+                ),
+        )
+        .child(action_slot(vec![
+            Button::new("Change")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| {
+                    s.settings.subagent_model_filter = rune::TextEdit::default();
+                    s.settings.subagent_model_picker = true;
+                    fetch_catalog(s);
+                })
+                .build(k),
+        ]));
+    body = body.child(grouped(t, vec![cap_row, model_row]));
+    capability_pane("subagents-pane", fixed, body)
+}
+
+fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
+    let fixed = fixed_top().child(page_bar(
+        "The default model for new subagents.",
+        vec![
+            Button::new("Back")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::CHEVRON_LEFT)
+                .on_press(|s: &mut App| s.settings.subagent_model_picker = false)
+                .build(k),
+        ],
+        t,
+    ));
+    let filter = s.settings.subagent_model_filter.text.trim().to_lowercase();
+    let mut body = scroll_body();
+    let input = TextField::new("Filter models", &s.settings.subagent_model_filter)
+        .placeholder("Filter models")
+        .on_edit(|s: &mut App| &mut s.settings.subagent_model_filter)
+        .build(k)
+        .w_full();
+    body = body.child(input);
+    let current = capabilities_snapshot(s).and_then(|snap| snap.subagents.model);
+    let session_row = row()
+        .key("subagent-model-session")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .hover(t.row_hover)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("Same as the session model")
+                        .font(ROW_TITLE)
+                        .color(t.text),
+                )
+                .child(
+                    text("Subagents inherit the session's model.")
+                        .font(ROW_DETAIL)
+                        .color(t.text2),
+                ),
+        )
+        .child(action_slot(vec![if current.is_none() {
+            text("Active").font(type_::LABEL).color(t.accent_text)
+        } else {
+            Button::new("Use")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| {
+                    send_capability(
+                        s,
+                        crate::capabilities::Command::SetSubagentModel { model: None },
+                    );
+                    s.settings.subagent_model_picker = false;
+                })
+                .build(k)
+        }]));
+    body = body.child(grouped(t, vec![session_row]));
+    match &s.catalog {
+        CatalogState::Idle | CatalogState::Fetching => {
+            body = body.child(text("Loading models…").font(type_::LABEL).color(t.text3));
+        }
+        CatalogState::Failed(error) => {
+            body = body.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+        }
+        CatalogState::Ready(rows) => {
+            let visible: Vec<(usize, &crate::state::ModelRow)> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, model)| {
+                    filter.is_empty()
+                        || model.card.display_name.to_lowercase().contains(&filter)
+                        || model.card.id.to_lowercase().contains(&filter)
+                        || model.instance.to_lowercase().contains(&filter)
+                })
+                .collect();
+            if visible.is_empty() {
+                body = body.child(empty_note("No model matches.", t));
+            } else {
+                let list = visible
+                    .into_iter()
+                    .map(|(index, model)| {
+                        let qualified = model.qualified();
+                        let active = current.as_deref() == Some(qualified.as_str());
+                        row()
+                            .key(format!("subagent-model-{index}"))
+                            .w_full()
+                            .padding(space::S3)
+                            .gap(space::S3)
+                            .center_y()
+                            .hover(t.row_hover)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(
+                                        text(model.card.display_name.clone())
+                                            .truncate()
+                                            .font(ROW_TITLE)
+                                            .color(t.text),
+                                    )
+                                    .child(
+                                        text(qualified.clone())
+                                            .truncate()
+                                            .font(crate::view::mono_ui())
+                                            .color(t.text2),
+                                    ),
+                            )
+                            .child(action_slot(vec![if active {
+                                text("Active").font(type_::LABEL).color(t.accent_text)
+                            } else {
+                                Button::new("Use")
+                                    .variant(ButtonVariant::Outline)
+                                    .on_press(move |s: &mut App| {
+                                        send_capability(
+                                            s,
+                                            crate::capabilities::Command::SetSubagentModel {
+                                                model: Some(qualified.clone()),
+                                            },
+                                        );
+                                        s.settings.subagent_model_picker = false;
+                                    })
+                                    .build(k)
+                            }]))
+                    })
+                    .collect::<Vec<El>>();
+                body = body.child(grouped(t, list));
+            }
+        }
+    }
+    capability_pane("subagent-model-pane", fixed, body)
+}
+
+// --- Web search ----------------------------------------------------------
+
+fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let snapshot = capabilities_snapshot(s);
+    let hint = "Search providers are tried in order; the first that succeeds answers.";
+    let mut actions = Vec::new();
+    if snapshot.is_some() {
+        actions.push(
+            Button::new("Add provider")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
+                .on_press(|s: &mut App| {
+                    s.settings.websearch_remove = None;
+                    s.settings.websearch_add = Some(crate::state::AddWebSearch::open());
+                })
+                .build(k),
+        );
+    }
+    let fixed = fixed_top().child(page_bar(hint, actions, t));
+    let mut body = scroll_body();
+    let Some(snapshot) = snapshot else {
+        body = body.child(capabilities_unavailable(s, t));
+        return capability_pane("websearch-pane", fixed, body);
+    };
+    let page = &snapshot.websearch;
+    let toggle = !page.enabled;
+    let toggle_row = row()
+        .key("websearch-toggle")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Web search").font(ROW_TITLE).color(t.text))
+                .child(
+                    text("Off keeps the providers stored without the search macro.")
+                        .font(ROW_DETAIL)
+                        .color(t.text2),
+                ),
+        )
+        .child(action_slot(vec![
+            text(if page.enabled { "On" } else { "Off" })
+                .font(type_::LABEL)
+                .color(if page.enabled { t.ok } else { t.text3 }),
+            Button::new(if toggle { "Turn on" } else { "Turn off" })
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut App| {
+                    send_capability(
+                        s,
+                        crate::capabilities::Command::SetWebsearchEnabled { enabled: toggle },
+                    );
+                })
+                .build(k),
+        ]));
+    body = body.child(grouped(t, vec![toggle_row]));
+    if page.instances.is_empty() {
+        body = body.child(empty_note(
+            "No providers in this profile. Use Add provider to connect one.",
+            t,
+        ));
+        return capability_pane("websearch-pane", fixed, body);
+    }
+    let rows = page
+        .instances
+        .iter()
+        .enumerate()
+        .map(|(index, provider)| {
+            let mut trailing = Vec::new();
+            if provider.ordered {
+                trailing.push(
+                    Button::new("Up")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(index == 0)
+                        .on_press({
+                            let name = provider.name.clone();
+                            move |s: &mut App| {
+                                send_capability(
+                                    s,
+                                    crate::capabilities::Command::MoveWebsearch {
+                                        name: name.clone(),
+                                        up: true,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                );
+                trailing.push(
+                    Button::new("Down")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(
+                            index + 1 >= page.instances.iter().filter(|row| row.ordered).count(),
+                        )
+                        .on_press({
+                            let name = provider.name.clone();
+                            move |s: &mut App| {
+                                send_capability(
+                                    s,
+                                    crate::capabilities::Command::MoveWebsearch {
+                                        name: name.clone(),
+                                        up: false,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                );
+            } else {
+                trailing.push(
+                    Button::new("Add to chain")
+                        .variant(ButtonVariant::Outline)
+                        .on_press({
+                            let name = provider.name.clone();
+                            move |s: &mut App| {
+                                send_capability(
+                                    s,
+                                    crate::capabilities::Command::MoveWebsearch {
+                                        name: name.clone(),
+                                        up: true,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k),
+                );
+            }
+            let confirming = s.settings.websearch_remove.as_deref() == Some(provider.name.as_str());
+            if confirming {
+                let name = provider.name.clone();
+                trailing.push(
+                    Button::new("Confirm remove")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut App| {
+                            send_capability(
+                                s,
+                                crate::capabilities::Command::RemoveWebsearch {
+                                    name: name.clone(),
+                                },
+                            );
+                            s.settings.websearch_remove = None;
+                        })
+                        .build(k),
+                );
+            } else {
+                let name = provider.name.clone();
+                trailing.push(
+                    IconButton::new(&icons::TRASH_2)
+                        .variant(IconButtonVariant::GhostDanger)
+                        .label(format!("Remove {}", provider.name))
+                        .help("Remove provider")
+                        .on_press(move |s: &mut App| {
+                            s.settings.websearch_remove = Some(name.clone());
+                        })
+                        .build(k),
+                );
+            }
+            let position = match provider.position {
+                Some(position) => format!("{position}."),
+                None => "·".to_owned(),
+            };
+            row()
+                .key(format!("websearch-{index}"))
+                .w_full()
+                .padding(space::S3)
+                .gap(space::S3)
+                .center_y()
+                .hover(t.row_hover)
+                .child(
+                    text(position)
+                        .font(crate::view::mono_ui())
+                        .color(if provider.ordered { t.text2 } else { t.text3 }),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(provider.name.clone())
+                                .truncate()
+                                .font(ROW_TITLE)
+                                .color(if provider.ordered { t.text } else { t.text3 }),
+                        )
+                        .child(
+                            text(if provider.ordered {
+                                provider.kind.clone()
+                            } else {
+                                format!("{} · not in chain", provider.kind)
+                            })
+                            .truncate()
+                            .font(ROW_DETAIL)
+                            .color(t.text2),
+                        ),
+                )
+                .child(action_slot(trailing))
+        })
+        .collect::<Vec<El>>();
+    body = body.child(grouped(t, rows));
+    capability_pane("websearch-pane", fixed, body)
+}
+
+fn websearch_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.websearch_add else {
+        return;
+    };
+    let kind = WEBSEARCH_CHOICES
+        .get(add.kind)
+        .map(|(_, value)| *value)
+        .unwrap_or("brave");
+    let keyless = kind == "searxng";
+    let mut form = col()
+        .key("websearch-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(cap_field("Name", &add.name, "brave-work", t, |s| {
+            &mut s
+                .settings
+                .websearch_add
+                .as_mut()
+                .expect("the web search form is open")
+                .name
+        }))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::S3)
+                .child(text("Provider").font(type_::LABEL).color(t.text))
+                .child(rune::el().grow(1.0).min_w(0.0))
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "websearch-kind",
+                    WEBSEARCH_CHOICES,
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        if let Some(add) = s.settings.websearch_add.as_mut() {
+                            add.kind = choice_index(WEBSEARCH_CHOICES, value);
+                            add.error = None;
+                        }
+                    },
+                    |s: &App, value| {
+                        s.settings.websearch_add.as_ref().is_some_and(|add| {
+                            WEBSEARCH_CHOICES
+                                .get(add.kind)
+                                .is_some_and(|(_, known)| *known == value)
+                        })
+                    },
+                )),
+        );
+    if keyless {
+        form = form
+            .child(cap_field(
+                "Base URL",
+                &add.base_url,
+                "http://localhost:8080",
+                t,
+                |s| {
+                    &mut s
+                        .settings
+                        .websearch_add
+                        .as_mut()
+                        .expect("the web search form is open")
+                        .base_url
+                },
+            ))
+            .child(cap_field(
+                "API key (optional)",
+                &add.key,
+                "Only for a gated instance",
+                t,
+                |s| {
+                    &mut s
+                        .settings
+                        .websearch_add
+                        .as_mut()
+                        .expect("the web search form is open")
+                        .key
+                },
+            ));
+    } else {
+        form = form
+            .child(cap_field("API key", &add.key, "API key", t, |s| {
+                &mut s
+                    .settings
+                    .websearch_add
+                    .as_mut()
+                    .expect("the web search form is open")
+                    .key
+            }))
+            .child(
+                text("The key goes to the encrypted store when one is available.")
+                    .font(type_::LABEL)
+                    .color(t.text3)
+                    .wrap(),
+            );
+    }
+    if let Some(error) = &add.error {
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(rune::el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.websearch_add = None)
+                    .build(k),
+            )
+            .child(
+                Button::new("Add provider")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| save_websearch(s))
+                    .build(k),
+            ),
+    );
+    Dialog::new("add-websearch-dialog", "Add web search provider")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut App| s.settings.websearch_add = None)
+        .child(form)
+        .build(k, layer);
+}
+
+fn save_websearch(s: &mut App) {
+    let result = (|| {
+        let add = s
+            .settings
+            .websearch_add
+            .as_ref()
+            .expect("the save button only exists in the form");
+        let name = add.name.text.trim().to_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "Use lowercase letters, digits, hyphens, or underscores for the name.".to_owned(),
+            );
+        }
+        if capabilities_snapshot(s).is_some_and(|snapshot| {
+            snapshot
+                .websearch
+                .instances
+                .iter()
+                .any(|row| row.name == name)
+        }) {
+            return Err("A provider with that name already exists.".to_owned());
+        }
+        let kind = WEBSEARCH_CHOICES
+            .get(add.kind)
+            .map(|(_, value)| value.to_string())
+            .unwrap_or_else(|| "brave".to_owned());
+        let key = add.key.text.trim().to_owned();
+        let base_url = add.base_url.text.trim().to_owned();
+        let base_url = (!base_url.is_empty()).then_some(base_url);
+        if kind == "searxng" {
+            let Some(url) = base_url.as_deref() else {
+                return Err("Enter the SearXNG base URL.".to_owned());
+            };
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err("Enter an http:// or https:// base URL.".to_owned());
+            }
+        } else if key.is_empty() {
+            return Err("Enter the API key.".to_owned());
+        }
+        Ok(crate::capabilities::Command::AddWebsearch {
+            name,
+            kind,
+            key,
+            base_url,
+        })
+    })();
+    match result {
+        Ok(command) => {
+            if send_capability(s, command) {
+                s.settings.websearch_add = None;
+            } else if let Some(add) = s.settings.websearch_add.as_mut() {
+                add.error = Some("The agent connection is closed.".to_owned());
+            }
+        }
+        Err(error) => {
+            if let Some(add) = s.settings.websearch_add.as_mut() {
+                add.error = Some(error);
+            }
+        }
+    }
+}
+
+// --- Decision models -----------------------------------------------------
+
+fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    let snapshot = capabilities_snapshot(s);
+    let hint = "Decision models answer decide calls. The default serves every call.";
+    let mut actions = Vec::new();
+    if snapshot.is_some() {
+        actions.push(
+            Button::new("Add model")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
+                .on_press(|s: &mut App| {
+                    s.settings.decision_remove = None;
+                    s.settings.decision_add = Some(crate::state::AddDecision::open());
+                })
+                .build(k),
+        );
+    }
+    let fixed = fixed_top().child(page_bar(hint, actions, t));
+    let mut body = scroll_body();
+    let Some(snapshot) = snapshot else {
+        body = body.child(capabilities_unavailable(s, t));
+        return capability_pane("decision-pane", fixed, body);
+    };
+    let page = &snapshot.decision;
+    let toggle = !page.enabled;
+    let toggle_row = row()
+        .key("decision-toggle")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Decision models").font(ROW_TITLE).color(t.text))
+                .child(
+                    text("Off keeps the instances stored without the decide macro.")
+                        .font(ROW_DETAIL)
+                        .color(t.text2),
+                ),
+        )
+        .child(action_slot(vec![
+            text(if page.enabled { "On" } else { "Off" })
+                .font(type_::LABEL)
+                .color(if page.enabled { t.ok } else { t.text3 }),
+            Button::new(if toggle { "Turn on" } else { "Turn off" })
+                .variant(ButtonVariant::Outline)
+                .on_press(move |s: &mut App| {
+                    send_capability(
+                        s,
+                        crate::capabilities::Command::SetDecisionEnabled { enabled: toggle },
+                    );
+                })
+                .build(k),
+        ]));
+    body = body.child(grouped(t, vec![toggle_row]));
+    if page.instances.is_empty() {
+        body = body.child(empty_note(
+            "No decision models in this profile. Use Add model to connect one.",
+            t,
+        ));
+        return capability_pane("decision-pane", fixed, body);
+    }
+    let rows = page
+        .instances
+        .iter()
+        .enumerate()
+        .map(|(index, model)| {
+            let mut detail = format!("{} · {}", model.kind, model.model);
+            if let Some(url) = &model.base_url {
+                detail.push_str(&format!(" · {url}"));
+            }
+            let mut trailing = Vec::new();
+            if !model.keyed {
+                trailing.push(text("No key").font(type_::LABEL).color(t.warn));
+            }
+            if model.default {
+                trailing.push(text("Default").font(type_::LABEL).color(t.accent_text));
+            } else {
+                let name = model.name.clone();
+                trailing.push(
+                    Button::new("Set default")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut App| {
+                            send_capability(
+                                s,
+                                crate::capabilities::Command::SetDefaultDecision {
+                                    name: name.clone(),
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            let confirming = s.settings.decision_remove.as_deref() == Some(model.name.as_str());
+            if confirming {
+                let name = model.name.clone();
+                trailing.push(
+                    Button::new("Confirm remove")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut App| {
+                            send_capability(
+                                s,
+                                crate::capabilities::Command::RemoveDecision { name: name.clone() },
+                            );
+                            s.settings.decision_remove = None;
+                        })
+                        .build(k),
+                );
+            } else {
+                let name = model.name.clone();
+                trailing.push(
+                    IconButton::new(&icons::TRASH_2)
+                        .variant(IconButtonVariant::GhostDanger)
+                        .label(format!("Remove {}", model.name))
+                        .help("Remove decision model")
+                        .on_press(move |s: &mut App| {
+                            s.settings.decision_remove = Some(name.clone());
+                        })
+                        .build(k),
+                );
+            }
+            row()
+                .key(format!("decision-{index}"))
+                .w_full()
+                .padding(space::S3)
+                .gap(space::S3)
+                .center_y()
+                .hover(t.row_hover)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(model.name.clone())
+                                .truncate()
+                                .font(ROW_TITLE)
+                                .color(t.text),
+                        )
+                        .child(text(detail).truncate().font(ROW_DETAIL).color(t.text2)),
+                )
+                .child(action_slot(trailing))
+        })
+        .collect::<Vec<El>>();
+    body = body.child(grouped(t, rows));
+    capability_pane("decision-pane", fixed, body)
+}
+
+fn decision_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
+    let Some(add) = &s.settings.decision_add else {
+        return;
+    };
+    let kind = DECISION_CHOICES
+        .get(add.kind)
+        .map(|(_, value)| *value)
+        .unwrap_or("jev");
+    let model_placeholder = match kind {
+        "clef" => "clef or clef-flash",
+        "openrouter" => "typesafe/jev-1.14",
+        "opencode" => "jev-1.14",
+        _ => "jev-latest",
+    };
+    let key_label = if kind == "clef" {
+        "Cloudflare API token"
+    } else {
+        "API key"
+    };
+    let mut form = col()
+        .key("decision-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(cap_field("Name", &add.name, "jev-fast", t, |s| {
+            &mut s
+                .settings
+                .decision_add
+                .as_mut()
+                .expect("the decision model form is open")
+                .name
+        }))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(space::S3)
+                .child(text("Provider").font(type_::LABEL).color(t.text))
+                .child(rune::el().grow(1.0).min_w(0.0))
+                .child(choice_buttons(
+                    s,
+                    t,
+                    "decision-kind",
+                    DECISION_CHOICES,
+                    |s: &mut App, _tx: &mut Tx, value| {
+                        if let Some(add) = s.settings.decision_add.as_mut() {
+                            add.kind = choice_index(DECISION_CHOICES, value);
+                            add.error = None;
+                        }
+                    },
+                    |s: &App, value| {
+                        s.settings.decision_add.as_ref().is_some_and(|add| {
+                            DECISION_CHOICES
+                                .get(add.kind)
+                                .is_some_and(|(_, known)| *known == value)
+                        })
+                    },
+                )),
+        )
+        .child(cap_field(key_label, &add.key, "API key", t, |s| {
+            &mut s
+                .settings
+                .decision_add
+                .as_mut()
+                .expect("the decision model form is open")
+                .key
+        }))
+        .child(cap_field(
+            "Model (optional)",
+            &add.model,
+            model_placeholder,
+            t,
+            |s| {
+                &mut s
+                    .settings
+                    .decision_add
+                    .as_mut()
+                    .expect("the decision model form is open")
+                    .model
+            },
+        ));
+    if kind == "clef" {
+        form = form.child(cap_field(
+            "Cloudflare account ID",
+            &add.account_id,
+            "Account ID",
+            t,
+            |s| {
+                &mut s
+                    .settings
+                    .decision_add
+                    .as_mut()
+                    .expect("the decision model form is open")
+                    .account_id
+            },
+        ));
+    }
+    form = form.child(cap_field(
+        "Base URL (optional)",
+        &add.base_url,
+        "Vendor default",
+        t,
+        |s| {
+            &mut s
+                .settings
+                .decision_add
+                .as_mut()
+                .expect("the decision model form is open")
+                .base_url
+        },
+    ));
+    if let Some(error) = &add.error {
+        form = form.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(rune::el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.decision_add = None)
+                    .build(k),
+            )
+            .child(
+                Button::new("Add model")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|s: &mut App| save_decision(s))
+                    .build(k),
+            ),
+    );
+    Dialog::new("add-decision-dialog", "Add decision model")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .on_close(|s: &mut App| s.settings.decision_add = None)
+        .child(form)
+        .build(k, layer);
+}
+
+fn save_decision(s: &mut App) {
+    let result = (|| {
+        let add = s
+            .settings
+            .decision_add
+            .as_ref()
+            .expect("the save button only exists in the form");
+        let name = add.name.text.trim().to_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return Err(
+                "Use lowercase letters, digits, hyphens, or underscores for the name.".to_owned(),
+            );
+        }
+        if capabilities_snapshot(s).is_some_and(|snapshot| {
+            snapshot
+                .decision
+                .instances
+                .iter()
+                .any(|row| row.name == name)
+        }) {
+            return Err("A decision model with that name already exists.".to_owned());
+        }
+        let kind = DECISION_CHOICES
+            .get(add.kind)
+            .map(|(_, value)| value.to_string())
+            .unwrap_or_else(|| "jev".to_owned());
+        let key = add.key.text.trim().to_owned();
+        if key.is_empty() {
+            return Err("Enter the API key.".to_owned());
+        }
+        let model = add.model.text.trim().to_owned();
+        let account_id = add.account_id.text.trim().to_owned();
+        if kind == "clef"
+            && account_id.is_empty()
+            && !std::env::var("CLOUDFLARE_ACCOUNT_ID")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err("Clef needs a Cloudflare account ID.".to_owned());
+        }
+        let base_url = add.base_url.text.trim().to_owned();
+        Ok(crate::capabilities::Command::AddDecision {
+            name,
+            kind,
+            key,
+            model: (!model.is_empty()).then_some(model),
+            account_id: (!account_id.is_empty()).then_some(account_id),
+            base_url: (!base_url.is_empty()).then_some(base_url),
+        })
+    })();
+    match result {
+        Ok(command) => {
+            if send_capability(s, command) {
+                s.settings.decision_add = None;
+            } else if let Some(add) = s.settings.decision_add.as_mut() {
+                add.error = Some("The agent connection is closed.".to_owned());
+            }
+        }
+        Err(error) => {
+            if let Some(add) = s.settings.decision_add.as_mut() {
+                add.error = Some(error);
+            }
+        }
+    }
+}
+
 // --- Appearance ----------------------------------------------------------
 
 fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
@@ -3141,4 +4826,37 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .surface_fill(t.surface)
         .child(body.child(list))
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn capability_choices_match_the_backend_catalog() {
+        fn values(choices: &[(&str, &str)]) -> Vec<String> {
+            choices
+                .iter()
+                .map(|(_, value)| (*value).to_owned())
+                .collect()
+        }
+        fn backend_values(choices: &[(&str, &'static str)]) -> Vec<String> {
+            choices
+                .iter()
+                .map(|(value, _)| (*value).to_owned())
+                .collect()
+        }
+        assert_eq!(
+            values(SANDBOX_CHOICES),
+            backend_values(crate::capabilities::SANDBOX_INSTANCE_KINDS)
+        );
+        assert_eq!(
+            values(WEBSEARCH_CHOICES),
+            backend_values(crate::capabilities::WEBSEARCH_KINDS)
+        );
+        assert_eq!(
+            values(DECISION_CHOICES),
+            backend_values(crate::capabilities::DECISION_KINDS)
+        );
+    }
 }

@@ -225,7 +225,12 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Profiles => &icons::BOT,
         SettingsSection::Providers => &icons::CPU,
         SettingsSection::Models => &icons::LIGHTBULB,
+        SettingsSection::Sandbox => &icons::PC_CASE,
+        SettingsSection::Skills => &icons::FILE_TEXT,
+        SettingsSection::Subagents => &icons::BOT,
         SettingsSection::Mcp => &icons::SQUARE_TERMINAL,
+        SettingsSection::WebSearch => &icons::SEARCH,
+        SettingsSection::Decision => &icons::BRAIN,
         SettingsSection::Appearance => &icons::SUN,
         SettingsSection::About => &icons::FILE_TEXT,
     }

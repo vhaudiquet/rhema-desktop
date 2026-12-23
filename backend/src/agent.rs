@@ -630,6 +630,10 @@ impl Worker {
                 self.prefs_changed(*incoming);
                 return;
             }
+            Cmd::Capabilities(command) => {
+                self.capability_command(rt, command);
+                return;
+            }
             _ => {}
         }
         // Image reads answer on the machine that owns the active
@@ -704,9 +708,10 @@ impl Worker {
                 Cmd::AddProvider { .. }
                 | Cmd::RemoveProvider(_)
                 | Cmd::AddProfile(_)
-                | Cmd::SelectProfile(_) => {
+                | Cmd::SelectProfile(_)
+                | Cmd::Capabilities(_) => {
                     unreachable!(
-                        "provider and profile commands are handled before embedded dispatch"
+                        "provider, profile, and capability commands are handled before embedded dispatch"
                     )
                 }
                 Cmd::SelectEnvironment(_)
@@ -748,8 +753,11 @@ impl Worker {
                 Cmd::AddProvider { .. }
                 | Cmd::RemoveProvider(_)
                 | Cmd::AddProfile(_)
-                | Cmd::SelectProfile(_) => {
-                    unreachable!("provider and profile commands are handled before ACP dispatch")
+                | Cmd::SelectProfile(_)
+                | Cmd::Capabilities(_) => {
+                    unreachable!(
+                        "provider, profile, and capability commands are handled before ACP dispatch"
+                    )
                 }
                 Cmd::SelectEnvironment(_)
                 | Cmd::EnvironmentsChanged(_)
@@ -796,8 +804,11 @@ impl Worker {
             Cmd::AddProvider { .. }
             | Cmd::RemoveProvider(_)
             | Cmd::AddProfile(_)
-            | Cmd::SelectProfile(_) => {
-                unreachable!("provider and profile commands are handled before ACP dispatch")
+            | Cmd::SelectProfile(_)
+            | Cmd::Capabilities(_) => {
+                unreachable!(
+                    "provider, profile, and capability commands are handled before ACP dispatch"
+                )
             }
             Cmd::SelectEnvironment(_)
             | Cmd::EnvironmentsChanged(_)
@@ -1450,6 +1461,38 @@ impl Worker {
             .send(UiEvent::Booted(Box::new(self.cfg.clone())));
         self.rebuild_for_profile(rt);
         self.refresh_provider_allowance(rt.handle());
+        wake(&self.waker);
+    }
+
+    fn capability_command(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        command: crate::capabilities::Command,
+    ) {
+        if self.busy_running() {
+            let _ = self.events.send(UiEvent::Notice(
+                "wait for the current turn before changing capability settings".to_owned(),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        if self.remote_selected() {
+            self.forward_provider(Cmd::Capabilities(command));
+            return;
+        }
+        if let Err(err) = crate::capabilities::apply(&mut self.cfg, command) {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot save the setting: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        let _ = self
+            .events
+            .send(UiEvent::Booted(Box::new(self.cfg.clone())));
+        self.rebuild_local(rt);
         wake(&self.waker);
     }
 

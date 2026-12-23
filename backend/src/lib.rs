@@ -5,6 +5,7 @@
 pub mod acp;
 pub mod agent;
 pub mod broker;
+pub mod capabilities;
 pub mod catalog;
 #[cfg(feature = "embedded")]
 pub mod chatgpt;

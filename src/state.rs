@@ -47,6 +47,24 @@ pub struct SettingsUi {
     pub add: Option<AddProvider>,
     /// The MCP server form, when open.
     pub mcp_add: Option<AddMcpServer>,
+    /// The sandbox instance form, when open.
+    pub sandbox_add: Option<AddSandboxInstance>,
+    /// The sandbox instance awaiting removal confirmation.
+    pub sandbox_remove: Option<String>,
+    /// The web search provider form, when open.
+    pub websearch_add: Option<AddWebSearch>,
+    /// The web search provider awaiting removal confirmation.
+    pub websearch_remove: Option<String>,
+    /// The decision model form, when open.
+    pub decision_add: Option<AddDecision>,
+    /// The decision model awaiting removal confirmation.
+    pub decision_remove: Option<String>,
+    /// The subagent cap number field.
+    pub subagent_jobs_field: NumberFieldState,
+    /// The default subagent model picker, when open.
+    pub subagent_model_picker: bool,
+    /// The picker's filter field.
+    pub subagent_model_filter: rune::TextEdit,
     /// The SSH environment form, when open.
     pub environment_add: Option<AddEnvironment>,
     /// The last environment connection error shown on the page.
@@ -75,6 +93,15 @@ impl Default for SettingsUi {
             section: SettingsSection::Environments,
             add: None,
             mcp_add: None,
+            sandbox_add: None,
+            sandbox_remove: None,
+            websearch_add: None,
+            websearch_remove: None,
+            decision_add: None,
+            decision_remove: None,
+            subagent_jobs_field: NumberFieldState::new(Some(4.0)),
+            subagent_model_picker: false,
+            subagent_model_filter: rune::TextEdit::default(),
             environment_add: None,
             environment_error: None,
             profile_add: None,
@@ -119,7 +146,12 @@ pub enum SettingsSection {
     Providers,
     Models,
     Profiles,
+    Sandbox,
+    Skills,
+    Subagents,
     Mcp,
+    WebSearch,
+    Decision,
     Appearance,
     About,
 }
@@ -130,7 +162,12 @@ impl SettingsSection {
         SettingsSection::Providers,
         SettingsSection::Models,
         SettingsSection::Profiles,
+        SettingsSection::Sandbox,
+        SettingsSection::Skills,
+        SettingsSection::Subagents,
         SettingsSection::Mcp,
+        SettingsSection::WebSearch,
+        SettingsSection::Decision,
         SettingsSection::Appearance,
         SettingsSection::About,
     ];
@@ -141,7 +178,12 @@ impl SettingsSection {
             SettingsSection::Models => "Models",
             SettingsSection::Profiles => "Profiles",
             SettingsSection::Environments => "Environments",
+            SettingsSection::Sandbox => "Sandbox",
+            SettingsSection::Skills => "Skills",
+            SettingsSection::Subagents => "Subagents",
             SettingsSection::Mcp => "MCP",
+            SettingsSection::WebSearch => "Web search",
+            SettingsSection::Decision => "Decision models",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::About => "About",
         }
@@ -153,7 +195,12 @@ impl SettingsSection {
             SettingsSection::Providers | SettingsSection::Models | SettingsSection::Profiles => {
                 SettingsGroup::Session
             }
-            SettingsSection::Mcp => SettingsGroup::Capabilities,
+            SettingsSection::Sandbox
+            | SettingsSection::Skills
+            | SettingsSection::Subagents
+            | SettingsSection::Mcp
+            | SettingsSection::WebSearch
+            | SettingsSection::Decision => SettingsGroup::Capabilities,
             SettingsSection::Appearance => SettingsGroup::Interface,
             SettingsSection::About => SettingsGroup::System,
         }
@@ -335,6 +382,85 @@ pub struct AddMcpServer {
 }
 
 /// The MCP page's agent-owned snapshot and its pending form.
+/// The add-sandbox form. `kind` indexes
+/// `capabilities::SANDBOX_INSTANCE_KINDS`.
+#[derive(Debug, Clone)]
+pub struct AddSandboxInstance {
+    pub name: TextEdit,
+    pub kind: usize,
+    pub target: TextEdit,
+    /// Whether an LXD instance is a virtual machine.
+    pub vm: bool,
+    /// The bubblewrap host access: 0 read-only, 1 none, 2 read-write.
+    pub host: usize,
+    pub network: bool,
+    pub error: Option<String>,
+}
+
+impl AddSandboxInstance {
+    pub fn open() -> Self {
+        Self {
+            name: TextEdit::default(),
+            kind: 1,
+            target: TextEdit::default(),
+            vm: false,
+            host: 0,
+            network: true,
+            error: None,
+        }
+    }
+}
+
+/// The add-web-search form. `kind` indexes
+/// `capabilities::WEBSEARCH_KINDS`.
+#[derive(Debug, Clone)]
+pub struct AddWebSearch {
+    pub name: TextEdit,
+    pub kind: usize,
+    pub key: TextEdit,
+    pub base_url: TextEdit,
+    pub error: Option<String>,
+}
+
+impl AddWebSearch {
+    pub fn open() -> Self {
+        Self {
+            name: TextEdit::default(),
+            kind: 0,
+            key: TextEdit::default(),
+            base_url: TextEdit::default(),
+            error: None,
+        }
+    }
+}
+
+/// The add-decision-model form. `kind` indexes
+/// `capabilities::DECISION_KINDS`.
+#[derive(Debug, Clone)]
+pub struct AddDecision {
+    pub name: TextEdit,
+    pub kind: usize,
+    pub key: TextEdit,
+    pub model: TextEdit,
+    pub account_id: TextEdit,
+    pub base_url: TextEdit,
+    pub error: Option<String>,
+}
+
+impl AddDecision {
+    pub fn open() -> Self {
+        Self {
+            name: TextEdit::default(),
+            kind: 0,
+            key: TextEdit::default(),
+            model: TextEdit::default(),
+            account_id: TextEdit::default(),
+            base_url: TextEdit::default(),
+            error: None,
+        }
+    }
+}
+
 /// How a provider kind is reached, the add dialog's filter chips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderAccess {
@@ -1064,7 +1190,12 @@ mod settings_section_tests {
                 ("Session", "Providers"),
                 ("Session", "Models"),
                 ("Session", "Profiles"),
+                ("Capabilities", "Sandbox"),
+                ("Capabilities", "Skills"),
+                ("Capabilities", "Subagents"),
                 ("Capabilities", "MCP"),
+                ("Capabilities", "Web search"),
+                ("Capabilities", "Decision models"),
                 ("Interface", "Appearance"),
                 ("System", "About"),
             ]

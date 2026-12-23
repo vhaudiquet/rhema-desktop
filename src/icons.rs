@@ -67,6 +67,7 @@ lucide!(USER, "user");
 lucide!(INFO, "info");
 lucide!(PLANE, "plane");
 lucide!(CPU, "cpu");
+lucide!(BRAIN, "brain");
 
 lucide!(CIRCLE_X, "circle-x");
 lucide!(COPY, "copy");

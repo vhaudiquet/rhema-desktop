@@ -15,7 +15,7 @@ mod view;
 
 #[cfg(feature = "embedded")]
 use rhema_desktop_backend::transcript;
-use rhema_desktop_backend::{agent, broker, config, mcp, remote};
+use rhema_desktop_backend::{agent, broker, capabilities, config, mcp, remote};
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
 
@@ -506,6 +506,38 @@ fn main() {
                 }),
             );
         }),
+        ("settings-sandbox", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Sandbox);
+        }),
+        ("settings-skills", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Skills);
+        }),
+        ("settings-subagents", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Subagents);
+        }),
+        ("settings-websearch", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::WebSearch);
+        }),
+        ("settings-decision", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Decision);
+        }),
+        ("sandbox-form", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Sandbox);
+            s.settings.sandbox_add = Some(crate::state::AddSandboxInstance::open());
+        }),
+        ("websearch-form", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::WebSearch);
+            s.settings.websearch_add = Some(crate::state::AddWebSearch::open());
+        }),
+        ("decision-form", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Decision);
+            s.settings.decision_add = Some(crate::state::AddDecision::open());
+        }),
+        ("subagent-model-picker", |s: &mut App| {
+            demo_capabilities_scene(s, crate::state::SettingsSection::Subagents);
+            s.settings.subagent_model_picker = true;
+            s.catalog = CatalogState::Ready(fake_catalog());
+        }),
         ("settings-mcp", |s: &mut App| {
             demo_rows(s);
             s.settings_open = true;
@@ -779,6 +811,123 @@ fn remote_settings_scene(s: &mut App) {
             kind: String::new(),
         },
     );
+}
+
+/// A remote capabilities fixture with one entry per page.
+fn demo_capabilities(_s: &mut App) -> crate::capabilities::Snapshot {
+    use crate::capabilities::{
+        DecisionPage, DecisionRow, SandboxPage, SandboxRow, SkillRow, SkillsPage, Snapshot,
+        SubagentsPage, WebsearchPage, WebsearchRow,
+    };
+    Snapshot {
+        profile: "personal".to_owned(),
+        sandbox: SandboxPage {
+            kind: "docker".to_owned(),
+            active: Some("dev".to_owned()),
+            bwrap_host: Some("ro".to_owned()),
+            bwrap_network: Some(true),
+            instances: vec![
+                SandboxRow {
+                    name: "dev".to_owned(),
+                    kind: "docker".to_owned(),
+                    target: Some("rhema-dev".to_owned()),
+                    vm: false,
+                    bwrap_host: None,
+                    bwrap_network: None,
+                    active: true,
+                },
+                SandboxRow {
+                    name: "light".to_owned(),
+                    kind: "bwrap".to_owned(),
+                    target: None,
+                    vm: false,
+                    bwrap_host: Some("none".to_owned()),
+                    bwrap_network: Some(false),
+                    active: false,
+                },
+            ],
+        },
+        skills: SkillsPage {
+            global_dir: Some("/home/dev/.config/rhema/skills".to_owned()),
+            workspace_dir: "/home/dev/prjs/rhema/.rhema/skills".to_owned(),
+            skills: vec![
+                SkillRow {
+                    name: "commit".to_owned(),
+                    description: "Write a good commit message from the staged diff.".to_owned(),
+                    license: Some("MIT".to_owned()),
+                    source: "global".to_owned(),
+                    enabled: true,
+                },
+                SkillRow {
+                    name: "review".to_owned(),
+                    description: "Review a change for bugs and missing tests.".to_owned(),
+                    license: None,
+                    source: "workspace".to_owned(),
+                    enabled: false,
+                },
+            ],
+        },
+        subagents: SubagentsPage {
+            max_running: 4,
+            configured: None,
+            default_max: 4,
+            min: 1,
+            max: 32,
+            model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+        },
+        websearch: WebsearchPage {
+            enabled: true,
+            instances: vec![
+                WebsearchRow {
+                    name: "brave-work".to_owned(),
+                    kind: "brave".to_owned(),
+                    ordered: true,
+                    position: Some(1),
+                },
+                WebsearchRow {
+                    name: "local".to_owned(),
+                    kind: "searxng".to_owned(),
+                    ordered: true,
+                    position: Some(2),
+                },
+                WebsearchRow {
+                    name: "exa".to_owned(),
+                    kind: "exa".to_owned(),
+                    ordered: false,
+                    position: None,
+                },
+            ],
+        },
+        decision: DecisionPage {
+            enabled: true,
+            instances: vec![
+                DecisionRow {
+                    name: "clef-work".to_owned(),
+                    kind: "clef".to_owned(),
+                    model: "clef".to_owned(),
+                    base_url: None,
+                    keyed: true,
+                    default: true,
+                },
+                DecisionRow {
+                    name: "jev-fast".to_owned(),
+                    kind: "jev".to_owned(),
+                    model: "jev-latest".to_owned(),
+                    base_url: Some("https://api.typesafe.example/v1".to_owned()),
+                    keyed: false,
+                    default: false,
+                },
+            ],
+        },
+    }
+}
+
+fn demo_capabilities_scene(s: &mut App, section: crate::state::SettingsSection) {
+    demo_rows(s);
+    remote_settings_scene(s);
+    s.capabilities = Some(demo_capabilities(s));
+    s.settings_open = true;
+    s.settings.section = section;
 }
 
 /// Three starred picks across three providers, for the picker and

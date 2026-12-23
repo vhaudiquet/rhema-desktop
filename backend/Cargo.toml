@@ -45,6 +45,7 @@ rhema-provider-registry = { version = "0.6.3", optional = true }
 rhema-session-store-file = { version = "0.6.3", optional = true }
 rhema-session-store = { version = "0.6.3", optional = true }
 rhema-transcript = { version = "0.6.3", optional = true }
+rhema-skills = "0.6.3"
 rhema-bash = { version = "0.6.3", optional = true }
 rhema-subagents = { version = "0.6.3", optional = true }
 rhema-websearch = { version = "0.6.3", optional = true }

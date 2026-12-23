@@ -2005,6 +2005,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             sessions: Vec::new(),
             providers: None,
             profiles: None,
+            capabilities: None,
             profile_name: None,
             provider_allowances: Default::default(),
             restore_model: true,

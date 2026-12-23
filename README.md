@@ -89,6 +89,17 @@ rendered) instead of a terminal grid.
 - **MCP** settings live in the same store as the terminal. The
   settings sheet lists stdio and HTTP servers, adds and removes them,
   and mutes them without exposing environment or header values.
+- **Capabilities** settings cover sandbox, skills, subagents, web search,
+  and decision models under one sidebar group. The Sandbox page lists
+  local, bubblewrap, and stored instances, activates one, and adds or
+  removes instances. The Skills page discovers the four skill tiers and
+  toggles each skill through the shared `skills_disabled` set. The
+  Subagents page sets the parallel job cap and picks a default subagent
+  model from the catalog. The Web search and Decision models pages switch
+  each macro on or off, add and remove provider instances, order the
+  search chain, and pick the default decision model. Keys go to the
+  encrypted secret store when it accepts them. Changes persist to the
+  shared config and rebuild the local backend.
 - **Background work** pins running subagents and up to four shells below
   the transcript, with phase, context, cost, and age where the agent knows
   them. Rows refresh once per second through a status request with its own
@@ -114,9 +125,9 @@ rendered) instead of a terminal grid.
 - **Remote environments** attach over SSH to a persistent, standalone
   broker. The broker owns the remote `rhema acp` subprocess and keeps
   the conversation state between window attachments. Providers,
-  Profiles, and Models follow the selected environment: its broker
-  exposes its profiles in the state snapshot and applies profile
-  commands to its own config. Settings stores the host,
+  Profiles, Models, and capability settings follow the selected
+  environment: its broker exposes its profiles and capability snapshot
+  in the state snapshot and applies the commands to its own config. Settings stores the host,
   icon, port, identity file, and the learned session without storing SSH
   secrets. Closing the window detaches only its SSH forward;
   the remote turn and its jobs keep running.

@@ -173,6 +173,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         sessions,
         providers,
         profiles,
+        capabilities,
         profile_name,
         provider_allowances,
         restore_model: _,
@@ -182,6 +183,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.cfg.workspace = workspace.clone();
     s.provider_rows = providers;
     s.profiles = profiles;
+    s.capabilities = capabilities;
     s.profile_name = profile_name;
     s.provider_allowances = provider_allowances;
     s.backend = backend.clone();
@@ -643,6 +645,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.profiles = Some(cfg.profile_rows());
             s.profile_name = None;
             s.cfg = cfg;
+            s.capabilities = Some(crate::capabilities::Snapshot::from_cfg(&s.cfg));
             s.provider_allowances.clear();
         }
         UiEvent::Catalog(rows) => {
@@ -722,12 +725,13 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             workspace,
             workspace_home,
         } => {
-            s.workspace_home =
-                workspace_home.or_else(|| active.is_none().then(|| s.cfg.home.home.clone()));
+            let local = active.is_none();
+            s.workspace_home = workspace_home.or_else(|| local.then(|| s.cfg.home.home.clone()));
             s.prefs.active_environment = active;
             s.cfg.workspace = workspace.clone();
             s.provider_rows = None;
             s.profiles = None;
+            s.capabilities = local.then(|| crate::capabilities::Snapshot::from_cfg(&s.cfg));
             s.profile_name = None;
             s.provider_allowances.clear();
             // The old connection's transcript must not remain visible under
