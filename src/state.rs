@@ -957,8 +957,10 @@ mod model_picker_tests {
 
     #[test]
     fn rail_choices_are_mutually_exclusive() {
-        let mut picker = ModelPicker::default();
-        picker.provider = Some("chatgpt".to_owned());
+        let mut picker = ModelPicker {
+            provider: Some("chatgpt".to_owned()),
+            ..Default::default()
+        };
         picker.toggle_favorites();
         assert!(!picker.favorites_only);
         assert_eq!(picker.provider.as_deref(), Some("chatgpt"));

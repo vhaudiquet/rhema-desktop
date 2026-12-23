@@ -106,10 +106,7 @@ impl Cfg {
         if self.doc.settings.profiles.contains_key(&name) {
             anyhow::bail!("a profile named {name} already exists");
         }
-        self.doc
-            .settings
-            .profiles
-            .insert(name, Profile::default());
+        self.doc.settings.profiles.insert(name, Profile::default());
         self.save()
     }
 

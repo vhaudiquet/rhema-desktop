@@ -70,14 +70,13 @@ pub fn segments(text: &str) -> Vec<Segment> {
             // A link on the next line with the same label as the alt
             // text is a caption for the image, not prose.
             let mut consumed_next = false;
-            if !had_link {
-                if let Some(next) = lines.get(i + 1) {
-                    if let Some((label, src)) = parse_link(next.trim()) {
-                        if labels_match(&label, &item.alt) && !is_image_source(&src) {
-                            consumed_next = true;
-                        }
-                    }
-                }
+            if !had_link
+                && let Some(next) = lines.get(i + 1)
+                && let Some((label, src)) = parse_link(next.trim())
+                && labels_match(&label, &item.alt)
+                && !is_image_source(&src)
+            {
+                consumed_next = true;
             }
             if gallery.is_empty() {
                 // Keep the markdown before the first image intact.

@@ -142,6 +142,7 @@ impl MarkdownImages {
     /// The picture for a markdown image source, or `None` when the
     /// source names nothing this app can load or its fetch has not
     /// finished yet.
+    #[cfg(test)]
     pub fn image(&self, cache: &Arc<ImageCache>, workspace: &Path, src: &str) -> Option<Image> {
         self.image_for(cache, workspace, src, "")
     }

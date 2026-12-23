@@ -636,7 +636,8 @@ fn visible_sessions(
     sessions
         .iter()
         .zip(shown)
-        .filter_map(|(session, shown)| shown.then(|| session.clone()))
+        .filter(|&(_, shown)| shown)
+        .map(|(session, _)| session.clone())
         .collect()
 }
 
@@ -2633,9 +2634,7 @@ fn status_state(s: &App, t: &Theme) -> Option<El> {
     let (label, color, spinning) = if s.environment_connecting {
         ("Connecting…".to_owned(), t.warn, true)
     } else if s.backend.is_none() {
-        if s.active_environment().is_none() {
-            return None;
-        }
+        s.active_environment()?;
         if s.reconnect_due.is_some() {
             ("Reconnecting…".to_owned(), t.warn, false)
         } else {
