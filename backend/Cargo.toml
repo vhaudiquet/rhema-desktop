@@ -16,11 +16,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-rand = { version = "0.10", optional = true }
-async-trait = { version = "0.1", optional = true }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-# The default backend drives a `rhema acp` subprocess. v2's schema is
+# The backend drives a `rhema acp` subprocess. v2's schema is
 # unstable in the SDK, gated like the agent's own adapter gates it.
 agent-client-protocol = { version = "5.6", features = [
     "process",
@@ -39,35 +37,5 @@ rhema-provider-mistral = "0.6.3"
 rhema-provider-openai-compatible = "0.6.3"
 rhema-provider-opencode = "0.6.3"
 rhema-provider-openrouter = "0.6.3"
-rhema-provider-chatgpt = { version = "0.6.3", optional = true }
-rhema-host-agent = { version = "0.6.3", optional = true }
-rhema-provider-registry = { version = "0.6.3", optional = true }
-rhema-session-store-file = { version = "0.6.3", optional = true }
-rhema-session-store = { version = "0.6.3", optional = true }
-rhema-transcript = { version = "0.6.3", optional = true }
 rhema-skills = "0.6.3"
-rhema-bash = { version = "0.6.3", optional = true }
-rhema-subagents = { version = "0.6.3", optional = true }
-rhema-websearch = { version = "0.6.3", optional = true }
-rhema-websearch-registry = { version = "0.6.3", optional = true }
-rhema-decision = { version = "0.6.3", optional = true }
-rhema-decision-registry = { version = "0.6.3", optional = true }
 
-[features]
-default = []
-embedded = [
-    "dep:rand",
-    "dep:async-trait",
-    "dep:rhema-provider-chatgpt",
-    "dep:rhema-host-agent",
-    "dep:rhema-provider-registry",
-    "dep:rhema-session-store-file",
-    "dep:rhema-session-store",
-    "dep:rhema-transcript",
-    "dep:rhema-bash",
-    "dep:rhema-subagents",
-    "dep:rhema-websearch",
-    "dep:rhema-websearch-registry",
-    "dep:rhema-decision",
-    "dep:rhema-decision-registry",
-]

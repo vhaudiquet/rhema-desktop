@@ -112,8 +112,7 @@ rendered) instead of a terminal grid.
   config dir, `.agents` dirs). A trigger match reads its own SKILL.md
   through bash, exactly as rhema-code does.
 - **Approvals** are automatic. Active-session permission requests select
-  the agent's allow option, and the embedded backend uses its `AllowAll`
-  gate. There is no approval dialog.
+  the agent's allow option. There is no approval dialog.
 - **Three faces, one job each**: Inter for the chrome (sidebar,
   buttons, settings), Plus Jakarta Sans for the conversation (user
   prompts, model replies), JetBrains Mono for tool calls and code
@@ -144,15 +143,11 @@ rendered) instead of a terminal grid.
 
 ## Running
 
-The agent runs as an ACP subprocess by default: the desktop spawns
+The agent runs as an ACP subprocess: the desktop spawns
 `rhema acp --protocol v2` (the `rhema` binary on the PATH, override
 with `RHEMA_DESKTOP_ACP_COMMAND`) and renders what the wire carries.
 The agent owns the sessions and the providers, so the conversation
 survives the window: quit, reopen, and the sidebar still lists it.
-`RHEMA_DESKTOP_ACP=0` serves the agent in-process instead, when the
-binary is built with the feature:
-
-    cargo run --release --features embedded
 
 Optional Rhema extensions are negotiated during initialize. A baseline
 ACP agent without them still runs turns: the desktop queues prompts
@@ -269,14 +264,14 @@ back over an unbounded mpsc channel, waking the UI thread per event;
 the UI polls the channel at the start of every frame and never blocks
 on the worker. The ACP connection lives on the same runtime. Permission
 requests are answered on the SDK's dispatch loop without waiting for UI
-input, and the embedded backend uses `AllowAll`. A remote window runs
+input. A remote window runs
 the same worker against a broker attachment instead of a local ACP
 transport. The remote broker runs a second worker that owns the local
 ACP connection on that machine.
 
 ## Status
 
-The default ACP backend owns providers, sessions, MCP, jobs, subagents,
+The ACP backend owns providers, sessions, MCP, jobs, subagents,
 vision, search, and decision wiring. The desktop renders their streamed
 updates. Remote SSH attachment uses the persistent broker described
 above; quitting the window stops only a local agent subprocess.

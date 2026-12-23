@@ -13,15 +13,8 @@
 //! agent replays the history as updates), and `session/new` with the
 //! config selects carrying the model choices.
 //!
-//! The spawn is the default backend. `RHEMA_DESKTOP_ACP_COMMAND`
-//! overrides the binary (default `rhema` on the PATH) and
-//! `RHEMA_DESKTOP_ACP_ARGS` the argument string. The embedded agent
-//! (src/agent.rs, the `embedded` feature) serves when
-//! `RHEMA_DESKTOP_ACP=0` asks for it and takes over with a notice
-//! when a local subprocess cannot be started or does not speak v2 (a
-//! rhema older than 0.6.5 rejects `--protocol v2`); a build without
-//! the embedded agent reports the failure instead. Remote attachment
-//! failures never select the embedded local agent.
+//! `RHEMA_DESKTOP_ACP_COMMAND` overrides the binary (default `rhema` on
+//! the PATH) and `RHEMA_DESKTOP_ACP_ARGS` the argument string.
 //!
 //! Permission requests are answered on the wire without a desktop
 //! dialog. Active-session requests select the agent's allow option;
@@ -73,17 +66,6 @@ const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// A status read is local bookkeeping on the agent. Never let an
 /// unresponsive agent hold Cancel, prompts, or session commands hostage.
 const STATUS_POLL_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Whether the desktop should run its agent as an ACP subprocess:
-/// the default. `RHEMA_DESKTOP_ACP=0` serves the embedded agent
-/// instead, when this build carries the `embedded` feature.
-pub fn enabled() -> bool {
-    #[cfg(feature = "embedded")]
-    if std::env::var("RHEMA_DESKTOP_ACP").is_ok_and(|value| value == "0") {
-        return false;
-    }
-    true
-}
 
 /// The subprocess to spawn: the command path and its arguments. The
 /// argument string splits on whitespace; quoting is not supported, the
@@ -285,7 +267,7 @@ struct Shared {
     /// Whether any session has a live turn or accepted prompt. The
     /// worker reads it to gate the actions that refuse mid-turn.
     busy: Arc<AtomicBool>,
-    /// Zero means an unscoped test or embedded-era connection.
+    /// Zero means an unscoped test connection.
     generation: u64,
     gate: Mutex<Gate>,
     events: Sender<UiEvent>,
@@ -2539,7 +2521,7 @@ fn on_session_update(shared: &Shared, id: &SessionId, update: SessionUpdate) {
 }
 
 /// One `session/update`, the wire's whole live surface, mapped onto
-/// the embedded path's events. The desktop draws its own prompt bubbles,
+/// the UI events. The desktop draws its own prompt bubbles,
 /// so the agent's `UserMessage` echo is ignored; the Running/Idle pair
 /// brackets the turn; a replay buffers into rows instead of streaming.
 fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {

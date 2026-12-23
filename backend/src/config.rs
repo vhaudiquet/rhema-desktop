@@ -279,7 +279,6 @@ impl Cfg {
         Ok(())
     }
 
-    #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
     /// Points the profile at an instance's model: the instance and its
     /// kind become active, the model id is stored bare.
     pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
@@ -360,192 +359,6 @@ pub fn profile_can_serve(
             Some(kind)
         }
     }
-}
-
-/// The saved-sessions base: the TUI's own cache
-/// (`$XDG_CACHE_HOME/rhema/sessions`), so a session saved here resumes
-/// there and the other way around.
-#[cfg(any(feature = "embedded", test))]
-pub fn sessions_base(home: &Home) -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CACHE_HOME")
-        && !dir.trim().is_empty()
-    {
-        return Path::new(&dir).join("rhema").join("sessions");
-    }
-    rhema_config::user_home()
-        .map(|user| user.join(".cache").join("rhema").join("sessions"))
-        .unwrap_or_else(|_| home.config.join("sessions"))
-}
-
-/// A saved session's on-disk facts.
-#[cfg(any(feature = "embedded", test))]
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct SavedSessionFile {
-    pub path: PathBuf,
-    pub saved_ms: u64,
-    pub title: Option<String>,
-    pub workspace: Option<PathBuf>,
-}
-
-/// Decodes the workspace directory that owns a saved session file.
-#[cfg(feature = "embedded")]
-pub(crate) fn session_workspace(path: &Path) -> Option<PathBuf> {
-    path.parent()
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .and_then(rhema_session_store_file::decode_workspace)
-        .filter(|workspace| workspace.is_absolute())
-}
-
-/// Lists the saved sessions, newest first. The store scopes files
-/// under per-workspace directories (`FileStore::scoped`), so both
-/// levels are read; the file format is the engine's `Session` JSON and
-/// the title rides the first user message.
-#[cfg(any(feature = "embedded", test))]
-pub fn list_sessions(base: &Path) -> Vec<SavedSessionFile> {
-    let mut out = Vec::new();
-    let Ok(workspaces) = std::fs::read_dir(base) else {
-        return out;
-    };
-    for workspace in workspaces.flatten() {
-        let Ok(files) = std::fs::read_dir(workspace.path()) else {
-            continue;
-        };
-        for entry in files.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            // Per-workspace session indexes are not conversations.
-            if path.file_name().and_then(|n| n.to_str()) == Some(".index.json") {
-                continue;
-            }
-            let saved_ms = entry
-                .metadata()
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|age| age.as_millis() as u64)
-                .unwrap_or(0);
-            let title = read_title(&path);
-            #[cfg(feature = "embedded")]
-            let workspace = session_workspace(&path);
-            #[cfg(not(feature = "embedded"))]
-            let workspace = None;
-            out.push(SavedSessionFile {
-                path,
-                saved_ms,
-                title,
-                workspace,
-            });
-        }
-    }
-    out.sort_by_key(|file| std::cmp::Reverse(file.saved_ms));
-    out
-}
-
-/// Reads a saved session's first user prompt for the picker row.
-#[cfg(any(feature = "embedded", test))]
-fn read_title(path: &Path) -> Option<String> {
-    // Sessions run into the hundreds of megabytes; a full parse at
-    // boot cost seconds. Scan the first kilobytes for the first user
-    // message's text block instead - the title always sits at the head
-    // of the pretty-printed document. A message whose shape does not
-    // yield text (tool blocks only, no content array) skips to the
-    // next user message rather than ending the scan.
-    const PREFIX: usize = 32 * 1024;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; PREFIX];
-    let mut filled = 0;
-    while filled < buf.len() {
-        match std::io::Read::read(&mut file, &mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(_) => break,
-        }
-    }
-    buf.truncate(filled);
-    let hay = String::from_utf8_lossy(&buf);
-
-    let mut from = 0;
-    while let Some(role_at) = hay[from..].find("\"role\"") {
-        let role = &hay[from + role_at..];
-        from += role_at + 6;
-        let Some(colon) = role.find(':') else {
-            continue;
-        };
-        if !role[colon + 1..].trim_start().starts_with("\"user\"") {
-            continue;
-        }
-        let Some(content_at) = role.find("\"content\"") else {
-            continue;
-        };
-        let body = &role[content_at..];
-        let Some(bracket) = body.find('[') else {
-            continue;
-        };
-        let after = body[bracket + 1..].trim_start();
-        let quoted = if let Some(rest) = after.strip_prefix('"') {
-            rest
-        } else if after.starts_with('{') {
-            let Some(text_at) = after.find("\"Text\"") else {
-                continue;
-            };
-            let rest = &after[text_at..];
-            let Some(colon) = rest.find(':') else {
-                continue;
-            };
-            let Some(open) = rest[colon..].find('"') else {
-                continue;
-            };
-            &rest[colon + open + 1..]
-        } else {
-            continue;
-        };
-        let title = json_string_head(quoted);
-        if title.trim().is_empty() {
-            continue;
-        }
-        return Some(title);
-    }
-    None
-}
-
-/// Reads a JSON-escaped string up to its closing quote, capped at a
-/// title's worth of characters.
-#[cfg(any(feature = "embedded", test))]
-fn json_string_head(raw: &str) -> String {
-    let mut out = String::new();
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' | '\n' => break,
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('u') => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    if let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                        out.push(ch);
-                    }
-                }
-                Some(other) => out.push(other),
-                None => break,
-            },
-            other if other.is_control() => break,
-            other => {
-                if out.len() > 4096 {
-                    break;
-                }
-                out.push(other);
-            }
-        }
-    }
-    // Titles are single-line: fold the prompt's hard breaks into
-    // spaces so the sidebar's truncate sees one line of text.
-    let flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat.chars().take(400).collect()
 }
 
 /// The desktop's own preferences, beside the shared config: things the
@@ -859,68 +672,6 @@ fn drafts_file(home: &Home) -> PathBuf {
     home.config.join("desktop-drafts.json")
 }
 
-/// The stored base URL an add-form instance carries, else the profile's
-/// own route resolution. Anthropic and Fireworks accept a route override
-/// (the add form only shows the field for Anthropic); the config crate's
-/// `instance_url` resolves OpenAI, Z.ai, OpenCode, Mistral, SubQ, and
-/// llama.cpp in newer releases. Strata's URL travels as the local server
-/// URL.
-pub fn instance_base_url(profile: &Profile, instance: &ProviderInstance) -> Option<String> {
-    if matches!(instance.provider.as_str(), "anthropic" | "fireworks") {
-        return instance
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned);
-    }
-    profile.instance_url(instance)
-}
-
-/// The server URL for a local provider kind. `STRATA_URL` or
-/// `LLAMA_CPP_URL` wins, then the stored instance URL, then the kind's
-/// default.
-pub fn local_server_url(
-    profile: &Profile,
-    kind: &str,
-    instance: Option<&ProviderInstance>,
-) -> String {
-    let (env, default) = if kind == "strata" {
-        ("STRATA_URL", "http://127.0.0.1:8080")
-    } else {
-        ("LLAMA_CPP_URL", "http://localhost:8080")
-    };
-    let from_env = std::env::var(env)
-        .ok()
-        .map(|url| url.trim().to_owned())
-        .filter(|url| !url.is_empty());
-    let stored = match instance {
-        Some(instance) => instance.base_url.as_deref(),
-        None => profile
-            .instance_for_provider(kind)
-            .and_then(|(_, instance)| instance.base_url.as_deref()),
-    };
-    let from_instance = stored
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
-    from_env
-        .or(from_instance)
-        .unwrap_or_else(|| default.to_owned())
-}
-
-/// Allocates the next session checkpoint path for a workspace, the
-/// store's own id scheme. The embedded agent checkpoints locally; the
-/// ACP agent names its own sessions.
-#[cfg(feature = "embedded")]
-pub fn next_session_path(base: &Path, workspace: &Path) -> Result<PathBuf> {
-    let store = rhema_session_store_file::FileStore::scoped(base, workspace);
-    let id = store
-        .next_id()
-        .map_err(|err| anyhow::anyhow!("cannot allocate a session id: {err}"))?;
-    Ok(store.path_for(&id))
-}
-
 #[cfg(test)]
 mod prefs_tests {
     use super::*;
@@ -934,54 +685,12 @@ mod prefs_tests {
     }
 
     #[test]
-    fn strata_can_serve_without_a_key_and_resolves_its_server_url() {
-        let mut profile = Profile {
+    fn strata_can_serve_without_a_key() {
+        let profile = Profile {
             provider: Some("strata".to_owned()),
             ..Profile::default()
         };
         assert_eq!(profile_can_serve(&profile, None).as_deref(), Some("strata"));
-
-        let instance = ProviderInstance {
-            provider: "strata".to_owned(),
-            base_url: Some("  http://127.0.0.1:9000  ".to_owned()),
-            ..ProviderInstance::default()
-        };
-        assert_eq!(
-            local_server_url(&profile, "strata", Some(&instance)),
-            "http://127.0.0.1:9000"
-        );
-        profile.instances.insert("Strata".to_owned(), instance);
-        assert_eq!(
-            local_server_url(&profile, "strata", None),
-            "http://127.0.0.1:9000"
-        );
-        let blank = ProviderInstance {
-            provider: "strata".to_owned(),
-            base_url: Some("   ".to_owned()),
-            ..ProviderInstance::default()
-        };
-        assert_eq!(
-            local_server_url(&profile, "strata", Some(&blank)),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn anthropic_and_fireworks_instances_keep_their_base_url() {
-        let profile = Profile::default();
-        for (provider, url) in [
-            ("anthropic", "https://proxy.example/anthropic"),
-            ("fireworks", "https://us.api.fireworks.ai/inference/v1"),
-        ] {
-            let mut instance = ProviderInstance {
-                provider: provider.to_owned(),
-                base_url: Some(format!("  {url}  ")),
-                ..ProviderInstance::default()
-            };
-            assert_eq!(instance_base_url(&profile, &instance).as_deref(), Some(url));
-            instance.base_url = Some("   ".to_owned());
-            assert_eq!(instance_base_url(&profile, &instance), None);
-        }
     }
 
     #[test]
@@ -1168,29 +877,6 @@ mod prefs_tests {
         save_drafts(&home, &drafts);
 
         assert_eq!(load_drafts(&home), drafts);
-    }
-}
-
-#[cfg(test)]
-mod title_speed_tests {
-    use super::*;
-
-    #[test]
-    fn titles_scan_fast_and_match() {
-        let base = sessions_base(&Home::discover().unwrap());
-        let files = list_sessions(&base);
-        let t0 = std::time::Instant::now();
-        let mut titled = 0;
-        for file in files.iter().take(60) {
-            if read_title(&file.path).is_some() {
-                titled += 1;
-            }
-        }
-        eprintln!(
-            "60 titles scanned in {:?}, {titled} had first-user titles",
-            t0.elapsed()
-        );
-        assert!(t0.elapsed().as_secs() < 2, "title scan must stay fast");
     }
 }
 

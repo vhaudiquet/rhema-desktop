@@ -25,22 +25,11 @@ rhema-core = "0.6.3"
 rhema-provider = { version = "0.6.3", features = ["http-client"] }
 rhema-provider-chatgpt = "0.6.3"
 rhema-provider-copilot = "0.6.3"
-rhema-host-agent = { version = "0.6.3", optional = true }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = "0.13"
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "net", "sync", "macros"] }
-
-[features]
-default = []
-# The in-process agent uses the backend crate's session assembly
-# (jobs, MCP, skills, subagents, websearch, decisions) and turn engine.
-# Without it the desktop is a pure ACP frontend.
-embedded = [
-    "dep:rhema-host-agent",
-    "rhema-desktop-backend/embedded",
-]
 [profile.release]
 opt-level = 2
 

@@ -13,8 +13,6 @@ mod settings;
 mod state;
 mod view;
 
-#[cfg(feature = "embedded")]
-use rhema_desktop_backend::transcript;
 use rhema_desktop_backend::{agent, broker, capabilities, config, mcp, remote};
 
 use rune::{AppSpec, Key, KeyEvent, Tx};
@@ -760,21 +758,9 @@ fn initial_state(
     }
 }
 
-/// Loads the newest saved session without a worker round-trip in embedded
-/// builds. Default ACP builds use the deterministic resumed transcript:
-/// their opaque session ids cannot be inferred from cache file paths.
+/// The resumed-scene fixture: ACP session ids cannot be inferred from
+/// cache file paths, so the scene shows the demo transcript.
 fn resume_scene(s: &mut App) {
-    #[cfg(feature = "embedded")]
-    {
-        if let Some(file) = config::list_sessions(&config::sessions_base(&s.cfg.home))
-            .into_iter()
-            .next()
-            && let Ok(session) = rhema_host_agent::HostAgent::load_session_from(&file.path)
-        {
-            s.rows = crate::transcript::rows_from_history(&session);
-        }
-    }
-    #[cfg(not(feature = "embedded"))]
     demo_rows(s);
 }
 

@@ -1178,12 +1178,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
-name = "datealgo"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157452fc58cced4b2dee5d279ab5d7e515fba5cd645caa9412ae9a32a449bcfc"
-
-[[package]]
 name = "der"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2885,15 +2879,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minijinja"
-version = "3.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "509eeb2603a84eccabb4d75f6ec8ba23b46bbf441aaeb863d6b83a5887fd51e4"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4372,22 +4357,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhema-bash"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c60e8690f3ebae9ab300be11a31eb05553da4cd3515ee2a9dfc53018c6592a0f"
-dependencies = [
- "async-trait",
- "base64 0.23.1",
- "rhema-core",
- "rhema-submissions",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "rhema-config"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4418,84 +4387,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhema-decision"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c31df97a64b1683f7c65b329468ef27e2e91adda7011f5bae6682304afb51c3"
-dependencies = [
- "async-trait",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "rhema-decision-clef"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23ab982af1221968ab067d9a08f7a53aa82d0626568589b2e3f6f1c1bfa19b5c"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-decision",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-decision-jev"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4200d7e75bb28bd234caf0b3a221419a056e299370da1975e86a797ce767c6b9"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-decision",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-decision-opencode"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c14635ef95c06fc7aede68f6884c2f98969858a5644e863be39a6fc1dfbdb33c"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-decision",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-decision-openrouter"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9218ee5544bc94770676736c479ca499546996c3ed759943cecc9f20b9931e31"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-decision",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-decision-registry"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa65cef51a38d19b5e677626ebd56e82c89aa908e4d4bb614433698c992770ca"
-dependencies = [
- "rhema-config",
- "rhema-decision",
- "rhema-decision-clef",
- "rhema-decision-jev",
- "rhema-decision-opencode",
- "rhema-decision-openrouter",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rhema-desktop"
 version = "0.1.0"
 dependencies = [
@@ -4505,7 +4396,6 @@ dependencies = [
  "reqwest",
  "rhema-core",
  "rhema-desktop-backend",
- "rhema-host-agent",
  "rhema-provider",
  "rhema-provider-chatgpt",
  "rhema-provider-copilot",
@@ -4522,84 +4412,21 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
- "async-trait",
  "base64 0.22.1",
- "rand",
- "rhema-bash",
  "rhema-config",
  "rhema-core",
- "rhema-decision",
- "rhema-decision-registry",
- "rhema-host-agent",
  "rhema-provider",
  "rhema-provider-anthropic",
- "rhema-provider-chatgpt",
  "rhema-provider-copilot",
  "rhema-provider-mistral",
  "rhema-provider-openai-compatible",
  "rhema-provider-opencode",
  "rhema-provider-openrouter",
- "rhema-provider-registry",
- "rhema-session-store",
- "rhema-session-store-file",
  "rhema-skills",
- "rhema-subagents",
- "rhema-transcript",
- "rhema-websearch",
- "rhema-websearch-registry",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "rhema-host-agent"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59dfedff76dc3c72bc977a471ba17623bdde6e4366c2a1e41061506e08d083c6"
-dependencies = [
- "datealgo",
- "minijinja",
- "rhema-bash",
- "rhema-config",
- "rhema-core",
- "rhema-prompt",
- "rhema-session-store",
- "rhema-session-store-file",
- "rhema-skills",
- "rhema-transcript",
- "serde",
- "serde-saphyr",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-model-catalog"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c0a0152e121455a4d80ddcee008ead74652c32ed97c15c1a6bf7c7fd40ed8de"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-core",
- "rhema-provider",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rhema-prompt"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8e2ce9eb37ebbfca5910f48e0c4e8106d0942f26d4baecfdaa61966d811cda"
-dependencies = [
- "minijinja",
- "rhema-core",
- "rhema-skills",
- "serde_json",
 ]
 
 [[package]]
@@ -4674,39 +4501,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhema-provider-google"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dad8356b954654b4c009a8b1edde65379f1355aec564893b201210a8c4856cc"
-dependencies = [
- "async-trait",
- "futures-util",
- "reqwest",
- "rhema-core",
- "rhema-provider",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-provider-llama-cpp"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60fa97bea5499f522639ec81919a6ec0a02052191c1f73fd6e670cbfa8d409a9"
-dependencies = [
- "async-trait",
- "futures-util",
- "reqwest",
- "rhema-core",
- "rhema-provider",
- "rhema-provider-openai-compatible",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rhema-provider-mistral"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4773,54 +4567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhema-provider-registry"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a9065c62283fee8950f495a3c2a44a33bce79dd7f95888e5ceeb29c4254179a"
-dependencies = [
- "rhema-core",
- "rhema-model-catalog",
- "rhema-provider",
- "rhema-provider-anthropic",
- "rhema-provider-chatgpt",
- "rhema-provider-copilot",
- "rhema-provider-google",
- "rhema-provider-llama-cpp",
- "rhema-provider-mistral",
- "rhema-provider-openai-compatible",
- "rhema-provider-opencode",
- "rhema-provider-openrouter",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-session-store"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddeddf54e80d303a0f5bf3729bd76987324bb32046d6795ec047006bb2d599c0"
-dependencies = [
- "rhema-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-session-store-file"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df06fc4860f6ccb5d1cc95561414eeeb29f36dff6962da5d4aab8b4261af32f2"
-dependencies = [
- "blake3",
- "rhema-config",
- "rhema-core",
- "rhema-session-store",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "rhema-skills"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4829,146 +4575,6 @@ dependencies = [
  "rhema-core",
  "serde",
  "serde-saphyr",
-]
-
-[[package]]
-name = "rhema-subagents"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0248b17966d2ff23aa4e21bf733aa6a998221e7078592f1fc4177c8aad5cad5a"
-dependencies = [
- "async-trait",
- "rhema-bash",
- "rhema-config",
- "rhema-core",
- "rhema-host-agent",
- "rhema-prompt",
- "rhema-provider",
- "rhema-session-store",
- "rhema-skills",
- "rhema-submissions",
- "rhema-transcript",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rhema-submissions"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac048cc19cc42377865d97621cc53e1f527646236234e50c924d7ca508fe6827"
-dependencies = [
- "rhema-core",
- "rhema-session-store",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-transcript"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8826653892da1e9fc46a82f683f99d57fddffc6a252e8c6719902c5913070deb"
-dependencies = [
- "async-trait",
- "rhema-core",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rhema-websearch"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb0b795b2792e5f2d8fc005530a1b07a74d22b7765b963dd328aea4a87b86fb6"
-dependencies = [
- "async-trait",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "rhema-websearch-brave"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1542d90bd7f6c75ccf48940b6bf27691cf3e0aefb0a772b78806f1906d313bdb"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-websearch",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-websearch-exa"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc85c9dcb19e9f4232d9d545848f2f806324835575de6a9faeaa84cc5ecbe11"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-websearch",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-websearch-opencode"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f64d4ecb362a49cd200aece47f7095670941f58dbfc30e8d016704c3be3b6adf"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-websearch",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-websearch-registry"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3361505ad242b4afbbb79cdb036505d4424823c890afa07dc1d510850130fc11"
-dependencies = [
- "rhema-config",
- "rhema-websearch",
- "rhema-websearch-brave",
- "rhema-websearch-exa",
- "rhema-websearch-opencode",
- "rhema-websearch-searxng",
- "rhema-websearch-tavily",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "rhema-websearch-searxng"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95cdcaaf72d0ad83965b07777143a28f61c301a73b6bbe447b2d92645d09a6ca"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-websearch",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rhema-websearch-tavily"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a55a2a2195ab2e833c4e40613532c7e3e6dc25b803f53d19434964801ad3d7f1"
-dependencies = [
- "async-trait",
- "reqwest",
- "rhema-websearch",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -6488,7 +6094,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
