@@ -899,22 +899,6 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                 s.sync_session_rows();
             }
         }
-        UiEvent::SessionTitleChanged { session, title } => {
-            for row in &mut s.sessions {
-                if row.path.to_string_lossy() == session {
-                    row.title = title.clone();
-                }
-            }
-            if s.active_session.as_deref() == Some(session.as_str()) {
-                s.active.title = Some(title.clone());
-            }
-            if let Some(view) = s.open_sessions.get_mut(&session) {
-                view.title = Some(title);
-            }
-            if s.multi_session {
-                s.sync_session_rows();
-            }
-        }
         UiEvent::BackendGeneration(generation) => {
             s.backend_generation = generation;
         }

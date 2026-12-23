@@ -1145,11 +1145,6 @@ pub enum UiEvent {
     },
     /// The saved-session list.
     Sessions(Vec<SessionRow>),
-    /// One session's title changed (generated title arrived, rename).
-    SessionTitleChanged {
-        session: String,
-        title: String,
-    },
 }
 
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;
