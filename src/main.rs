@@ -1293,6 +1293,47 @@ fn apply_window_event(s: &mut App, event: UiEvent) {
     }
 }
 
+/// Switches to a new conversation draft. The backend creates no agent
+/// session until the first prompt is sent.
+pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf>) {
+    if s.backend.is_none() || s.environment_connecting {
+        let text = if s.environment_connecting {
+            "Wait for the environment switch to finish before starting a session."
+        } else {
+            "The agent is not connected."
+        };
+        s.notices.push(state::Notice {
+            text: text.to_owned(),
+            kind: state::NoticeKind::Info,
+        });
+        return;
+    }
+    let target = workspace.clone().unwrap_or_else(|| s.cfg.workspace.clone());
+    let old_empty = s.active_session.is_some()
+        && s.active.write_ms == 0
+        && !s
+            .active
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::User { .. }));
+    if old_empty {
+        s.composer = rune::TextEdit::default();
+        s.pending.clear();
+        crate::persist_drafts(s);
+    }
+    apply_event(s, UiEvent::SessionDraft { workspace: target });
+    let command = match workspace {
+        Some(workspace) => Cmd::NewSessionIn(workspace),
+        None => Cmd::NewSession,
+    };
+    if s.cmds.send(command).is_err() {
+        s.notices.push(state::Notice {
+            text: "The agent connection is closed.".to_owned(),
+            kind: state::NoticeKind::Error,
+        });
+    }
+}
+
 /// Records the transcript side of an accepted prompt in the shared state.
 pub(crate) fn record_submission(
     s: &mut App,
@@ -1554,7 +1595,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
             true
         }
         Key::Command('n') => {
-            s.cmds.send(Cmd::NewSession).ok();
+            open_new_session(s, None);
             true
         }
         Key::Command(',') => {

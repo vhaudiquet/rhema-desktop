@@ -339,9 +339,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
                 "New conversation (Ctrl+N)",
                 &icons::PLUS,
                 t,
-                |s: &mut App| {
-                    s.cmds.send(crate::state::Cmd::NewSession).ok();
-                },
+                |s: &mut App| crate::open_new_session(s, None),
             ));
     }
 
@@ -1008,9 +1006,7 @@ fn workspace_header(
             )
             .group_opacity(0.0, 1.0)
             .on_press(move |s: &mut App| {
-                s.cmds
-                    .send(crate::state::Cmd::NewSessionIn(workspace.clone()))
-                    .ok();
+                crate::open_new_session(s, Some(workspace.clone()));
             })
             .child(icon(&icons::CIRCLE_PLUS, 15.0).color(t.text3)),
         );
@@ -2156,7 +2152,7 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
         .send(crate::state::Cmd::Submit {
             prompt,
             images,
-            session: s.active_session.clone(),
+            session: Some(s.active_session.clone().unwrap_or_default()),
             generation: Some(s.backend_generation),
         })
         .is_err()

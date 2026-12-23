@@ -771,6 +771,8 @@ impl RemoteSessionState {
 struct RemoteCore {
     sessions: std::collections::HashMap<String, RemoteSessionState>,
     selected: Option<String>,
+    /// Draft prompts still waiting for the broker to create their session.
+    pending_new: usize,
 }
 
 impl RemoteCore {
@@ -779,7 +781,7 @@ impl RemoteCore {
     }
 
     fn busy(&self) -> bool {
-        self.sessions.values().any(RemoteSessionState::busy)
+        self.pending_new > 0 || self.sessions.values().any(RemoteSessionState::busy)
     }
 }
 
@@ -844,6 +846,7 @@ impl RemoteShared {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
         core.sessions.clear();
         core.selected = None;
+        core.pending_new = 0;
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
     }
@@ -856,6 +859,7 @@ impl RemoteShared {
             session.automatic = false;
             session.steered = 0;
         }
+        core.pending_new = 0;
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
         self.emit(crate::state::UiEvent::BackendFailed(message));
@@ -864,6 +868,7 @@ impl RemoteShared {
     fn observe_snapshot(&self, snapshot: &crate::state::BackendSnapshot) {
         let mut core = self.core.lock().unwrap_or_else(PoisonError::into_inner);
         core.sessions.clear();
+        core.pending_new = 0;
         let selected = snapshot.active_session.clone().or_else(|| {
             snapshot
                 .checkpoint
@@ -904,12 +909,20 @@ impl RemoteShared {
             .unwrap_or_default();
         match inner {
             UiEvent::PromptSubmitted { .. } => {
-                core.session(&id).accepted += 1;
+                if id.is_empty() {
+                    core.pending_new += 1;
+                } else {
+                    core.session(&id).accepted += 1;
+                }
             }
             UiEvent::PromptsCancelled => {
-                let entry = core.session(&id);
-                let old_chain = entry.turn_open && !entry.automatic;
-                entry.accepted = if old_chain { entry.steered + 1 } else { 0 };
+                if id.is_empty() {
+                    core.pending_new = 0;
+                } else {
+                    let entry = core.session(&id);
+                    let old_chain = entry.turn_open && !entry.automatic;
+                    entry.accepted = if old_chain { entry.steered + 1 } else { 0 };
+                }
             }
             UiEvent::TurnStart => {
                 let entry = core.session(&id);
@@ -949,12 +962,17 @@ impl RemoteShared {
                 entry.steered = 0;
             }
             UiEvent::PromptFailed { .. } => {
-                let entry = core.session(&id);
-                entry.accepted = entry.accepted.saturating_sub(1);
+                if id.is_empty() {
+                    core.pending_new = core.pending_new.saturating_sub(1);
+                } else {
+                    let entry = core.session(&id);
+                    entry.accepted = entry.accepted.saturating_sub(1);
+                }
             }
             UiEvent::SessionLoaded { checkpoint, .. } => {
+                let transferred = std::mem::take(&mut core.pending_new);
                 let entry = core.session(&id);
-                entry.accepted = 0;
+                entry.accepted = transferred;
                 entry.turn_open = false;
                 entry.automatic = false;
                 entry.steered = 0;
@@ -964,7 +982,11 @@ impl RemoteShared {
                     core.selected = Some(path.to_string_lossy().into_owned());
                 }
             }
+            UiEvent::SessionDraft { .. } => {
+                core.selected = None;
+            }
             UiEvent::BackendFailed(_) => {
+                core.pending_new = 0;
                 for entry in core.sessions.values_mut() {
                     entry.accepted = 0;
                     entry.turn_open = false;
@@ -1168,15 +1190,24 @@ impl RemoteConnection {
         prompt: String,
         images: Vec<rhema_core::message::Image>,
     ) {
-        let id = session.or_else(|| self.session_id()).unwrap_or_default();
+        let id = match session.as_deref() {
+            Some("") => String::new(),
+            Some(id) => id.to_owned(),
+            None => self.session_id().unwrap_or_default(),
+        };
+        let draft = id.is_empty();
         {
             let mut core = self
                 .shared
                 .core
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            core.selected = Some(id.clone());
-            core.session(&id).accepted += 1;
+            if draft {
+                core.pending_new += 1;
+            } else {
+                core.selected = Some(id.clone());
+                core.session(&id).accepted += 1;
+            }
             let busy = core.busy();
             drop(core);
             self.busy.store(busy, Ordering::Relaxed);
@@ -1192,7 +1223,9 @@ impl RemoteConnection {
                 .core
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = core.sessions.get_mut(&id) {
+            if draft {
+                core.pending_new = core.pending_new.saturating_sub(1);
+            } else if let Some(entry) = core.sessions.get_mut(&id) {
                 entry.accepted = entry.accepted.saturating_sub(1);
             }
             let busy = core.busy();
@@ -1224,11 +1257,25 @@ impl RemoteConnection {
     }
 
     pub fn new_session(&self) {
+        self.begin_draft();
         let _ = self.send(crate::state::Cmd::NewSession);
     }
 
     pub fn new_session_in(&self, workspace: PathBuf) {
+        self.begin_draft();
         let _ = self.send(crate::state::Cmd::NewSessionIn(workspace));
+    }
+
+    fn begin_draft(&self) {
+        let mut core = self
+            .shared
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        core.selected = None;
+        let busy = core.busy();
+        drop(core);
+        self.busy.store(busy, Ordering::Relaxed);
     }
 
     pub fn set_model(&self, model: String) {
@@ -2092,6 +2139,11 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     #[test]
     fn another_windows_submit_and_cancel_update_busy_accounting() {
         let (shared, _rx, busy) = test_shared();
+        shared
+            .core
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .selected = Some("s".to_owned());
         shared.observe(&UiEvent::PromptSubmitted {
             prompt: "first".into(),
             sent: Vec::new(),

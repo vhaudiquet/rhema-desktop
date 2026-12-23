@@ -14,14 +14,15 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 7: capabilities settings join the snapshot and capability commands
-// cross the wire. Wire 6 adds NewSessionIn, which starts a conversation in
-// a project other than the active one. Wire 5 made profiles join the
-// snapshot and profile commands cross the wire. Wire 4 made FetchCatalog
-// refresh the agent's provider catalogs instead of re-emitting the model
-// select cached at session start. Bumping the wire also retires a
-// persistent broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 7;
+// Wire 8: a new conversation stays a draft until its first prompt creates
+// its session. Wire 7: capabilities settings join the snapshot and
+// capability commands cross the wire. Wire 6 adds NewSessionIn, which
+// starts a conversation in a project other than the active one. Wire 5
+// made profiles join the snapshot and profile commands cross the wire.
+// Wire 4 made FetchCatalog refresh the agent's provider catalogs instead
+// of re-emitting the model select cached at session start. Bumping the
+// wire also retires a persistent broker built before that behaviour.
+pub(crate) const WIRE_VERSION: u32 = 8;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -413,8 +414,8 @@ fn command_session(app: &BackendState, command: &Cmd) -> Option<String> {
         Cmd::Submit {
             session: Some(session),
             ..
-        } => Some(session.clone()),
-        Cmd::Submit { session: None, .. }
+        } if !session.is_empty() => Some(session.clone()),
+        Cmd::Submit { .. }
         | Cmd::Cancel
         | Cmd::SetModel(_)
         | Cmd::SetEffort(_)

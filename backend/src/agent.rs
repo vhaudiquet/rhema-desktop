@@ -2215,24 +2215,10 @@ impl Worker {
             ));
             return;
         }
+        self.retire_embedded_local();
         self.checkpoint = None;
-        if self.provider.is_some() {
-            self.allocate_checkpoint();
-            if let Err(err) = self.build_agent(None) {
-                let _ = self.events.send(UiEvent::Notice(
-                    format!("{err:#}"),
-                    crate::state::NoticeKind::Error,
-                ));
-            }
-        }
-        let _ = self.events.send(UiEvent::SessionLoaded {
-            rows: Vec::new(),
-            checkpoint: self.checkpoint.clone(),
-            cost: 0.0,
-            usage: None,
-            model: (!self.model.is_empty()).then(|| self.model.clone()),
-            thinking: self.thinking,
-            workspace: Some(self.cfg.workspace.clone()),
+        let _ = self.events.send(UiEvent::SessionDraft {
+            workspace: self.cfg.workspace.clone(),
         });
         self.refresh_sessions();
     }

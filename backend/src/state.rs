@@ -582,9 +582,9 @@ impl BackendState {
         }
     }
 
-    /// The sidebar's session rows: the saved list plus any open session
-    /// the agent has not saved yet (a fresh conversation, or one whose
-    /// first turn is still running).
+    /// The sidebar's session rows: the saved list plus any unsaved open
+    /// session that has already received a prompt. A fresh conversation
+    /// stays hidden until its first prompt gives it content.
     pub fn sidebar_sessions(&self) -> Vec<SessionRow> {
         let mut rows = self.sessions.clone();
         if !self.multi_session {
@@ -610,6 +610,11 @@ impl BackendState {
         let has_row = |rows: &[SessionRow], key: &str| {
             rows.iter().any(|row| row.path.to_string_lossy() == key)
         };
+        // A fresh conversation has no transcript yet. Hide it from the
+        // sidebar until the first prompt gives it content and a title.
+        let has_content = |view: &SessionView| {
+            view.write_ms > 0 || view.rows.iter().any(|row| matches!(row, Row::User { .. }))
+        };
         let mut extra = Vec::new();
         let synthetic = |key: &str, view: &SessionView, fallback_ms: u64| SessionRow {
             saved_ms: if view.saved_ms > 0 {
@@ -630,17 +635,18 @@ impl BackendState {
                     })
                 })
                 .filter(|title| !title.is_empty())
-                .unwrap_or_else(|| "New session".to_owned()),
+                .unwrap_or_else(|| "Untitled".to_owned()),
             active: self.active_session.as_deref() == Some(key),
             workspace: (!view.workspace.as_os_str().is_empty()).then(|| view.workspace.clone()),
         };
         if let Some(key) = self.active_session.as_deref()
             && !has_row(&rows, key)
+            && has_content(&self.active)
         {
             extra.push(synthetic(key, &self.active, now));
         }
         for (key, view) in self.open_sessions.iter().rev() {
-            if !has_row(&rows, key.as_str()) {
+            if !has_row(&rows, key.as_str()) && has_content(view) {
                 extra.push(synthetic(key.as_str(), view, now));
             }
         }
@@ -1119,6 +1125,11 @@ pub enum UiEvent {
     SessionEvent {
         session: String,
         event: Box<UiEvent>,
+    },
+    /// The window shows an unsent new conversation in `workspace`. No agent
+    /// session is created until the first prompt is sent.
+    SessionDraft {
+        workspace: PathBuf,
     },
     /// A session was loaded (resume or new): its rows and checkpoint.
     SessionLoaded {

@@ -217,6 +217,14 @@ struct Core {
     /// Catalog refreshes are concurrent; only the newest response may render.
     catalog_next_id: u64,
     catalog_applied_id: u64,
+    /// Prompts submitted from a draft that still has no agent session.
+    draft_accepted: usize,
+    /// The model the next created session should use, matching the
+    /// desktop's saved model choice.
+    preferred_model: Option<String>,
+    /// A thinking effort chosen while the window shows a draft, applied
+    /// when the draft's first prompt creates its session.
+    pending_effort: Option<ThinkingEffort>,
 }
 
 impl Core {
@@ -229,7 +237,16 @@ impl Core {
     }
 
     fn any_busy(&self) -> bool {
-        self.sessions.values().any(SessionCore::busy)
+        self.draft_accepted > 0 || self.sessions.values().any(SessionCore::busy)
+    }
+
+    /// An open session any catalog request can use while the window shows
+    /// a draft with no session of its own.
+    fn catalog_session(&self) -> Option<String> {
+        self.selected
+            .clone()
+            .filter(|id| self.sessions.contains_key(id))
+            .or_else(|| self.sessions.keys().next().cloned())
     }
 }
 
@@ -486,6 +503,30 @@ impl Acp {
         images: Vec<rhema_core::message::Image>,
     ) {
         let id = session.or_else(|| self.session_id()).unwrap_or_default();
+        if id.is_empty() {
+            // A draft conversation has no agent session yet: its session
+            // is created when the worker handles the prompt.
+            {
+                let mut core = self.shared.core();
+                core.draft_accepted += 1;
+            }
+            self.shared.refresh_busy();
+            if self
+                .cmds
+                .send(Cmd::Submit {
+                    session: String::new(),
+                    prompt,
+                    images,
+                })
+                .is_err()
+            {
+                let mut core = self.shared.core();
+                core.draft_accepted = 0;
+                drop(core);
+                self.shared.refresh_busy();
+            }
+            return;
+        }
         // Mark the turn before queuing it. The worker can otherwise
         // process a resume immediately after this call, before the
         // connection task handles the prompt and sees a Running update.
@@ -526,7 +567,9 @@ impl Acp {
         let id = self.session_id().unwrap_or_default();
         {
             let mut core = self.shared.core();
-            if let Some(session) = core.sessions.get_mut(&id) {
+            if id.is_empty() {
+                core.draft_accepted = 0;
+            } else if let Some(session) = core.sessions.get_mut(&id) {
                 let old_chain = session.turn_open && !session.turn_automatic;
                 session.accepted = if old_chain {
                     session.turn_steered.saturating_add(1)
@@ -547,12 +590,23 @@ impl Acp {
 
     /// Starts a fresh conversation in the selected session's workspace.
     pub fn new_session(&self) {
+        let workspace = self.shared.workspace();
+        self.begin_draft(workspace);
         let _ = self.cmds.send(Cmd::NewSession);
     }
 
     /// Starts a fresh conversation in another workspace.
     pub fn new_session_in(&self, workspace: PathBuf) {
+        self.begin_draft(workspace.clone());
         let _ = self.cmds.send(Cmd::NewSessionIn(workspace));
+    }
+
+    /// Points session-wide commands at the draft's empty selection right
+    /// away, before the command loop handles the new-session command.
+    fn begin_draft(&self, workspace: PathBuf) {
+        let mut core = self.shared.core();
+        core.selected = None;
+        core.current_workspace = Some(workspace);
     }
 
     /// Switches the selected session's model with the picker's
@@ -881,6 +935,7 @@ async fn handshake(
         entry.live_visible = false;
         let model = entry.model.as_deref().and_then(bare_model);
         let thinking = effort_from_options(&entry.options);
+        core.preferred_model = entry.model.clone();
         core.selected = Some(id.clone());
         core.current_workspace = Some(workspace.clone());
         (model, thinking)
@@ -985,6 +1040,31 @@ async fn run_loop(
                 };
                 match cmd {
                     Cmd::Submit { session, prompt, images } => {
+                        let session = if session.is_empty() {
+                            let existing = {
+                                let core = shared.core();
+                                core.selected
+                                    .clone()
+                                    .filter(|id| core.sessions.contains_key(id))
+                            };
+                            if let Some(id) = existing {
+                                let mut core = shared.core();
+                                core.draft_accepted = core.draft_accepted.saturating_sub(1);
+                                let entry = core.session_mut(&id);
+                                entry.accepted = entry.accepted.saturating_add(1);
+                                entry.write_ms = crate::reduce::now_ms();
+                                drop(core);
+                                shared.refresh_busy();
+                                id
+                            } else {
+                                match start_session_for_prompt(cx, shared, &prompt, &images).await {
+                                    Some(id) => id,
+                                    None => continue,
+                                }
+                            }
+                        } else {
+                            session
+                        };
                         let turn_open = shared
                             .core()
                             .sessions
@@ -1042,8 +1122,8 @@ async fn run_loop(
                         }
                     }
                     Cmd::Resume(id) => resume_session(cx, shared, id).await,
-                    Cmd::NewSession => fresh_session(cx, shared, None).await,
-                    Cmd::NewSessionIn(workspace) => fresh_session(cx, shared, Some(workspace)).await,
+                    Cmd::NewSession => draft_session(shared, None).await,
+                    Cmd::NewSessionIn(workspace) => draft_session(shared, Some(workspace)).await,
                     Cmd::SetModel { session, value } => {
                         switch_model(cx, shared, session, value).await;
                     }
@@ -1294,11 +1374,16 @@ async fn catalog_request(
     target: Option<String>,
     request_id: u64,
 ) {
+    let selected = session(shared);
+    let draft = target.as_deref().is_none_or(str::is_empty) && selected.is_none();
     let Some(session_id) = target
         .filter(|id| !id.is_empty())
-        .or_else(|| session(shared))
+        .or(selected)
+        .or_else(|| shared.core().catalog_session())
     else {
-        shared.emit(UiEvent::CatalogFailed("no session is open".to_owned()));
+        shared.emit(UiEvent::CatalogFailed(
+            "send a message first to load models".to_owned(),
+        ));
         return;
     };
     let before_model = shared
@@ -1306,6 +1391,7 @@ async fn catalog_request(
         .sessions
         .get(&session_id)
         .and_then(|entry| entry.model.clone());
+    let preferred = shared.core().preferred_model.clone();
     let request = crate::catalog::Request {
         session_id: session_id.clone(),
     };
@@ -1316,6 +1402,42 @@ async fn catalog_request(
             return;
         }
         core.catalog_applied_id = request_id;
+    }
+    if draft {
+        match result {
+            Ok(snapshot) => {
+                let rows = model_rows(&snapshot.config_options, preferred.as_deref());
+                {
+                    let mut core = shared.core();
+                    let entry = core.session_mut(&session_id);
+                    if entry.model == before_model {
+                        entry.options = snapshot.config_options;
+                        entry.model = model_value(&entry.options);
+                    }
+                }
+                match rows {
+                    Ok(rows) => shared.emit(UiEvent::Catalog(rows)),
+                    Err(message) => shared.emit(UiEvent::CatalogFailed(message)),
+                }
+            }
+            Err(err) if err.code == AcpErrorCode::METHOD_NOT_FOUND => {
+                let options = {
+                    let core = shared.core();
+                    core.sessions
+                        .get(&session_id)
+                        .map(|entry| entry.options.clone())
+                        .unwrap_or_default()
+                };
+                match model_rows(&options, preferred.as_deref()) {
+                    Ok(rows) => shared.emit(UiEvent::Catalog(rows)),
+                    Err(message) => shared.emit(UiEvent::CatalogFailed(message)),
+                }
+            }
+            Err(err) => shared.emit(UiEvent::CatalogFailed(format!(
+                "the model catalog refresh failed: {err}"
+            ))),
+        }
+        return;
     }
     match result {
         Ok(snapshot) => {
@@ -1363,6 +1485,28 @@ async fn catalog_request(
     }
 }
 
+/// Picker rows from one model select, marking `selected` when it matches.
+fn model_rows(
+    options: &[SessionConfigOption],
+    selected: Option<&str>,
+) -> Result<Vec<ModelRow>, String> {
+    let select = select_of(options, "model")
+        .ok_or_else(|| "the agent exposes no model select".to_owned())?;
+    let selected = selected.unwrap_or(select.current_value.0.as_ref());
+    Ok(select_options(&select)
+        .into_iter()
+        .map(|option| {
+            let (value, instance, card) = model_card(option);
+            let current = value == selected;
+            ModelRow {
+                card,
+                instance,
+                selected: current,
+            }
+        })
+        .collect())
+}
+
 /// Reads or changes MCP settings on the live session. The agent
 /// answers with the whole snapshot, so a mutation and its rendered
 /// rows cannot drift apart.
@@ -1378,7 +1522,10 @@ async fn mcp_request(
         shared.emit(UiEvent::McpSupport(false));
         return;
     }
-    let session_id = target.or_else(|| session(shared));
+    let session_id = target
+        .filter(|id| !id.is_empty())
+        .or_else(|| session(shared))
+        .or_else(|| shared.core().catalog_session());
     let Some(session_id) = session_id else {
         shared.emit(UiEvent::McpFailed {
             error: "no session is open".to_owned(),
@@ -1470,7 +1617,9 @@ async fn prompt_request(
 fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) {
     {
         let mut core = shared.core();
-        if let Some(entry) = core.sessions.get_mut(session) {
+        if session.is_empty() {
+            core.draft_accepted = core.draft_accepted.saturating_sub(1);
+        } else if let Some(entry) = core.sessions.get_mut(session) {
             entry.accepted = entry.accepted.saturating_sub(1);
         }
     }
@@ -1483,14 +1632,30 @@ fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) 
     }
 }
 
-/// Starts a fresh conversation; the old session stays open and keeps
-/// running in the agent, and lists in the sidebar like any saved one.
-async fn fresh_session(
+/// Shows an unsent new conversation. The old session stays open and keeps
+/// running in the agent. No agent session is created until the first prompt
+/// is sent.
+async fn draft_session(shared: &Shared, workspace: Option<PathBuf>) {
+    let workspace = workspace.unwrap_or_else(|| shared.workspace());
+    {
+        let mut core = shared.core();
+        core.selected = None;
+        core.current_workspace = Some(workspace.clone());
+    }
+    shared.emit(UiEvent::SessionDraft { workspace });
+    shared.refresh_busy();
+}
+
+/// Creates or adopts the agent session for a draft's first prompt, applies
+/// the desktop's model and effort choices, announces the session with its
+/// first user row, and returns its id. A refusal becomes `PromptFailed`.
+async fn start_session_for_prompt(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
-    workspace: Option<PathBuf>,
-) {
-    let workspace = workspace.unwrap_or_else(|| shared.workspace());
+    prompt: &str,
+    images: &[rhema_core::message::Image],
+) -> Option<String> {
+    let workspace = shared.workspace();
     let session: NewSessionResponse = match cx
         .send_request(NewSessionRequest::new(workspace.clone()))
         .block_task()
@@ -1498,23 +1663,23 @@ async fn fresh_session(
     {
         Ok(session) => session,
         Err(err) => {
-            shared.emit(UiEvent::Notice(
+            prompt_failed(
+                shared,
+                "",
+                prompt.to_owned(),
                 format!("session/new failed: {err}"),
-                NoticeKind::Error,
-            ));
-            return;
+            );
+            return None;
         }
     };
     let id = id_string(&session.session_id);
-    let (model, thinking) = {
+    {
         let mut core = shared.core();
         core.replay = None;
         core.replay_messages.clear();
         core.replay_tools.clear();
         core.replay_session = None;
         core.replay_accepted = 0;
-        let mcp_applied_id = core.mcp_next_id;
-        let catalog_applied_id = core.catalog_next_id;
         let entry = core.session_mut(&id);
         entry.workspace = Some(workspace.clone());
         entry.options = session.config_options;
@@ -1525,21 +1690,111 @@ async fn fresh_session(
         entry.turn_steered = 0;
         entry.accepted = 0;
         entry.live_visible = false;
-        let model = entry.model.as_deref().and_then(bare_model);
-        let thinking = effort_from_options(&entry.options);
+    }
+    if shared.core().preferred_model.is_none() {
+        let model = shared
+            .core()
+            .sessions
+            .get(&id)
+            .and_then(|entry| entry.model.clone());
+        shared.core().preferred_model = model;
+    }
+    let (preferred_model, pending_effort, current_model, current_effort) = {
+        let core = shared.core();
+        let entry = core.sessions.get(&id)?;
+        (
+            core.preferred_model.clone(),
+            core.pending_effort,
+            entry.model.clone(),
+            effort_from_options(&entry.options),
+        )
+    };
+    if let Some(model) = preferred_model.filter(|model| Some(model) != current_model.as_ref()) {
+        let options = match cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                SessionConfigId::new("model"),
+                SessionConfigOptionValue::Id {
+                    value: SessionConfigValueId::new(model),
+                },
+            ))
+            .block_task()
+            .await
+        {
+            Ok(response) => Some(response.config_options),
+            Err(err) => {
+                shared.emit(UiEvent::Notice(
+                    format!("the model switch failed: {err}"),
+                    NoticeKind::Error,
+                ));
+                None
+            }
+        };
+        if let Some(options) = options {
+            let mut core = shared.core();
+            let entry = core.session_mut(&id);
+            entry.options = options;
+            entry.model = model_value(&entry.options);
+            core.preferred_model = entry.model.clone();
+        }
+    }
+    if let Some(effort) = pending_effort.filter(|effort| *effort != current_effort) {
+        let options = match cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                SessionConfigId::new("thinking"),
+                SessionConfigOptionValue::Id {
+                    value: SessionConfigValueId::new(effort.as_str()),
+                },
+            ))
+            .block_task()
+            .await
+        {
+            Ok(response) => Some(response.config_options),
+            Err(err) => {
+                shared.emit(UiEvent::Notice(
+                    format!("the thinking effort switch failed: {err}"),
+                    NoticeKind::Error,
+                ));
+                None
+            }
+        };
+        let mut core = shared.core();
+        if let Some(options) = options {
+            core.session_mut(&id).options = options;
+        }
+        core.pending_effort = None;
+    }
+    let (model, thinking, cost) = {
+        let mut core = shared.core();
+        core.draft_accepted = core.draft_accepted.saturating_sub(1);
         core.selected = Some(id.clone());
         core.current_workspace = Some(workspace.clone());
-        core.mcp_applied_id = mcp_applied_id;
-        core.catalog_applied_id = catalog_applied_id;
-        (model, thinking)
+        let entry = core.session_mut(&id);
+        entry.accepted = entry.accepted.saturating_add(1);
+        entry.write_ms = crate::reduce::now_ms();
+        (
+            entry.model.as_deref().and_then(bare_model),
+            effort_from_options(&entry.options),
+            entry.cost,
+        )
     };
     shared.refresh_busy();
+    let sent: Vec<crate::state::SentImage> = images
+        .iter()
+        .map(|image| {
+            crate::state::SentImage::pending(image.inline_data().unwrap_or_default().to_owned())
+        })
+        .collect();
     shared.emit_session(
         &id,
         UiEvent::SessionLoaded {
-            rows: Vec::new(),
+            rows: vec![Row::User {
+                text: prompt.to_owned(),
+                images: sent,
+            }],
             checkpoint: Some(PathBuf::from(&id)),
-            cost: 0.0,
+            cost,
             usage: None,
             model,
             thinking,
@@ -1549,6 +1804,7 @@ async fn fresh_session(
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
     let _ = shared.cmds.send(Cmd::List);
+    Some(id)
 }
 
 /// The response and replay rows from one completed resume.
@@ -1627,19 +1883,25 @@ async fn resume_session_request(
         core.current_workspace = Some(workspace.clone());
         let mcp_applied_id = core.mcp_next_id;
         let catalog_applied_id = core.catalog_next_id;
-        let entry = core.session_mut(&id);
-        entry.workspace = Some(workspace);
-        entry.options = response.config_options;
-        entry.model = model_value(&entry.options);
-        entry.live_visible = false;
-        entry.accepted = accepted;
-        let values = (
-            rows,
-            entry.cost,
-            entry.turn_open,
-            entry.turn_automatic,
-            accepted,
-        );
+        let (values, model) = {
+            let entry = core.session_mut(&id);
+            entry.workspace = Some(workspace);
+            entry.options = response.config_options;
+            entry.model = model_value(&entry.options);
+            entry.live_visible = false;
+            entry.accepted = accepted;
+            (
+                (
+                    rows,
+                    entry.cost,
+                    entry.turn_open,
+                    entry.turn_automatic,
+                    accepted,
+                ),
+                entry.model.clone(),
+            )
+        };
+        core.preferred_model = model;
         core.mcp_applied_id = mcp_applied_id;
         core.catalog_applied_id = catalog_applied_id;
         values
@@ -1732,6 +1994,9 @@ async fn switch_model(
     value: String,
 ) {
     let Some(session_id) = target.or_else(|| session(shared)) else {
+        let value = value.strip_prefix('/').unwrap_or(&value).to_owned();
+        shared.core().preferred_model = Some(value.clone());
+        shared.emit(UiEvent::ModelChanged(value));
         return;
     };
     let response: Result<SetSessionConfigOptionResponse, _> = cx
@@ -1748,12 +2013,16 @@ async fn switch_model(
         Ok(response) => {
             let (current, thinking) = {
                 let mut core = shared.core();
-                let entry = core.session_mut(&session_id);
-                entry.options = response.config_options;
-                // The agent can canonicalize a legacy kind/model request to
-                // instance/model. Its returned select is authoritative.
-                entry.model = model_value(&entry.options);
-                (entry.model.clone(), effort_from_options(&entry.options))
+                let (current, thinking) = {
+                    let entry = core.session_mut(&session_id);
+                    entry.options = response.config_options;
+                    // The agent can canonicalize a legacy kind/model request to
+                    // instance/model. Its returned select is authoritative.
+                    entry.model = model_value(&entry.options);
+                    (entry.model.clone(), effort_from_options(&entry.options))
+                };
+                core.preferred_model = current.clone();
+                (current, thinking)
             };
             shared.emit_session(&session_id, UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
@@ -1924,6 +2193,8 @@ async fn switch_effort(
     effort: ThinkingEffort,
 ) {
     let Some(session_id) = target.or_else(|| session(shared)) else {
+        shared.core().pending_effort = Some(effort);
+        shared.emit(UiEvent::ThinkingChanged(effort));
         return;
     };
     let response: Result<SetSessionConfigOptionResponse, _> = cx
@@ -2342,10 +2613,14 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
         SessionUpdate::ConfigOptionUpdate(update) => {
             let (current, thinking) = {
                 let mut core = shared.core();
-                let entry = core.session_mut(session);
-                entry.options = update.config_options;
-                entry.model = model_value(&entry.options);
-                (entry.model.clone(), effort_from_options(&entry.options))
+                let (current, thinking) = {
+                    let entry = core.session_mut(session);
+                    entry.options = update.config_options;
+                    entry.model = model_value(&entry.options);
+                    (entry.model.clone(), effort_from_options(&entry.options))
+                };
+                core.preferred_model = current.clone();
+                (current, thinking)
             };
             shared.emit_session(session, UiEvent::ThinkingChanged(thinking));
             if let Some(current) = current {
@@ -4962,6 +5237,7 @@ mod tests {
         let (agent_end, client_end) = Channel::duplex();
         let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<PendingPrompt>();
         let next_session = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let next_session_ids = next_session.clone();
         tokio::spawn(async move {
             let result: Result<(), agent_client_protocol::Error> = Agent
                 .v2()
@@ -4978,7 +5254,7 @@ mod tests {
                 )
                 .on_receive_request(
                     async move |_request: NewSessionRequest, responder, _cx| {
-                        let number = next_session.fetch_add(1, Ordering::Relaxed);
+                        let number = next_session_ids.fetch_add(1, Ordering::Relaxed);
                         let _ = responder.respond(NewSessionResponse::new(SessionId::new(
                             format!("plain-{number}"),
                         )));
@@ -5034,56 +5310,73 @@ mod tests {
         )
         .expect("the transport hands the connection back");
         let mut seen = Vec::new();
+        assert!(wait_for(&ui_rx, &mut seen, |seen| {
+            seen.iter()
+                .any(|event| matches!(event, UiEvent::BackendReady(_)))
+                && seen.iter().any(|event| {
+                    matches!(
+                        event,
+                        UiEvent::SessionLoaded { checkpoint: Some(path), .. }
+                            if path == &PathBuf::from("plain-1")
+                    )
+                })
+        }));
+        assert_eq!(next_session.load(Ordering::Relaxed), 2);
 
+        // A new conversation is only a draft: no agent session yet.
         acp.new_session();
         assert!(wait_for(&ui_rx, &mut seen, |seen| {
-            seen.iter().any(|event| {
-                matches!(
-                    event,
-                    UiEvent::SessionLoaded { checkpoint: Some(path), .. }
-                        if path == &PathBuf::from("plain-1")
-                )
-            })
+            seen.iter()
+                .any(|event| matches!(event, UiEvent::SessionDraft { .. }))
         }));
+        assert_eq!(acp.session_id(), None);
+        assert_eq!(next_session.load(Ordering::Relaxed), 2);
+
+        // The draft creates its session when the first prompt arrives.
         acp.submit("first".to_owned(), Vec::new());
         let (session_one, text_one, responder_one, cx_one) =
             tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
                 .await
                 .expect("the first prompt reached the agent")
                 .expect("the prompt channel stayed open");
-        assert_eq!(session_one, "plain-1");
+        assert_eq!(session_one, "plain-2");
         assert_eq!(text_one, "first");
+        assert_eq!(next_session.load(Ordering::Relaxed), 3);
+        assert!(wait_for(&ui_rx, &mut seen, |seen| {
+            seen.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::SessionLoaded { checkpoint: Some(path), rows, .. }
+                        if path == &PathBuf::from("plain-2")
+                            && rows.iter().any(|row| matches!(
+                                row,
+                                Row::User { text, .. } if text == "first"
+                            ))
+                )
+            })
+        }));
 
-        // The first turn is still pending. A new session must still be
-        // created and selected without waiting for that turn to end.
+        // The first turn is still pending. A new conversation stays a
+        // draft and creates no session until its prompt arrives.
         acp.new_session();
-        assert!(
-            wait_for(&ui_rx, &mut seen, |seen| {
-                seen.iter().any(|event| {
-                    matches!(
-                        event,
-                        UiEvent::SessionLoaded { checkpoint: Some(path), .. }
-                            if path == &PathBuf::from("plain-2")
-                    )
-                })
-            }),
-            "the new session waited for the running turn"
-        );
-        assert_eq!(acp.session_id().as_deref(), Some("plain-2"));
+        assert_eq!(acp.session_id(), None);
+        assert_eq!(next_session.load(Ordering::Relaxed), 3);
 
-        // A prompt on the new session runs concurrently with the first.
+        // A prompt on the new draft creates its session concurrently
+        // with the first turn.
         acp.submit("second".to_owned(), Vec::new());
         let (session_two, text_two, responder_two, cx_two) =
             tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
                 .await
                 .expect("the second session's prompt reached the agent")
                 .expect("the prompt channel stayed open");
-        assert_eq!(session_two, "plain-2");
+        assert_eq!(session_two, "plain-3");
         assert_eq!(text_two, "second");
+        assert_eq!(next_session.load(Ordering::Relaxed), 4);
 
         for (session, responder, cx) in [
-            (SessionId::new("plain-1"), responder_one, cx_one),
-            (SessionId::new("plain-2"), responder_two, cx_two),
+            (SessionId::new("plain-2"), responder_one, cx_one),
+            (SessionId::new("plain-3"), responder_two, cx_two),
         ] {
             send_update(
                 &cx,
@@ -5141,6 +5434,7 @@ mod tests {
             UiEvent::EnvironmentConnecting(_) => "EnvironmentConnecting",
             UiEvent::EnvironmentChanged { .. } => "EnvironmentChanged",
             UiEvent::EnvironmentFailed { .. } => "EnvironmentFailed",
+            UiEvent::SessionDraft { .. } => "SessionDraft",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
             UiEvent::Sessions(_) => "Sessions",
             UiEvent::SessionTitleChanged { .. } => "SessionTitleChanged",

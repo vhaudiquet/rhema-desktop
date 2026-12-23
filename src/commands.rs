@@ -297,7 +297,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
     s.palette.close();
     match action {
         Action::NewSession => {
-            s.cmds.send(crate::state::Cmd::NewSession).ok();
+            crate::open_new_session(s, None);
         }
         Action::ToggleSidebar => {
             s.sidebar_open = !s.sidebar_open;

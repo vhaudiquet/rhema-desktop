@@ -598,7 +598,6 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             if let Some(workspace) = workspace {
                 v.workspace = workspace;
             }
-            let fresh_session = v.saved_ms == 0 && rows.is_empty();
             v.rows = rows;
             v.activity = state::LiveActivity::default();
             v.live = None;
@@ -611,7 +610,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             v.last_usage = usage;
             v.checkpoint = checkpoint;
             v.thinking = thinking;
-            if fresh_session {
+            if v.saved_ms == 0 {
                 v.saved_ms = now_ms();
             }
             if let Some(model) = model
@@ -750,6 +749,43 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.notices.clear();
             s.mcp = McpUi::default();
             s.catalog = CatalogState::Idle;
+        }
+        UiEvent::SessionDraft { workspace } => {
+            if s.active_session.is_none() {
+                // Already showing a draft: keep any locally queued prompt
+                // while the backend confirms the same draft.
+                s.cfg.workspace = workspace.clone();
+                s.active.workspace = workspace;
+                s.loading_session = false;
+                if s.multi_session {
+                    s.sync_session_rows();
+                }
+                return;
+            }
+            let thinking = s.active.thinking;
+            let backend = s.backend.clone().or_else(|| s.active.backend.clone());
+            if let Some(old_id) = s.active_session.take() {
+                let mut old = std::mem::take(&mut s.active);
+                if old.workspace.as_os_str().is_empty() {
+                    old.workspace = s.cfg.workspace.clone();
+                }
+                let has_content =
+                    old.write_ms > 0 || old.rows.iter().any(|row| matches!(row, Row::User { .. }));
+                if has_content || old.running || old.live.is_some() || !old.queued.is_empty() {
+                    s.open_sessions.insert(old_id, old);
+                }
+            }
+            s.cfg.workspace = workspace.clone();
+            s.active = SessionView {
+                workspace,
+                thinking,
+                backend,
+                ..SessionView::default()
+            };
+            s.loading_session = false;
+            if s.multi_session {
+                s.sync_session_rows();
+            }
         }
         UiEvent::EnvironmentFailed { target, error } => {
             s.environment_connecting = false;
@@ -1291,13 +1327,20 @@ mod tests {
             );
         }
         let rows = state.sidebar_sessions();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, std::path::PathBuf::from("old"));
+        assert!(!rows[0].active);
+        assert_eq!(rows[0].title, "first line");
+
+        // A fresh conversation appears once its first prompt gives it content.
+        record_submission(&mut state, "hello".into(), Vec::new(), false);
+        let rows = state.sidebar_sessions();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].path, std::path::PathBuf::from("new"));
         assert!(rows[0].active);
-        assert_eq!(rows[0].title, "New session");
+        assert_eq!(rows[0].title, "hello");
         assert_eq!(rows[1].path, std::path::PathBuf::from("old"));
         assert!(!rows[1].active);
-        assert_eq!(rows[1].title, "first line");
     }
 
     #[test]
@@ -1599,6 +1642,45 @@ mod tests {
     }
 
     #[test]
+    fn a_draft_keeps_prompted_open_sessions_and_clears_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "old".into(),
+                event: Box::new(UiEvent::SessionLoaded {
+                    rows: vec![Row::User {
+                        text: "started".into(),
+                        images: Vec::new(),
+                    }],
+                    checkpoint: None,
+                    cost: 0.0,
+                    usage: None,
+                    model: None,
+                    thinking: rhema_core::request::ThinkingEffort::Medium,
+                    workspace: None,
+                }),
+            },
+        );
+        let draft_workspace = dir.path().join("other");
+        apply_event(
+            &mut state,
+            UiEvent::SessionDraft {
+                workspace: draft_workspace.clone(),
+            },
+        );
+        assert_eq!(state.active_session, None);
+        assert!(state.active.rows.is_empty());
+        assert_eq!(state.cfg.workspace, draft_workspace);
+        let rows = state.sidebar_sessions();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, std::path::PathBuf::from("old"));
+        assert!(!rows[0].active);
+        assert_eq!(rows[0].title, "started");
+    }
+
+    #[test]
     fn an_unsaved_open_session_keeps_a_stable_date() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
@@ -1607,7 +1689,10 @@ mod tests {
             UiEvent::SessionEvent {
                 session: "new".into(),
                 event: Box::new(UiEvent::SessionLoaded {
-                    rows: Vec::new(),
+                    rows: vec![Row::User {
+                        text: "first prompt".into(),
+                        images: Vec::new(),
+                    }],
                     checkpoint: None,
                     cost: 0.0,
                     usage: None,
