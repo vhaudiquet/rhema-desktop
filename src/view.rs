@@ -331,6 +331,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
     if s.sidebar_open {
         sidebar_controls = sidebar_controls
             .w(SIDEBAR_W)
+            .child(sidebar_active_button(s, t))
             .child(spacer())
             .child(title_button(
                 s,
@@ -402,6 +403,30 @@ fn title_button(
         .child(icon(glyph, 16.0).color(t.text2))
 }
 
+fn sidebar_active_button(s: &App, t: &Theme) -> El {
+    let active = s.sidebar_active_only;
+    el().key("tb-active-sessions")
+        .role("button")
+        .label(if active {
+            "Show all sessions"
+        } else {
+            "Show active sessions"
+        })
+        .checked(active)
+        .size(24.0, 24.0)
+        .center()
+        .radius(radius::SM)
+        .fill(if active {
+            t.elevated
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.elevated)
+        .press(t.border)
+        .on_press(|s: &mut App| s.sidebar_active_only = !s.sidebar_active_only)
+        .child(icon(&icons::EYE, 15.0).color(if active { t.accent_text } else { t.text2 }))
+}
+
 // --- Sidebar -------------------------------------------------------------
 
 fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
@@ -416,61 +441,85 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .min_h(0.0)
         .px(space::S2)
         .pb(space::S2);
-    for (group_index, group) in workspace_groups(&sessions).iter().enumerate() {
-        let workspace = group.workspace.as_deref();
-        let active_workspace = group.sessions.iter().any(|&index| sessions[index].active)
-            || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
-        let key = workspace_key(workspace);
-        let collapsed = s.workspace_collapsed(&key);
-        let show_older = s.older_sessions_shown(&key);
-        let mut hidden = 0;
-        let mut rows = Vec::new();
-        for &index in &group.sessions {
-            let row_key = sessions[index].path.to_string_lossy();
-            let visible = in_window[index] || s.is_session_open(&row_key);
-            if visible {
-                rows.push(session_row(s, t, k, &sessions, index));
-            } else {
-                hidden += 1;
-                if show_older {
-                    rows.push(session_row(s, t, k, &sessions, index));
+    if s.sidebar_active_only {
+        let active = active_session_indices(
+            &sessions,
+            |key| s.is_session_open(key),
+            |session, key| s.session_busy(key) || (session.active && s.turn_pending()),
+        );
+        if active.is_empty() {
+            list = list.child(
+                text("No active sessions")
+                    .font(type_::LABEL)
+                    .color(t.text3)
+                    .px(space::S2)
+                    .pt(space::S2),
+            );
+        } else {
+            let mut rows = col().key("active-sessions").w_full().gap(space::S1);
+            for index in active {
+                rows = rows.child(session_row(s, t, k, &sessions, index, true));
+            }
+            list = list.child(rows);
+        }
+    } else {
+        for (group_index, group) in workspace_groups(&sessions).iter().enumerate() {
+            let workspace = group.workspace.as_deref();
+            let active_workspace = group.sessions.iter().any(|&index| sessions[index].active)
+                || workspace.is_some_and(|workspace| workspace == s.cfg.workspace.as_path());
+            let key = workspace_key(workspace);
+            let collapsed = s.workspace_collapsed(&key);
+            let show_older = s.older_sessions_shown(&key);
+            let mut hidden = 0;
+            let mut rows = Vec::new();
+            for &index in &group.sessions {
+                let row_key = sessions[index].path.to_string_lossy();
+                let visible = in_window[index] || s.is_session_open(&row_key);
+                if visible {
+                    rows.push(session_row(s, t, k, &sessions, index, false));
+                } else {
+                    hidden += 1;
+                    if show_older {
+                        rows.push(session_row(s, t, k, &sessions, index, false));
+                    }
                 }
             }
-        }
-        let mut block = col()
-            .key(format!("workspace-group-{group_index}"))
-            .w_full()
-            .gap(space::S1)
-            .child(workspace_header(
-                t,
-                group_index,
-                &key,
-                &workspace_label(workspace, s.workspace_home.as_deref()),
-                active_workspace,
-                collapsed,
-            ));
-        if !collapsed {
-            for row in rows {
-                block = block.child(row);
+            let mut block = col()
+                .key(format!("workspace-group-{group_index}"))
+                .w_full()
+                .gap(space::S1)
+                .child(workspace_header(
+                    t,
+                    group_index,
+                    &key,
+                    &workspace_label(workspace, s.workspace_home.as_deref()),
+                    active_workspace,
+                    collapsed,
+                ));
+            if !collapsed {
+                for row in rows {
+                    block = block.child(row);
+                }
+                if hidden > 0 {
+                    block =
+                        block.child(older_sessions_row(t, group_index, &key, hidden, show_older));
+                }
             }
-            if hidden > 0 {
-                block = block.child(older_sessions_row(t, group_index, &key, hidden, show_older));
-            }
+            list = list.child(block);
         }
-        list = list.child(block);
-    }
-    if sessions.is_empty() {
-        list = list.child(
-            text(if s.loading_session {
-                "Loading…"
-            } else {
-                "No saved sessions yet"
-            })
-            .font(type_::LABEL)
-            .color(t.text3)
-            .px(space::S2)
-            .pt(space::S2),
-        );
+        if sessions.is_empty() {
+            list = list.child(
+                text(if s.loading_session {
+                    "Loading…"
+                } else {
+                    "No saved sessions yet"
+                })
+                .font(type_::LABEL)
+                .color(t.text3)
+                .px(space::S2)
+                .pt(space::S2),
+            );
+        }
     }
 
     col()
@@ -489,6 +538,30 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
 struct WorkspaceGroup {
     workspace: Option<std::path::PathBuf>,
     sessions: Vec<usize>,
+}
+
+/// The open sessions as one flat list, running sessions first. Each
+/// project keeps its own order from the sidebar list.
+fn active_session_indices(
+    sessions: &[crate::state::SessionRow],
+    mut is_open: impl FnMut(&str) -> bool,
+    mut is_running: impl FnMut(&crate::state::SessionRow, &str) -> bool,
+) -> Vec<usize> {
+    let mut running = Vec::new();
+    let mut idle = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        let key = session.path.to_string_lossy();
+        let running_now = is_running(session, &key);
+        if session.active || is_open(&key) || running_now {
+            if running_now {
+                running.push(index);
+            } else {
+                idle.push(index);
+            }
+        }
+    }
+    running.extend(idle);
+    running
 }
 
 fn workspace_groups(sessions: &[crate::state::SessionRow]) -> Vec<WorkspaceGroup> {
@@ -987,6 +1060,7 @@ fn session_row(
     k: &rune_kit::Kit,
     sessions: &[crate::state::SessionRow],
     index: usize,
+    show_workspace: bool,
 ) -> El {
     let session = &sessions[index];
     let path = session.path.clone();
@@ -1044,13 +1118,14 @@ fn session_row(
                 },
             );
     }
-    let mut row = if editing {
+    let mut content = col().grow(1.0).min_w(0.0).gap(2.0);
+    content = if editing {
         let edit = &s
             .renaming_session
             .as_ref()
             .expect("the rename field is open")
             .edit;
-        row.child(
+        content.child(
             TextInput::new(edit)
                 .label("Session name")
                 .plain()
@@ -1071,36 +1146,51 @@ fn session_row(
                     }
                 })
                 .build(k)
-                .grow(1.0)
+                .w_full()
                 .min_w(0.0),
         )
     } else {
-        row.child(
+        content.child(
             text(title)
                 .font(type_::LABEL)
                 .truncate()
-                .grow(1.0)
+                .w_full()
                 .min_w(0.0)
                 .color(if active { t.accent_text } else { t.text }),
         )
     };
-    row = row.child(
-        if running {
-            text("Running").color(t.running)
-        } else if let Some(outcome) = outcome {
-            let (label, color) = match outcome {
-                crate::state::TurnOutcome::Done => ("Done", t.ok),
-                crate::state::TurnOutcome::Failed => ("Failed", t.error),
-                crate::state::TurnOutcome::Interrupted => ("Interrupted", t.warn),
-            };
-            text(label).color(color)
-        } else if drafted {
-            text("Drafted").color(t.info)
-        } else {
-            text(metadata).color(t.text3)
-        }
-        .font(type_::MONO_CAPTION.mono()),
+    let (status, status_color) = if running {
+        ("Running".to_owned(), t.running)
+    } else if let Some(outcome) = outcome {
+        let (label, color) = match outcome {
+            crate::state::TurnOutcome::Done => ("Done", t.ok),
+            crate::state::TurnOutcome::Failed => ("Failed", t.error),
+            crate::state::TurnOutcome::Interrupted => ("Interrupted", t.warn),
+        };
+        (label.to_owned(), color)
+    } else if drafted {
+        ("Drafted".to_owned(), t.info)
+    } else {
+        (metadata, t.text3)
+    };
+    let status_line = if show_workspace {
+        let project = workspace_label(session.workspace.as_deref(), s.workspace_home.as_deref());
+        format!("{project} · {status}")
+    } else {
+        status.clone()
+    };
+    let status_start = status_line.len() - status.len();
+    content = content.child(
+        text(status_line)
+            .font(type_::MONO_CAPTION.mono())
+            .color(t.text3)
+            .truncate()
+            .w_full()
+            .spans(
+                [rune::Span::new(status_start, status_start + status.len()).color(status_color)],
+            ),
     );
+    row = row.child(content);
     row
 }
 
@@ -2836,6 +2926,29 @@ mod tests {
         assert_eq!(groups[1].sessions, vec![1]);
         assert_eq!(groups[2].workspace, None);
         assert_eq!(groups[2].sessions, vec![3]);
+    }
+
+    #[test]
+    fn active_sessions_flatten_running_first() {
+        let session = |id: &str, active: bool| crate::state::SessionRow {
+            path: std::path::PathBuf::from(id),
+            title: id.to_owned(),
+            saved_ms: 0,
+            active,
+            workspace: Some(std::path::PathBuf::from(format!("/home/u/prjs/{id}"))),
+        };
+        let sessions = vec![
+            session("idle-open", false),
+            session("running", false),
+            session("saved-closed", false),
+            session("shown", true),
+        ];
+        let active = active_session_indices(
+            &sessions,
+            |key| matches!(key, "idle-open" | "running"),
+            |_, key| key == "running",
+        );
+        assert_eq!(active, vec![1, 0, 3]);
     }
 
     #[test]

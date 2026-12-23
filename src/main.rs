@@ -666,6 +666,7 @@ fn initial_state(
         waker,
         test_prompt,
         sidebar_open,
+        sidebar_active_only: false,
         appearance,
         composer: rune::TextEdit::default(),
         settings_open: false,

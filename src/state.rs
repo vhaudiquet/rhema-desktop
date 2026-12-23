@@ -627,6 +627,8 @@ pub struct App {
     pub cmds: Sender<Cmd>,
     pub waker: Waker,
     pub sidebar_open: bool,
+    /// Whether the sidebar lists only open sessions as one flat list.
+    pub sidebar_active_only: bool,
     pub appearance: Appearance,
     pub composer: TextEdit,
     pub settings_open: bool,
