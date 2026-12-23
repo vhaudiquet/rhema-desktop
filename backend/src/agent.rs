@@ -846,6 +846,7 @@ impl Worker {
         &mut self,
         handle: &tokio::runtime::Handle,
         target: Option<String>,
+        resume_on_start: Option<String>,
     ) -> std::result::Result<AcpCandidate, anyhow::Error> {
         let environment = self.target_environment(&target)?;
         // Candidate events use the next generation, but a failed handshake
@@ -875,7 +876,7 @@ impl Worker {
                     self.waker.clone(),
                     generation,
                     Some(self.cfg.profile_name.clone()),
-                    self.resume_on_start.take(),
+                    resume_on_start,
                 )?;
                 (
                     Connection::Acp(connection),
@@ -975,7 +976,8 @@ impl Worker {
         handle: &tokio::runtime::Handle,
     ) -> std::result::Result<(), anyhow::Error> {
         let target = self.prefs.active_environment.clone();
-        let candidate = self.start_candidate(handle, target)?;
+        let resume = self.resume_on_start.take();
+        let candidate = self.start_candidate(handle, target, resume)?;
         self.publish_candidate(candidate, true, false, handle);
         Ok(())
     }
@@ -1001,7 +1003,7 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        match self.start_candidate(handle, target.clone()) {
+        match self.start_candidate(handle, target.clone(), None) {
             Ok(candidate) => {
                 // The old connection remained live during the candidate
                 // handshake. Capture its latest id once more before replacing it.
@@ -1455,7 +1457,7 @@ impl Worker {
             return;
         }
         self.flush_environment_metadata();
-        match self.start_candidate(rt.handle(), None) {
+        match self.start_candidate(rt.handle(), None, None) {
             Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
             Err(err) => {
                 if let Some(old) = self.acp.take() {
@@ -1550,7 +1552,10 @@ impl Worker {
             self.queued.clear();
             self.generation = 0;
             let _ = self.events.send(UiEvent::BackendGeneration(0));
-            match self.resolve_backend() {
+            // A provider edit rebuilds the backend, not the conversation.
+            // A profile switch retired the agent first, so it starts fresh.
+            let session = self.agent.as_ref().map(|agent| agent.session().clone());
+            match self.resolve_backend_with(session) {
                 Ok(info) => {
                     let _ = self.events.send(UiEvent::BackendReady(info));
                 }
@@ -1582,7 +1587,18 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        match self.start_candidate(rt.handle(), None) {
+        let resume = self.acp.as_ref().and_then(Connection::session_id);
+        let candidate = match self.start_candidate(rt.handle(), None, resume.clone()) {
+            Ok(candidate) => Ok(candidate),
+            Err(err) if resume.is_some() => {
+                // A conversation with no saved turns cannot be resumed yet.
+                // Retry fresh so a provider change still takes effect there.
+                self.start_candidate(rt.handle(), None, None)
+                    .map_err(|_| err)
+            }
+            Err(err) => Err(err),
+        };
+        match candidate {
             Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
             Err(err) => {
                 let _ = self.events.send(UiEvent::Notice(
@@ -1834,8 +1850,12 @@ impl Worker {
     /// Resolves the profile's provider into a built backend and
     /// rebuilds the agent over it, a fresh conversation.
     fn resolve_backend(&mut self) -> Result<BackendInfo> {
+        self.resolve_backend_with(None)
+    }
+
+    fn resolve_backend_with(&mut self, session: Option<Session>) -> Result<BackendInfo> {
         let info = self.resolve_provider()?;
-        self.build_agent(None)?;
+        self.build_agent(session)?;
         self.allocate_checkpoint();
         Ok(info)
     }
@@ -2723,6 +2743,65 @@ mod tests {
             let saved = config::load_prefs(&worker.cfg.home);
             assert_eq!(saved.active_environment.as_deref(), Some("box"));
             assert_eq!(saved.environments[0].icon, "pc-case");
+        }
+
+        #[test]
+        fn a_local_provider_rebuild_keeps_the_embedded_conversation() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut worker, events) = worker(dir.path(), None, LocalBackend::Embedded);
+            let mut profile = rhema_config::Profile::default();
+            profile.instances.insert(
+                "Local".to_owned(),
+                rhema_config::ProviderInstance {
+                    provider: "llama-cpp".to_owned(),
+                    api_key: None,
+                    secret_ref: None,
+                    base_url: Some("http://127.0.0.1:9".to_owned()),
+                    api: None,
+                    upstream: None,
+                },
+            );
+            profile.provider = Some("llama-cpp".to_owned());
+            profile.instance = Some("Local".to_owned());
+            profile.model = Some("test-model".to_owned());
+            worker.cfg.profile_name = "personal".to_owned();
+            worker
+                .cfg
+                .doc
+                .settings
+                .profiles
+                .insert("personal".to_owned(), profile);
+
+            let session = Session {
+                history: vec![rhema_core::message::Message::text(
+                    rhema_core::message::Role::User,
+                    "keep this turn",
+                )],
+                ..Session::default()
+            };
+            let info = worker
+                .resolve_backend_with(Some(session))
+                .expect("the local provider resolves");
+            assert!(info.model.is_some());
+            let checkpoint = worker.checkpoint.clone();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            worker.rebuild_local(&rt);
+            let rebuilt = worker.agent.as_ref().expect("the agent rebuilt");
+            assert_eq!(
+                rebuilt.session().history.len(),
+                1,
+                "the provider rebuild keeps the conversation"
+            );
+            assert_eq!(worker.checkpoint, checkpoint);
+            let events: Vec<UiEvent> = events.try_iter().collect();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::BackendReady(_)))
+            );
         }
 
         #[test]
