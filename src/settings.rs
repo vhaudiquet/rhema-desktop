@@ -906,22 +906,23 @@ fn provider_form(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -
             .w_full(),
         );
     }
-    if takes_base_url {
+    let url_field = if takes_base_url {
+        Some(("Base URL (optional)", "https://…"))
+    } else if entry.kind == "llama-cpp" {
+        Some(("Server URL (optional)", "http://localhost:8080"))
+    } else {
+        None
+    };
+    if let Some((label, placeholder)) = url_field {
         form = form.child(
-            field(
-                "Base URL (optional)",
-                &add.base_url,
-                "https://…",
-                t,
-                |s| {
-                    &mut s
-                        .settings
-                        .add
-                        .as_mut()
-                        .expect("the provider form is open")
-                        .base_url
-                },
-            )
+            field(label, &add.base_url, placeholder, t, |s| {
+                &mut s
+                    .settings
+                    .add
+                    .as_mut()
+                    .expect("the provider form is open")
+                    .base_url
+            })
             .w_full(),
         );
     }

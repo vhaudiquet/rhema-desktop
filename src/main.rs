@@ -561,7 +561,10 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Providers;
             let mut add = crate::state::AddProvider::open();
             add.picking = false;
-            add.kind = 5; // Anthropic, the first api-key entry.
+            add.kind = crate::state::PROVIDER_CATALOG
+                .iter()
+                .position(|entry| entry.kind == "anthropic")
+                .expect("the catalog lists Anthropic");
             s.settings.add = Some(add);
         }),
     ];

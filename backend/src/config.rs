@@ -652,6 +652,22 @@ fn drafts_file(home: &Home) -> PathBuf {
     home.config.join("desktop-drafts.json")
 }
 
+/// The stored base URL an add-form instance carries, else the profile's
+/// own route resolution. Anthropic accepts a route override through the
+/// add form; the config crate's `instance_url` only resolves OpenAI,
+/// Z.ai, OpenCode, and llama.cpp.
+pub fn instance_base_url(profile: &Profile, instance: &ProviderInstance) -> Option<String> {
+    if instance.provider == "anthropic" {
+        return instance
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned);
+    }
+    profile.instance_url(instance)
+}
+
 /// Allocates the next session checkpoint path for a workspace, the
 /// store's own id scheme. The embedded agent checkpoints locally; the
 /// ACP agent names its own sessions.
@@ -674,6 +690,22 @@ mod prefs_tests {
             host: "dev@example.com".to_owned(),
             ..crate::remote::RemoteEnvironment::empty()
         }
+    }
+
+    #[test]
+    fn anthropic_instances_keep_their_base_url() {
+        let profile = Profile::default();
+        let mut instance = ProviderInstance {
+            provider: "anthropic".to_owned(),
+            base_url: Some("https://proxy.example/anthropic".to_owned()),
+            ..ProviderInstance::default()
+        };
+        assert_eq!(
+            instance_base_url(&profile, &instance).as_deref(),
+            Some("https://proxy.example/anthropic")
+        );
+        instance.base_url = Some("   ".to_owned());
+        assert_eq!(instance_base_url(&profile, &instance), None);
     }
 
     #[test]

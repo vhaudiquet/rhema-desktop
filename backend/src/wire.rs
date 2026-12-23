@@ -43,6 +43,7 @@ use rhema_decision::{DecisionError, DecisionProvider, DecisionRequest, Question}
 use rhema_host_agent::{HostAgentConfig, Steering, SubagentProviders};
 use rhema_provider_registry as registry;
 
+use crate::config;
 use crate::state::wake;
 
 /// The desktop's harness stamp in the prompt's environment section,
@@ -359,7 +360,7 @@ fn backend_for(
         let llama_url = profile.llama_cpp_url();
         let (base_url, api, upstream) = match profile.instance_for_provider(namespace) {
             Some((_, instance)) => (
-                profile.instance_url(instance),
+                config::instance_base_url(&profile, instance),
                 instance.api.as_ref().map(|api| api.as_str()),
                 instance
                     .upstream

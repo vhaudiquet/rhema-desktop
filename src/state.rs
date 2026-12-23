@@ -372,15 +372,8 @@ pub fn provider_uses_login(kind: &str) -> bool {
     matches!(kind, "chatgpt" | "copilot")
 }
 
-/// Kinds whose instance can point at a custom route.
-pub const KIND_TAKES_BASE_URL: &[&str] = &[
-    "openai",
-    "zai",
-    "mistral",
-    "mistral-vibe",
-    "subq",
-    "llama-cpp",
-];
+/// Kinds whose instance can point at a custom base route.
+pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "anthropic"];
 
 /// The add dialog's catalog, one entry per kind and access route the
 /// registry serves, in the order the dialog lists them: subscriptions,
@@ -1113,6 +1106,11 @@ mod settings_section_tests {
                 .any(|entry| entry.access == ProviderAccess::Subscription)
         );
         assert!(rows.iter().any(|entry| entry.access == ProviderAccess::Api));
+    }
+
+    #[test]
+    fn only_openai_and_anthropic_ask_for_a_base_url() {
+        assert_eq!(KIND_TAKES_BASE_URL, &["openai", "anthropic"]);
     }
 
     #[test]

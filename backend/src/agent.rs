@@ -1786,7 +1786,7 @@ impl Worker {
             .map(|(_, instance)| instance);
         let (base_url, api, upstream) = match active_instance {
             Some(instance) => (
-                profile.instance_url(instance),
+                config::instance_base_url(&profile, instance),
                 instance.api.as_ref().map(|api| api.as_str()),
                 instance
                     .upstream
