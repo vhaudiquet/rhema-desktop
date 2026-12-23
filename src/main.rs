@@ -136,6 +136,15 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Appearance;
             s.settings.font_picker = true;
         }),
+        ("settings-about", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::About;
+        }),
+        ("settings-light", |s: &mut App| {
+            s.appearance = palette::Appearance::Light;
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Appearance;
+        }),
         ("resume", resume_scene),
         ("session-workspaces", session_workspaces_scene),
         ("workspace-picker", |s: &mut App| {

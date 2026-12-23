@@ -77,7 +77,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 /// One decoded copy of the rhema mark, shared by every frame.
-fn logo() -> rune::Pixels {
+pub(crate) fn logo() -> rune::Pixels {
     static LOGO: std::sync::OnceLock<rune::Pixels> = std::sync::OnceLock::new();
     LOGO.get_or_init(|| {
         let bytes = include_bytes!("../assets/logo.png");
@@ -2251,6 +2251,7 @@ fn status_bar(s: &App, t: &Theme) -> El {
                 .key("status-sidebar")
                 .w(SIDEBAR_W)
                 .h_full()
+                .px(space::S3)
                 .center_y()
                 .border_sides([0.0, HAIR, 0.0, 0.0], t.border)
                 .child(status_profile(s, t)),

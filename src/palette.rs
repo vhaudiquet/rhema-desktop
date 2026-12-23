@@ -45,12 +45,19 @@ pub struct Theme {
     pub error: Color,
     /// Queued, idle, neutral notice.
     pub info: Color,
+    /// Selected row or rail fill: accent mixed into the surface.
+    pub selection: Color,
+    /// Hover over a selected row.
+    pub selection_hover: Color,
+    /// Hover over an unselected row inside a grouped surface.
+    pub row_hover: Color,
     /// Whether this is the dark appearance.
     pub dark: bool,
 }
 
 /// The dark Jadeite appearance.
 pub fn dark() -> Theme {
+    let accent = Color::srgb_u8(0x35, 0xA8, 0x82);
     Theme {
         ground: Color::srgb_u8(0x0F, 0x14, 0x13),
         surface: Color::srgb_u8(0x17, 0x1D, 0x1B),
@@ -62,7 +69,7 @@ pub fn dark() -> Theme {
         text: Color::srgb_u8(0xEE, 0xF3, 0xF1),
         text2: Color::srgb_u8(0xB9, 0xC6, 0xC1),
         text3: Color::srgb_u8(0x87, 0x94, 0x8F),
-        accent: Color::srgb_u8(0x35, 0xA8, 0x82),
+        accent,
         accent_text: Color::srgb_u8(0x64, 0xC9, 0xA3),
         on_accent: Color::srgb_u8(0x07, 0x11, 0x0D),
         running: Color::srgb_u8(0x64, 0xC9, 0xA3),
@@ -70,12 +77,16 @@ pub fn dark() -> Theme {
         warn: Color::srgb_u8(0xD9, 0xA6, 0x43),
         error: Color::srgb_u8(0xE4, 0x68, 0x7A),
         info: Color::srgb_u8(0x8F, 0xA6, 0xB8),
+        selection: accent.alpha(0.14),
+        selection_hover: accent.alpha(0.20),
+        row_hover: Color::srgb_u8(0x26, 0x2F, 0x2C),
         dark: true,
     }
 }
 
 /// The light Jadeite appearance.
 pub fn light() -> Theme {
+    let accent = Color::srgb_u8(0x14, 0x6B, 0x4E);
     Theme {
         ground: Color::srgb_u8(0xF8, 0xFA, 0xF9),
         surface: Color::srgb_u8(0xFF, 0xFF, 0xFF),
@@ -87,7 +98,7 @@ pub fn light() -> Theme {
         text: Color::srgb_u8(0x10, 0x18, 0x15),
         text2: Color::srgb_u8(0x43, 0x53, 0x4E),
         text3: Color::srgb_u8(0x5F, 0x6D, 0x68),
-        accent: Color::srgb_u8(0x14, 0x6B, 0x4E),
+        accent,
         accent_text: Color::srgb_u8(0x14, 0x6B, 0x4E),
         on_accent: Color::srgb_u8(0xFF, 0xFF, 0xFF),
         running: Color::srgb_u8(0x14, 0x6B, 0x4E),
@@ -95,6 +106,9 @@ pub fn light() -> Theme {
         warn: Color::srgb_u8(0x8A, 0x5D, 0x12),
         error: Color::srgb_u8(0xB3, 0x35, 0x4A),
         info: Color::srgb_u8(0x4A, 0x60, 0x70),
+        selection: accent.alpha(0.14),
+        selection_hover: accent.alpha(0.20),
+        row_hover: Color::srgb_u8(0xF1, 0xF6, 0xF4),
         dark: false,
     }
 }

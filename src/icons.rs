@@ -62,6 +62,8 @@ lucide!(CHEVRON_RIGHT, "chevron-right");
 lucide!(CHEVRON_DOWN, "chevron-down");
 
 lucide!(BOT, "bot");
+lucide!(USER, "user");
+lucide!(INFO, "info");
 lucide!(PLANE, "plane");
 lucide!(CPU, "cpu");
 

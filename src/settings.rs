@@ -1,17 +1,24 @@
 //! The settings sheet: a window in the window, the TUI's settings
-//! screen carried to a floating panel with its own sidebar. Sections:
-//! Environments, Providers, Models, MCP, Appearance, About.
+//! screen carried to a floating panel with its own sidebar. Groups and
+//! order follow rhema-code, with Environment on top for this app's
+//! SSH targets: Environment (Environments), Session (Providers, Models,
+//! Profiles), Capabilities (MCP), Interface (Appearance), and System
+//! (About).
 
 use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit, NumberField, TextField, TextInput};
+use rune_kit::{
+    Button, ButtonMetrics, ButtonVariant, Dialog, Divider, FieldMetrics, IconButton,
+    IconButtonMetrics, IconButtonVariant, Kit, NumberField, SegmentedControl, SegmentedMetrics,
+    TextField, TextInput,
+};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
 use crate::state::{
     App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, ProviderEntry, ProviderLogin,
-    SettingsSection, provider_uses_login,
+    SettingsGroup, SettingsSection, provider_uses_login,
 };
 
 /// Builds the settings dialog into `layer`.
@@ -20,6 +27,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     if !s.settings_open {
         return;
     }
+    let k = &settings_kit(k);
     let body = row()
         .key("settings-body")
         .w_full()
@@ -27,7 +35,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .gap(0.0)
         .child(rail(s, t))
         .child(pane(s, t, k));
-    Dialog::new("settings", "Settings")
+    Dialog::new("settings", settings_title(s))
         .open(true)
         .movable(s.settings.pos, |s: &mut App, at| {
             s.settings.pos = at;
@@ -51,20 +59,92 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
     mcp_dialog(s, t, k, layer);
 }
 
+/// The title in the window chrome: the active section, or the page
+/// inside Appearance while the font picker is open.
+fn settings_title(s: &App) -> &'static str {
+    if s.settings.section == SettingsSection::Appearance && s.settings.font_picker {
+        "Message font"
+    } else {
+        s.settings.section.label()
+    }
+}
+
+/// A settings-local kit with 32 point push and icon buttons. The rest
+/// of the window keeps its 24 point controls.
+fn settings_kit(k: &Kit) -> Kit {
+    let mut k = k.clone();
+    let mut buttons = k.metrics.button.unwrap_or_else(|| ButtonMetrics::kit(&k));
+    buttons.regular.height = 32.0;
+    buttons.large.height = 32.0;
+    k.metrics.button = Some(buttons);
+    let mut icon_buttons = k
+        .metrics
+        .icon_button
+        .unwrap_or_else(|| IconButtonMetrics::kit(&k));
+    icon_buttons.regular.size = 32.0;
+    icon_buttons.large.size = 32.0;
+    k.metrics.icon_button = Some(icon_buttons);
+    let mut segmented = k
+        .metrics
+        .segmented
+        .unwrap_or_else(|| SegmentedMetrics::kit(&k));
+    segmented.height = 32.0;
+    k.metrics.segmented = Some(segmented);
+    let mut fields = k.metrics.field.unwrap_or_else(|| FieldMetrics::kit(&k));
+    fields.height = 32.0;
+    k.metrics.field = Some(fields);
+    k
+}
+
+const ROW_TITLE: TextStyle = TextStyle::new(14.0, 600.0);
+const ROW_DETAIL: TextStyle = TextStyle::new(12.0, 400.0);
+const CARD_TITLE: TextStyle = TextStyle::new(16.0, 600.0);
+
 /// The sheet's section rail, the TUI settings page's sidebar.
 fn rail(s: &App, t: &Theme) -> El {
+    let mut groups: Vec<(SettingsGroup, Vec<SettingsSection>)> = Vec::new();
+    for section in SettingsSection::ALL {
+        match groups.last_mut() {
+            Some((last, sections)) if *last == section.group() => sections.push(*section),
+            _ => groups.push((section.group(), vec![*section])),
+        }
+    }
     let mut rail = col()
         .key("settings-rail")
-        .w(190.0)
+        .w(160.0)
         .h_full()
         .py(space::S3)
         .px(space::S2)
-        .gap(2.0)
-        .fill(t.surface);
-    for section in SettingsSection::ALL {
-        rail = rail.child(rail_row(s, t, *section));
+        .gap(space::S6)
+        .fill(Color::TRANSPARENT)
+        .border_sides([0.0, 1.0, 0.0, 0.0], t.border_strong)
+        .scroll(rune::ScrollSpec::default());
+    for (heading, sections) in groups {
+        let mut group = col().w_full().gap(4.0).child(
+            text(heading.label())
+                .font(type_::SECTION)
+                .color(t.text3)
+                .px(space::S2)
+                .pb(space::S1),
+        );
+        for section in sections {
+            group = group.child(rail_row(s, t, section));
+        }
+        rail = rail.child(group);
     }
     rail
+}
+
+fn section_icon(section: SettingsSection) -> &'static rune::Icon {
+    match section {
+        SettingsSection::Environments => &icons::SERVER,
+        SettingsSection::Profiles => &icons::USER,
+        SettingsSection::Providers => &icons::CLOUD,
+        SettingsSection::Models => &icons::CPU,
+        SettingsSection::Mcp => &icons::SQUARE_TERMINAL,
+        SettingsSection::Appearance => &icons::SUN,
+        SettingsSection::About => &icons::INFO,
+    }
 }
 
 pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
@@ -110,21 +190,33 @@ pub(crate) fn open_section(s: &mut App, section: SettingsSection) {
 fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
     let active = s.settings.section == section;
     let key = format!("rail-{section:?}");
-    el().key(key)
+    row()
+        .key(key)
         .role("button")
         .label(section.label())
         .w_full()
-        .h(30.0)
+        .h(36.0)
         .px(space::S2)
+        .gap(space::S2)
         .center_y()
         .radius(radius::SM)
         .fill(if active {
-            t.elevated
+            t.selection
         } else {
             Color::TRANSPARENT
         })
         .hover(t.elevated)
         .on_press(move |s: &mut App| open_section(s, section))
+        .child(el().w(2.0).h(16.0).radius(1.0).fill(if active {
+            t.accent
+        } else {
+            Color::TRANSPARENT
+        }))
+        .child(icon(section_icon(section), 15.0).color(if active {
+            t.accent_text
+        } else {
+            t.text3
+        }))
         .child(text(section.label()).font(type_::LABEL).color(if active {
             t.accent_text
         } else {
@@ -132,7 +224,8 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
         }))
 }
 
-/// The active section's page.
+/// The active section's page. Every page keeps its hint and actions in
+/// a fixed top band and scrolls only its body.
 fn pane(s: &App, t: &Theme, k: &Kit) -> El {
     let pane = match s.settings.section {
         SettingsSection::Providers => providers_pane(s, t, k),
@@ -148,37 +241,89 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(t.ground)
-        .child(
-            col()
-                .key("pane-scroll")
-                .w_full()
-                .scroll(rune::ScrollSpec::default())
-                .grow(1.0)
-                .min_h(0.0)
-                .px(space::S3)
-                .py(space::S3)
-                .gap(space::S3)
-                .child(pane),
-        )
+        .child(pane)
 }
 
-fn page_header(title: &str, hint: &str, t: &Theme) -> El {
-    let header = col()
-        .key("page-header")
-        .w_full()
-        .gap(2.0)
-        .child(text(title.to_owned()).font(type_::TITLE).color(t.text));
+/// A page's fixed top band: the hint on the left, actions on the right.
+fn page_bar(hint: &str, actions: Vec<El>, t: &Theme) -> El {
+    let mut bar = row().key("page-bar").w_full().items_start().gap(space::S3);
     if hint.is_empty() {
-        header
+        bar = bar.child(el().grow(1.0).min_w(0.0).min_h(32.0));
     } else {
-        header.child(
-            text(hint.to_owned())
-                .font(type_::LABEL)
-                .color(t.text3)
-                .wrap(),
-        )
+        bar = bar.child(
+            row().grow(1.0).min_w(0.0).min_h(32.0).center_y().child(
+                text(hint)
+                    .font(type_::BODY)
+                    .color(t.text3)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            ),
+        );
     }
+    if !actions.is_empty() {
+        bar = bar.child(
+            row()
+                .min_h(32.0)
+                .gap(space::S2)
+                .center_y()
+                .children(actions),
+        );
+    }
+    bar
+}
+
+fn fixed_top() -> El {
+    col()
+        .w_full()
+        .px(space::S6)
+        .pt(space::S6)
+        .pb(space::S3)
+        .gap(space::S3)
+}
+
+fn scroll_body() -> El {
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(space::S6)
+        .pb(space::S6)
+        .gap(space::S6)
+        .scroll(rune::ScrollSpec::default())
+}
+
+fn empty_note(message: &str, t: &Theme) -> El {
+    text(message).font(type_::BODY).color(t.text3).wrap()
+}
+
+/// One bordered surface holding a list of rows, with hairlines between
+/// them so the rows scan as one group instead of a stack of cards.
+fn grouped(t: &Theme, rows: Vec<El>) -> El {
+    let mut inner = col().w_full();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index > 0 {
+            inner = inner.child(el().w_full().h(1.0).fill(t.border));
+        }
+        inner = inner.child(row);
+    }
+    col()
+        .w_full()
+        .radius(radius::MD)
+        .fill(t.elevated)
+        .border(1.0, t.border_strong)
+        .clip_rounded(radius::MD)
+        .child(inner)
+}
+
+/// The trailing actions of a row, held in one right-aligned slot.
+fn action_slot(children: Vec<El>) -> El {
+    row()
+        .min_w(120.0)
+        .gap(space::S2)
+        .center_y()
+        .child(el().grow(1.0).min_w(0.0))
+        .children(children)
 }
 
 // --- Profiles ------------------------------------------------------------
@@ -187,59 +332,56 @@ fn profiles_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let local = s.active_environment().is_none();
     let supported = local || s.profiles.is_some();
     let scope = environment_scope(s);
-    let hint =
-        format!("Profiles for {scope}. Each profile keeps its own provider, key, and model.");
-    let mut header = row()
-        .key("profiles-header")
-        .w_full()
-        .center_y()
-        .gap(space::S2)
-        .child(page_header("Profiles", &hint, t).grow(1.0));
+    let hint = format!("Each profile keeps its own provider, key, and model · {scope}");
+    let mut actions = Vec::new();
     if supported {
-        header = header.child(
-            el().key("add-profile")
-                .role("button")
-                .label("Add profile")
-                .size(28.0, 28.0)
-                .center()
-                .radius(radius::SM)
-                .hover(t.elevated)
+        actions.push(
+            Button::new("Add profile")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
                 .on_press(|s: &mut App| {
                     s.settings.profile_error = None;
                     s.settings.profile_add = Some(crate::state::AddProfile::open());
                 })
-                .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+                .build(k),
         );
     }
-    let mut pane = col()
-        .key("profiles-pane")
-        .w_full()
-        .gap(space::S3)
-        .child(header);
+    let mut fixed = fixed_top().child(page_bar(&hint, actions, t));
+    if let Some(error) = &s.settings.profile_error {
+        fixed = fixed.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    let mut body = scroll_body();
     if !supported {
         let message = if s.backend.is_none() {
             "Connect to this environment to load its profiles."
         } else {
             "This broker predates environment-scoped profile settings. Update the remote rhema-desktop broker to manage profiles here."
         };
-        return pane.child(text(message).font(type_::LABEL).color(t.text3).wrap());
+        body = body.child(empty_note(message, t));
+    } else {
+        let rows = s.profiles.clone().unwrap_or_default();
+        let active = s.active_profile_name().to_owned();
+        if rows.is_empty() {
+            body = body.child(empty_note(
+                "No profiles in this config. Use Add profile to create one.",
+                t,
+            ));
+        } else {
+            let list = rows
+                .iter()
+                .enumerate()
+                .map(|(index, profile)| profile_row(s, t, k, profile, index, &active))
+                .collect::<Vec<El>>();
+            body = body.child(grouped(t, list));
+        }
     }
-    if let Some(error) = &s.settings.profile_error {
-        pane = pane.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
-    }
-    let rows = s.profiles.clone().unwrap_or_default();
-    let active = s.active_profile_name().to_owned();
-    for (index, profile) in rows.iter().enumerate() {
-        pane = pane.child(profile_row(s, t, k, profile, index, &active));
-    }
-    if rows.is_empty() {
-        pane = pane.child(
-            text("No profiles in this config. Add one with the plus button.")
-                .font(type_::LABEL)
-                .color(t.text3),
-        );
-    }
-    pane
+    col()
+        .key("profiles-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
 }
 
 fn profile_provider_label(kind: &str) -> String {
@@ -278,7 +420,7 @@ fn profile_row(
     let active = profile.name == active_name;
     let switching = profile.name.clone();
     let copy = crate::view::capitalize_first(&profile.name);
-    let actions = row().gap(space::S2).center_y().child(if active {
+    let action = if active {
         text("Active").font(type_::LABEL).color(t.accent_text)
     } else {
         Button::new("Switch")
@@ -286,30 +428,28 @@ fn profile_row(
             .disabled(s.turn_pending())
             .on_press(move |s: &mut App| switch_profile(s, &switching))
             .build(k)
-    });
+    };
     row()
         .key(format!("profile-{index}"))
         .w_full()
         .padding(space::S3)
         .gap(space::S3)
         .center_y()
-        .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
+        .hover(t.row_hover)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(copy).truncate().font(type_::LABEL).color(t.text))
+                .child(text(copy).truncate().font(ROW_TITLE).color(t.text))
                 .child(
                     text(profile_detail(profile))
                         .truncate()
-                        .font(crate::view::mono_ui())
-                        .color(t.text3),
+                        .font(ROW_DETAIL)
+                        .color(t.text2),
                 ),
         )
-        .child(actions)
+        .child(action_slot(vec![action]))
 }
 
 fn switch_profile(s: &mut App, name: &str) {
@@ -438,56 +578,52 @@ fn environment_scope(s: &App) -> &str {
 fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let local = s.active_environment().is_none();
     let supported = local || s.provider_rows.is_some();
-    let scope = environment_scope(s);
-    let hint = format!("Provider instances for {scope}.");
-    let mut header = row()
-        .key("providers-header")
-        .w_full()
-        .center_y()
-        .child(page_header("Providers", &hint, t).grow(1.0));
+    let mut actions = Vec::new();
     if supported {
-        header = header.child(
-            el().key("add-provider")
-                .role("button")
-                .label("Add provider")
-                .size(28.0, 28.0)
-                .center()
-                .radius(radius::SM)
-                .hover(t.elevated)
+        actions.push(
+            Button::new("Add provider")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
                 .on_press(|s: &mut App| s.settings.add = Some(crate::state::AddProvider::open()))
-                .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+                .build(k),
         );
     }
-    let mut pane = col()
-        .key("providers-pane")
-        .w_full()
-        .gap(space::S3)
-        .child(header);
+    let fixed = fixed_top().child(page_bar("", actions, t));
+    let mut body = scroll_body();
     if !supported {
         let message = if s.backend.is_none() {
             "Connect to this environment to load its provider settings."
         } else {
             "This broker predates environment-scoped provider settings. Update the remote rhema-desktop broker to manage providers here."
         };
-        return pane.child(text(message).font(type_::LABEL).color(t.text3).wrap());
-    }
-
-    let rows = if local {
-        s.cfg.instance_rows()
+        body = body.child(empty_note(message, t));
     } else {
-        s.provider_rows.clone().unwrap_or_default()
-    };
-    for (index, instance) in rows.iter().enumerate() {
-        pane = pane.child(instance_row(s, t, k, instance, index));
+        let rows = if local {
+            s.cfg.instance_rows()
+        } else {
+            s.provider_rows.clone().unwrap_or_default()
+        };
+        if rows.is_empty() {
+            body = body.child(empty_note(
+                "No provider is connected yet. Use Add provider to connect one.",
+                t,
+            ));
+        } else {
+            let list = rows
+                .iter()
+                .enumerate()
+                .map(|(index, instance)| instance_row(s, t, k, instance, index))
+                .collect::<Vec<El>>();
+            body = body.child(grouped(t, list));
+        }
     }
-    if rows.is_empty() {
-        pane = pane.child(
-            text("No provider is connected yet. Add one with the plus button.")
-                .font(type_::LABEL)
-                .color(t.text3),
-        );
-    }
-    pane
+    col()
+        .key("providers-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
 }
 
 fn instance_row(
@@ -504,17 +640,17 @@ fn instance_row(
         .padding(space::S3)
         .gap(space::S3)
         .center_y()
-        .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .child(icon(crate::state::provider_icon(&instance.kind), 18.0).color(t.text2))
+        .hover(t.row_hover)
+        .child(icon(crate::state::provider_icon(&instance.kind), 18.0).color(t.text3))
         .child(
             col()
+                .grow(1.0)
+                .min_w(0.0)
                 .gap(2.0)
                 .child(
                     text(instance.name.clone())
                         .truncate()
-                        .font(type_::LABEL)
+                        .font(ROW_TITLE)
                         .color(t.text),
                 )
                 .child(
@@ -526,24 +662,26 @@ fn instance_row(
                     .font(crate::view::mono_ui())
                     .color(if instance.has_key { t.text3 } else { t.error }),
                 ),
-        )
-        .child(rune::el().grow(1.0).min_w(0.0));
+        );
+    let mut trailing = Vec::new();
     if let Some(allowance) = s.provider_allowances.get(&instance.name) {
         let mut badge = allowance.amount.clone();
         if !allowance.kind.is_empty() {
             badge.push(' ');
             badge.push_str(&allowance.kind);
         }
-        row = row.child(
+        trailing.push(
             text(badge)
                 .key(format!("instance-usage-{index}"))
                 .font(crate::view::mono_ui())
                 .color(t.text3),
         );
     }
-    row.child(
-        Button::new("Remove")
-            .variant(ButtonVariant::Ghost)
+    trailing.push(
+        IconButton::new(&icons::TRASH_2)
+            .variant(IconButtonVariant::GhostDanger)
+            .label(format!("Remove {}", instance.name))
+            .help("Remove provider")
             .on_press(move |s: &mut App| {
                 if s.cmds
                     .send(crate::state::Cmd::RemoveProvider(name_remove.clone()))
@@ -556,7 +694,9 @@ fn instance_row(
                 }
             })
             .build(k),
-    )
+    );
+    row = row.child(action_slot(trailing));
+    row
 }
 
 /// The add dialog, a window over the settings sheet: its catalog step
@@ -658,15 +798,11 @@ fn provider_catalog(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider
                     el().key(format!("access-{chip_index}"))
                         .role("button")
                         .label(*label)
-                        .h(24.0)
+                        .h(32.0)
                         .px(space::S2)
                         .center_y()
                         .radius(radius::SM)
-                        .fill(if selected {
-                            t.accent.alpha(0.18)
-                        } else {
-                            t.surface
-                        })
+                        .fill(if selected { t.selection } else { t.elevated })
                         .border(1.0, if selected { t.accent } else { t.border })
                         .on_press(move |s: &mut App| {
                             if let Some(add) = s.settings.add.as_mut() {
@@ -1297,44 +1433,28 @@ fn save_provider(s: &mut App) {
 // --- Environments --------------------------------------------------------
 
 fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let mut header = row()
-        .key("environments-header")
-        .w_full()
-        .center_y()
-        .gap(space::S2)
-        .child(
-            page_header(
-                "Environments",
-                "Attach over SSH. Closing the window detaches; remote turns and jobs keep running.",
-                t,
-            )
-            .grow(1.0),
-        );
+    let mut actions = Vec::new();
     if s.environment_connecting {
-        header = header.child(text("Connecting…").font(type_::LABEL).color(t.text3));
+        actions.push(text("Connecting…").font(type_::LABEL).color(t.text3));
     }
-    header = header.child(
-        el().key("add-environment")
-            .role("button")
-            .label("Add environment")
-            .size(28.0, 28.0)
-            .center()
-            .radius(radius::SM)
-            .hover(t.elevated)
+    actions.push(
+        Button::new("Add environment")
+            .variant(ButtonVariant::Outline)
+            .icon(&icons::PLUS)
             .on_press(|s: &mut App| {
                 s.settings.environment_add = Some(crate::state::AddEnvironment::default());
             })
-            .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+            .build(k),
     );
-    let mut pane = col()
-        .key("environments-pane")
-        .w_full()
-        .gap(space::S3)
-        .child(header);
+    let mut fixed = fixed_top().child(page_bar(
+        "Attach over SSH. Closing the window detaches; remote turns and jobs keep running.",
+        actions,
+        t,
+    ));
     if let Some(error) = &s.settings.environment_error {
-        pane = pane.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+        fixed = fixed.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
     }
-    pane = pane.child(environment_row(
+    let mut rows = vec![environment_row(
         s,
         t,
         k,
@@ -1343,10 +1463,10 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
         "Local rhema process".to_owned(),
         s.prefs.active_environment.is_none(),
         None,
-    ));
+    )];
     for (index, environment) in s.prefs.environments.iter().enumerate() {
         let name = environment.name.clone();
-        pane = pane.child(environment_row(
+        rows.push(environment_row(
             s,
             t,
             k,
@@ -1357,7 +1477,14 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
             Some(environment.clone()),
         ));
     }
-    pane
+    let body = scroll_body().child(grouped(t, rows));
+    col()
+        .key("environments-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1384,16 +1511,17 @@ fn environment_row(
         .color(t.text3)
     });
     let remove_name = name.clone();
-    let mut actions = row().gap(space::S2).center_y();
+    let edit_name = name.clone();
+    let mut trailing = Vec::new();
     if connected {
-        actions = actions.child(text("Connected").font(type_::LABEL).color(t.ok));
+        trailing.push(text("Connected").font(type_::LABEL).color(t.ok));
     } else if connecting {
-        actions = actions.child(text("Connecting…").font(type_::LABEL).color(t.text3));
+        trailing.push(text("Connecting…").font(type_::LABEL).color(t.text3));
     } else if selected {
-        actions = actions.child(text("Not connected").font(type_::LABEL).color(t.error));
+        trailing.push(text("Not connected").font(type_::LABEL).color(t.error));
     }
     if !connected {
-        actions = actions.child(
+        trailing.push(
             Button::new("Attach")
                 .variant(ButtonVariant::Outline)
                 .disabled(s.environment_connecting)
@@ -1402,10 +1530,11 @@ fn environment_row(
         );
     }
     if let Some(edit) = environment {
-        actions = actions.child(
-            Button::new("Edit")
-                .variant(ButtonVariant::Ghost)
-                .icon(&icons::FILE_PEN)
+        trailing.push(
+            IconButton::new(&icons::FILE_PEN)
+                .variant(IconButtonVariant::Ghost)
+                .label(format!("Edit {edit_name}"))
+                .help("Edit environment")
                 .on_press(move |s: &mut App| {
                     s.settings.environment_error = None;
                     s.settings.environment_add =
@@ -1413,9 +1542,11 @@ fn environment_row(
                 })
                 .build(k),
         );
-        actions = actions.child(
-            Button::new("Remove")
-                .variant(ButtonVariant::Ghost)
+        trailing.push(
+            IconButton::new(&icons::TRASH_2)
+                .variant(IconButtonVariant::GhostDanger)
+                .label(format!("Remove {remove_name}"))
+                .help("Remove environment")
                 .on_press(move |s: &mut App| remove_environment(s, &remove_name))
                 .build(k),
         );
@@ -1424,7 +1555,7 @@ fn environment_row(
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(name).truncate().font(type_::LABEL).color(t.text))
+        .child(text(name).truncate().font(ROW_TITLE).color(t.text))
         .child(
             text(secondary)
                 .truncate()
@@ -1448,11 +1579,9 @@ fn environment_row(
         .padding(space::S3)
         .gap(space::S3)
         .center_y()
-        .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
+        .hover(t.row_hover)
         .child(identity)
-        .child(actions)
+        .child(action_slot(trailing))
 }
 
 pub(crate) fn select_environment(s: &mut App, target: Option<String>) {
@@ -1731,48 +1860,38 @@ fn validate_environment_uniqueness(
 // --- Models --------------------------------------------------------------
 
 fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let hint = format!(
-        "Models for {}. The choice is saved for this environment.",
-        environment_scope(s)
+    let hint = format!("The model choice is saved for {}.", environment_scope(s));
+    let mut actions = Vec::new();
+    match &s.catalog {
+        CatalogState::Ready(rows) => actions.push(
+            text(format!("{} models", rows.len()))
+                .font(type_::LABEL)
+                .color(t.text3),
+        ),
+        CatalogState::Fetching => actions.push(text("Fetching…").font(type_::LABEL).color(t.text3)),
+        CatalogState::Idle | CatalogState::Failed(_) => {}
+    }
+    actions.push(
+        Button::new("Refresh catalog")
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut App| {
+                s.catalog = CatalogState::Fetching;
+                s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
+            })
+            .build(k),
     );
-    let mut pane = col()
-        .key("models-pane")
-        .w_full()
-        .gap(space::S2)
-        .child(page_header("Models", &hint, t))
-        .child(
-            row()
-                .w_full()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    Button::new("Refresh catalog")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut App| {
-                            s.catalog = CatalogState::Fetching;
-                            s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
-                        })
-                        .build(k),
-                )
-                .child(match &s.catalog {
-                    CatalogState::Idle => {
-                        text("catalog not loaded").font(type_::LABEL).color(t.text3)
-                    }
-                    CatalogState::Fetching => text("fetching…").font(type_::LABEL).color(t.text3),
-                    CatalogState::Ready(rows) => text(format!("{} models", rows.len()))
-                        .font(type_::LABEL)
-                        .color(t.text3),
-                    CatalogState::Failed(err) => {
-                        text(err.clone()).font(type_::LABEL).color(t.error).wrap()
-                    }
-                }),
-        );
+    let mut fixed = fixed_top().child(page_bar(&hint, actions, t));
+    if let CatalogState::Failed(err) = &s.catalog {
+        fixed = fixed.child(text(err.clone()).font(type_::LABEL).color(t.error).wrap());
+    }
+    let mut body = scroll_body();
     if let CatalogState::Ready(rows) = &s.catalog {
+        fixed = fixed.child(model_filter_input(s, t, k));
         // The filter narrows on instance, id, and display name; the
         // field is read fresh each frame so typing keeps up.
         let needle = s.picker.filter.text.to_lowercase();
-        pane = pane.child(model_filter_input(s, t, k));
         let mut shown = 0;
+        let mut list = Vec::new();
         for (index, model) in models_in_favorite_order(s, rows) {
             let haystack = format!(
                 "{} {} {}",
@@ -1783,23 +1902,26 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 continue;
             }
             shown += 1;
-            pane = pane.child(model_row(s, t, model, index));
+            list.push(model_row(s, t, model, index));
         }
         if shown == 0 {
-            pane = pane.child(
-                text("no model matches the filter")
-                    .font(type_::LABEL)
-                    .color(t.text3),
-            );
+            body = body.child(empty_note("No model matches the filter.", t));
+        } else {
+            body = body.child(grouped(t, list));
         }
     } else if s.backend.is_none() {
-        pane = pane.child(
-            text("Log in to a provider first; its catalog lists here.")
-                .font(type_::LABEL)
-                .color(t.text3),
-        );
+        body = body.child(empty_note(
+            "Log in to a provider first; its catalog lists here.",
+            t,
+        ));
     }
-    pane
+    col()
+        .key("models-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
 }
 
 /// The picker's search field: a Lucide magnifier, the filter text, and a
@@ -1811,7 +1933,7 @@ fn model_filter_input(s: &App, t: &Theme, k: &Kit) -> El {
         .placeholder("Search models…")
         .leading_icon(&icons::SEARCH)
         .leading_icon_size(15.0)
-        .height(34.0)
+        .height(32.0)
         .width(None)
         .on_edit(|s: &mut App| &mut s.picker.filter);
     if filter {
@@ -1925,8 +2047,7 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
     let price = model
         .card
         .pricing
-        .map(|p| format!("${:.2}/${:.2}", p.input_per_mtok, p.output_per_mtok))
-        .unwrap_or_else(|| "n/a".to_owned());
+        .map(|p| format!("${:.2}/${:.2}", p.input_per_mtok, p.output_per_mtok));
     let selected = model.selected;
 
     let favorite_qualified = qualified.clone();
@@ -1945,11 +2066,11 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
             "Add to favorites"
         })
         .checked(favorite)
-        .size(28.0, 28.0)
+        .size(32.0, 32.0)
         .center()
         .shrink()
         .radius(radius::SM)
-        .hover(t.sunken)
+        .hover(t.elevated)
         .on_press(move |s: &mut App| toggle_favorite(s, &favorite_qualified))
         .child(
             icon(
@@ -1965,6 +2086,23 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
 
     let select_qualified = qualified.clone();
     let select_label = format!("Use {title}");
+    let mut meta = row()
+        .w_full()
+        .gap(space::S2)
+        .center_y()
+        .child(icon(provider_icon, 14.0).color(t.text3))
+        .child(
+            el().grow(1.0).min_w(0.0).child(
+                text(provider_label)
+                    .truncate()
+                    .font(ROW_DETAIL)
+                    .color(t.text2),
+            ),
+        )
+        .child(text(context).font(crate::view::mono_ui()).color(t.text3));
+    if let Some(price) = price {
+        meta = meta.child(text(price).font(crate::view::mono_ui()).color(t.text3));
+    }
     let select = row()
         .key(format!("model-select-{index}"))
         .role("button")
@@ -1972,11 +2110,8 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
         .checked(selected)
         .grow(1.0)
         .min_w(0.0)
-        .px(space::S2)
-        .py(space::S1)
         .gap(space::S2)
         .center_y()
-        .radius(radius::SM)
         .on_press(move |s: &mut App| select_model(s, &select_qualified))
         .child(
             col()
@@ -1986,59 +2121,41 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
                 .child(
                     row()
                         .w_full()
-                        .h(16.0)
+                        .h(18.0)
                         .gap(space::S2)
                         .center_y()
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(
-                                text(title)
-                                    .truncate()
-                                    .font(type_::LABEL)
-                                    .color(if selected { t.accent_text } else { t.text }),
-                            ),
-                        )
+                        .child(el().grow(1.0).min_w(0.0).child(
+                            text(title).truncate().font(ROW_TITLE).color(if selected {
+                                t.accent_text
+                            } else {
+                                t.text
+                            }),
+                        ))
                         .child(if selected {
                             icon(&icons::CHECK, 16.0).color(t.accent_text)
                         } else {
                             el()
                         }),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::S2)
-                        .center_y()
-                        .child(icon(provider_icon, 14.0).color(t.text3))
-                        .child(
-                            el().grow(1.0).min_w(0.0).child(
-                                text(provider_label)
-                                    .truncate()
-                                    .font(type_::SECTION)
-                                    .color(t.text3),
-                            ),
-                        )
-                        .child(text(context).font(crate::view::mono_ui()).color(t.text3))
-                        .child(text(price).font(crate::view::mono_ui()).color(t.text3)),
-                ),
+                .child(meta),
         );
 
     row()
         .key(format!("model-{index}"))
         .w_full()
-        .px(space::S2)
-        .py(space::S1)
-        .gap(space::S1)
+        .px(space::S3)
+        .py(space::S2)
+        .gap(space::S2)
         .center_y()
-        .radius(radius::MD)
         .fill(if selected {
-            t.accent.alpha(0.10)
+            t.selection
         } else {
-            t.surface
+            Color::TRANSPARENT
         })
         .hover(if selected {
-            t.accent.alpha(0.14)
+            t.selection_hover
         } else {
-            t.sunken
+            t.row_hover
         })
         .child(favorite_button)
         .child(select)
@@ -2048,177 +2165,174 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
 
 fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let supported = s.mcp.supported != Some(false);
-    let mut header = row()
-        .key("mcp-header")
-        .w_full()
-        .center_y()
-        .child(page_header("MCP", "", t).grow(1.0));
+    let mut actions = Vec::new();
     if supported {
-        header = header.child(
-            el().key("add-mcp-server")
-                .role("button")
-                .label("Add MCP server")
-                .size(28.0, 28.0)
-                .center()
-                .radius(radius::SM)
-                .hover(t.elevated)
+        actions.push(
+            Button::new("Add MCP server")
+                .variant(ButtonVariant::Outline)
+                .icon(&icons::PLUS)
                 .on_press(|s: &mut App| {
                     s.settings.mcp_add = Some(crate::state::AddMcpServer::default());
                 })
-                .child(icon(&icons::PLUS, 15.0).color(t.text2)),
+                .build(k),
         );
     }
-    let mut pane = col().key("mcp-pane").w_full().gap(space::S3).child(header);
+    let mut fixed = fixed_top().child(page_bar("", actions, t));
     if !supported {
-        return pane.child(
-            text("This agent does not expose MCP settings.")
-                .font(type_::LABEL)
-                .color(t.text3)
-                .wrap(),
-        );
+        let body = scroll_body().child(empty_note("This agent does not expose MCP settings.", t));
+        return col()
+            .key("mcp-pane")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(fixed)
+            .child(body);
     }
     if s.mcp.loading && s.mcp.snapshot.is_none() {
-        pane = pane.child(
+        fixed = fixed.child(
             text("Loading MCP servers…")
                 .font(type_::LABEL)
                 .color(t.text3),
         );
     }
     if let Some(error) = &s.mcp.error {
-        pane = pane.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
+        fixed = fixed.child(text(error.clone()).font(type_::LABEL).color(t.error).wrap());
     }
-    let Some(snapshot) = &s.mcp.snapshot else {
-        return pane;
-    };
-    for notice in &snapshot.notices {
-        pane = pane.child(text(notice.clone()).font(type_::LABEL).color(t.warn).wrap());
-    }
-    if snapshot.servers.is_empty() {
-        pane = pane.child(
-            text("No MCP servers are configured. Use the plus button to add one.")
-                .font(type_::LABEL)
-                .color(t.text3)
-                .wrap(),
-        );
-    }
-    for (name, entry) in &snapshot.servers {
-        let globally_muted = snapshot.disabled.contains("*");
-        let muted = snapshot.disabled.contains(name) || globally_muted;
-        let target = entry
-            .command
-            .as_ref()
-            .map(|command| command.join(" "))
-            .or_else(|| entry.url.clone())
-            .unwrap_or_else(|| "invalid server entry".to_owned());
-        let transport = if entry.command.is_some() {
-            "stdio"
+    let mut body = scroll_body();
+    if let Some(snapshot) = &s.mcp.snapshot {
+        for notice in &snapshot.notices {
+            body = body.child(text(notice.clone()).font(type_::LABEL).color(t.warn).wrap());
+        }
+        if snapshot.servers.is_empty() {
+            body = body.child(empty_note(
+                "No MCP servers are configured. Use Add MCP server to connect one.",
+                t,
+            ));
         } else {
-            "HTTP"
-        };
-        let extras = match (entry.env.len(), entry.headers.len()) {
-            (0, 0) => String::new(),
-            (env, 0) => format!(
-                " · {env} environment {}",
-                if env == 1 { "value" } else { "values" }
-            ),
-            (0, headers) => format!(
-                " · {headers} {}",
-                if headers == 1 { "header" } else { "headers" }
-            ),
-            (env, headers) => format!(" · {env} environment values · {headers} headers"),
-        };
-        let toggle_name = name.clone();
-        let remove_name = name.clone();
-        let confirming = s.mcp.remove.as_deref() == Some(name.as_str());
-        pane = pane.child(
-            col()
-                .key(format!("mcp-server-{name}"))
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S2)
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(space::S2)
-                        .child(
-                            text(name.clone())
-                                .font(type_::LABEL)
-                                .color(t.text)
-                                .truncate(),
-                        )
-                        .child(rune::el().grow(1.0).min_w(0.0))
-                        .child(
-                            text(if muted { "Muted" } else { "Enabled" })
-                                .font(type_::SECTION)
-                                .color(if muted { t.text3 } else { t.ok }),
-                        ),
-                )
-                .child(
-                    text(if entry.description.is_empty() {
-                        "No description".to_owned()
-                    } else {
-                        entry.description.clone()
-                    })
-                    .font(type_::LABEL)
-                    .color(t.text2)
-                    .wrap(),
-                )
-                .child(
-                    text(format!("{transport} · {target}{extras}"))
-                        .font(crate::view::mono_ui())
-                        .color(t.text3)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(space::S2)
-                        .child(rune::el().grow(1.0).min_w(0.0))
-                        .child(if globally_muted {
-                            rune::el()
-                        } else {
-                            Button::new(if muted { "Enable" } else { "Mute" })
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(move |s: &mut App| {
-                                    send_mcp(
-                                        s,
-                                        crate::mcp::Command::SetDisabled {
-                                            name: toggle_name.clone(),
-                                            disabled: !muted,
-                                        },
-                                    );
-                                })
-                                .build(k)
-                        })
-                        .child(
-                            Button::new(if confirming {
-                                "Confirm remove"
-                            } else {
-                                "Remove"
-                            })
+            let mut list = Vec::new();
+            for (name, entry) in &snapshot.servers {
+                let globally_muted = snapshot.disabled.contains("*");
+                let muted = snapshot.disabled.contains(name) || globally_muted;
+                let target = entry
+                    .command
+                    .as_ref()
+                    .map(|command| command.join(" "))
+                    .or_else(|| entry.url.clone())
+                    .unwrap_or_else(|| "invalid server entry".to_owned());
+                let transport = if entry.command.is_some() {
+                    "stdio"
+                } else {
+                    "HTTP"
+                };
+                let extras = match (entry.env.len(), entry.headers.len()) {
+                    (0, 0) => String::new(),
+                    (env, 0) => format!(
+                        " · {env} environment {}",
+                        if env == 1 { "value" } else { "values" }
+                    ),
+                    (0, headers) => format!(
+                        " · {headers} {}",
+                        if headers == 1 { "header" } else { "headers" }
+                    ),
+                    (env, headers) => {
+                        format!(" · {env} environment values · {headers} headers")
+                    }
+                };
+                let toggle_name = name.clone();
+                let remove_name = name.clone();
+                let confirming = s.mcp.remove.as_deref() == Some(name.as_str());
+                let mut trailing = Vec::new();
+                if !globally_muted {
+                    trailing.push(
+                        Button::new(if muted { "Enable" } else { "Mute" })
                             .variant(ButtonVariant::Ghost)
                             .on_press(move |s: &mut App| {
-                                if s.mcp.remove.as_deref() == Some(remove_name.as_str()) {
-                                    send_mcp(
-                                        s,
-                                        crate::mcp::Command::Remove {
-                                            name: remove_name.clone(),
-                                        },
-                                    );
-                                } else {
-                                    s.mcp.remove = Some(remove_name.clone());
-                                }
+                                send_mcp(
+                                    s,
+                                    crate::mcp::Command::SetDisabled {
+                                        name: toggle_name.clone(),
+                                        disabled: !muted,
+                                    },
+                                );
                             })
                             .build(k),
+                    );
+                }
+                if confirming {
+                    trailing.push(
+                        Button::new("Confirm remove")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(move |s: &mut App| {
+                                send_mcp(
+                                    s,
+                                    crate::mcp::Command::Remove {
+                                        name: remove_name.clone(),
+                                    },
+                                );
+                            })
+                            .build(k),
+                    );
+                } else {
+                    trailing.push(
+                        IconButton::new(&icons::TRASH_2)
+                            .variant(IconButtonVariant::GhostDanger)
+                            .label(format!("Remove {name}"))
+                            .help("Remove server")
+                            .on_press(move |s: &mut App| {
+                                s.mcp.remove = Some(remove_name.clone());
+                            })
+                            .build(k),
+                    );
+                }
+                list.push(
+                    col()
+                        .key(format!("mcp-server-{name}"))
+                        .w_full()
+                        .padding(space::S3)
+                        .gap(space::S2)
+                        .hover(t.row_hover)
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(space::S2)
+                                .child(text(name.clone()).font(ROW_TITLE).color(t.text).truncate())
+                                .child(el().grow(1.0).min_w(0.0))
+                                .child(
+                                    text(if muted { "Muted" } else { "Enabled" })
+                                        .font(type_::LABEL)
+                                        .color(if muted { t.text3 } else { t.ok }),
+                                )
+                                .child(action_slot(trailing)),
+                        )
+                        .child(
+                            text(if entry.description.is_empty() {
+                                "No description".to_owned()
+                            } else {
+                                entry.description.clone()
+                            })
+                            .font(ROW_DETAIL)
+                            .color(t.text2)
+                            .wrap(),
+                        )
+                        .child(
+                            text(format!("{transport} · {target}{extras}"))
+                                .font(crate::view::mono_ui())
+                                .color(t.text3)
+                                .wrap_anywhere(),
                         ),
-                ),
-        );
+                );
+            }
+            body = body.child(grouped(t, list));
+        }
     }
-    pane
+    col()
+        .key("mcp-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(fixed)
+        .child(body)
 }
 
 fn mcp_dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
@@ -2430,65 +2544,68 @@ fn save_mcp_server(s: &mut App) {
 
 fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
     if s.settings.font_picker {
+        let fixed = fixed_top().child(page_bar(
+            "Every family installed on this machine.",
+            vec![
+                Button::new("Back")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::CHEVRON_LEFT)
+                    .on_press(|s: &mut App| s.settings.font_picker = false)
+                    .build(k),
+            ],
+            t,
+        ));
+        let body = scroll_body().child(font_picker(s, t, k));
         return col()
             .key("appearance-pane")
             .w_full()
-            .gap(space::S3)
-            .child(page_header(
-                "Message font",
-                "Every family installed on this machine.",
-                t,
-            ))
-            .child(font_picker(s, t, k));
+            .h_full()
+            .min_h(0.0)
+            .child(fixed)
+            .child(body);
     }
+    let theme_control = SegmentedControl::new(
+        &["Dark", "Light"],
+        Some(if s.appearance == Appearance::Dark {
+            0
+        } else {
+            1
+        }),
+    )
+    .icons(&[Some(&icons::MOON), Some(&icons::SUN)])
+    .label("Theme")
+    .fit()
+    .on_pick(|s: &mut App, index, _tx| {
+        let choice = if index == 0 {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        s.appearance = choice;
+        let mut prefs = s.prefs.clone();
+        prefs.appearance = Some(choice);
+        s.prefs = prefs.clone();
+        crate::save_ui_prefs(s);
+    })
+    .build(k);
+    let theme_row = row()
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(text("Theme").font(type_::BODY).color(t.text))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(theme_control);
+    let body = scroll_body()
+        .pt(space::S6)
+        .child(grouped(t, vec![theme_row]))
+        .child(typography_card(s, t, k));
     col()
         .key("appearance-pane")
         .w_full()
-        .gap(space::S3)
-        .child(page_header(
-            "Appearance",
-            "The window's own look, saved beside the config.",
-            t,
-        ))
-        .child(
-            row()
-                .w_full()
-                .padding(space::S3)
-                .gap(space::S3)
-                .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(text("Theme").font(type_::LABEL).color(t.text))
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(choice_buttons(
-                    s,
-                    t,
-                    "appearance",
-                    &[("Dark", "dark"), ("Light", "light")],
-                    |s: &mut App, _tx: &mut Tx, value| {
-                        let choice = if value == "dark" {
-                            Appearance::Dark
-                        } else {
-                            Appearance::Light
-                        };
-                        s.appearance = choice;
-                        let mut prefs = s.prefs.clone();
-                        prefs.appearance = Some(choice);
-                        s.prefs = prefs.clone();
-                        crate::save_ui_prefs(s);
-                    },
-                    |s: &App, value| {
-                        s.appearance
-                            == if value == "dark" {
-                                Appearance::Dark
-                            } else {
-                                Appearance::Light
-                            }
-                    },
-                )),
-        )
-        .child(typography_card(s, t, k))
+        .h_full()
+        .min_h(0.0)
+        .child(body)
 }
 
 /// The message text style, straight from the saved prefs (no kit needed).
@@ -2536,8 +2653,8 @@ fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
         .padding(space::S3)
         .gap(space::S3)
         .radius(radius::MD)
-        .fill(t.surface)
-        .border(1.0, t.border)
+        .fill(t.elevated)
+        .border(1.0, t.border_strong)
         // The face row: the label, the current family drawn in its own
         // face, and the picker's entry point.
         .child(
@@ -2545,7 +2662,7 @@ fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
                 .w_full()
                 .gap(space::S3)
                 .center_y()
-                .child(text("Message font").font(type_::LABEL).color(t.text))
+                .child(text("Message font").font(type_::BODY).color(t.text))
                 .child(rune::el().grow(1.0).min_w(0.0))
                 .child(
                     text(family)
@@ -2555,7 +2672,7 @@ fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
                         .truncate(),
                 )
                 .child(
-                    Button::new("Choose...")
+                    Button::new("Change")
                         .on_press(|s: &mut App| {
                             s.settings.font_filter = rune::TextEdit::default();
                             s.settings.font_picker = true;
@@ -2568,7 +2685,7 @@ fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
         .child(
             col()
                 .gap(space::S1)
-                .child(text("Font size").font(type_::LABEL).color(t.text2))
+                .child(text("Font size").font(type_::BODY).color(t.text))
                 .child(
                     row()
                         .gap(space::S2)
@@ -2627,29 +2744,30 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
         .filter(|name| filter.is_empty() || name.to_lowercase().contains(&filter))
         .collect();
     families.sort_by_key(|name| name.to_lowercase());
+    let px = s
+        .prefs
+        .content_size
+        .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT);
 
-    let mut list = col().w_full().gap(2.0);
-    if families.is_empty() {
-        list = list.child(
-            text("No installed font matches.")
-                .font(type_::LABEL)
-                .color(t.text3),
-        );
-    }
-    // "Default" first: back to the conversation face (Plus Jakarta Sans).
-    list = list.child(
+    let default_picked = s.prefs.content_font.is_none();
+    let mut rows = vec![
+        // "Default" first: back to the conversation face (Plus Jakarta Sans).
         row()
             .key("font-default")
             .w_full()
-            .px(space::S2)
-            .py(4.0)
+            .px(space::S3)
+            .py(space::S2)
             .gap(space::S2)
             .center_y()
-            .radius(radius::SM)
-            .fill(if s.prefs.content_font.is_none() {
-                t.accent.alpha(0.18)
+            .fill(if default_picked {
+                t.selection
             } else {
-                t.ground
+                Color::TRANSPARENT
+            })
+            .hover(if default_picked {
+                t.selection_hover
+            } else {
+                t.row_hover
             })
             .on_press(|s: &mut App| {
                 save_content_font(s, None);
@@ -2657,31 +2775,31 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
             })
             .child(
                 text("Default (Plus Jakarta Sans)")
-                    .font(content_style_named(
-                        None,
-                        s.prefs
-                            .content_size
-                            .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
-                    ))
+                    .font(content_style_named(None, px))
                     .color(t.text)
-                    .min_w(0.0),
+                    .min_w(0.0)
+                    .truncate(),
             ),
-    );
+    ];
     for name in families.iter().copied() {
         let picked = s.prefs.content_font.as_deref() == Some(name);
-        list = list.child(
+        rows.push(
             row()
                 .key(format!("font-{name}"))
                 .w_full()
-                .px(space::S2)
-                .py(4.0)
+                .px(space::S3)
+                .py(space::S2)
                 .gap(space::S2)
                 .center_y()
-                .radius(radius::SM)
                 .fill(if picked {
-                    t.accent.alpha(0.18)
+                    t.selection
                 } else {
-                    t.ground
+                    Color::TRANSPARENT
+                })
+                .hover(if picked {
+                    t.selection_hover
+                } else {
+                    t.row_hover
                 })
                 .on_press(move |s: &mut App| {
                     save_content_font(s, Some(name.to_owned()));
@@ -2689,12 +2807,7 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .child(
                     text(name.to_owned())
-                        .font(content_style_named(
-                            Some(name),
-                            s.prefs
-                                .content_size
-                                .unwrap_or(crate::view::CONTENT_SIZE_DEFAULT),
-                        ))
+                        .font(content_style_named(Some(name), px))
                         .color(t.text)
                         .min_w(0.0)
                         .grow(1.0)
@@ -2709,35 +2822,16 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
         );
     }
 
-    col()
-        .key("font-picker")
-        .w_full()
-        .gap(space::S3)
-        .child(
-            row()
-                .w_full()
-                .gap(space::S2)
-                .center_y()
-                .child(
-                    Button::new("Back")
-                        .on_press(|s: &mut App| s.settings.font_picker = false)
-                        .build(k),
-                )
-                .child(text("Pick a font").font(type_::LABEL).color(t.text)),
-        )
-        .child(
-            TextField::new("Filter", &s.settings.font_filter)
-                .placeholder("Type part of a font name")
-                .on_edit(|s: &mut App| &mut s.settings.font_filter)
-                .build(k),
-        )
-        .child(
-            col()
-                .w_full()
-                .max_h(360.0)
-                .scroll(rune::ScrollSpec::default())
-                .child(list),
-        )
+    let mut pane = col().key("font-picker").w_full().gap(space::S3).child(
+        TextField::new("Filter", &s.settings.font_filter)
+            .placeholder("Type part of a font name")
+            .on_edit(|s: &mut App| &mut s.settings.font_filter)
+            .build(k),
+    );
+    if families.is_empty() {
+        pane = pane.child(empty_note("No installed font matches.", t));
+    }
+    pane.child(grouped(t, rows))
 }
 
 fn choice_buttons(
@@ -2757,15 +2851,11 @@ fn choice_buttons(
                 el().key(format!("{group}-{value}"))
                     .role("button")
                     .label(label)
-                    .h(26.0)
+                    .h(32.0)
                     .px(space::S2)
                     .center_y()
                     .radius(radius::SM)
-                    .fill(if selected {
-                        t.accent.alpha(0.18)
-                    } else {
-                        t.surface
-                    })
+                    .fill(if selected { t.selection } else { t.elevated })
                     .border(1.0, if selected { t.accent } else { t.border })
                     .on_press(move |s: &mut App, tx: &mut Tx| on_pick(s, tx, value))
                     .child(text(label).font(type_::LABEL).color(if selected {
@@ -2782,55 +2872,51 @@ fn choice_buttons(
 
 fn about_pane(s: &App, t: &Theme) -> El {
     let _ = s;
-    col()
-        .key("about-pane")
+    let brand = col()
+        .key("about-brand")
         .w_full()
+        .padding(space::S3)
         .gap(space::S3)
-        .child(page_header("About", "What this window is.", t))
+        .radius(radius::MD)
+        .fill(t.elevated)
+        .border(1.0, t.border_strong)
         .child(
             row()
                 .w_full()
-                .padding(space::S3)
                 .gap(space::S3)
                 .center_y()
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    row()
-                        .size(40.0, 40.0)
-                        .center()
-                        .radius(10.0)
-                        .fill(t.accent)
-                        .child(text("\u{3df}").font(type_::BODY).color(t.on_accent)),
-                )
+                .child(el().size(44.0, 44.0).shrink().pixels(&crate::view::logo()))
                 .child(
                     col()
                         .gap(2.0)
-                        .child(text("Rhema Desktop").font(type_::TITLE).color(t.text))
+                        .child(text("Rhema Desktop").font(CARD_TITLE).color(t.text))
                         .child(
                             text("v0.1.0 \u{b7} rhema 0.6.3 \u{b7} the Rune UI framework")
                                 .font(crate::view::mono_ui())
                                 .color(t.text3),
                         ),
-                )
-                .child(rune::el().grow(1.0).min_w(0.0))
-                .child(icon(&icons::MESSAGE_SQUARE, 18.0).color(t.text3)),
-        )
-        .child(
-            col()
-                .w_full()
-                .padding(space::S3)
-                .gap(4.0)
-                .radius(radius::MD)
-                .fill(t.surface)
-                .border(1.0, t.border)
-                .child(
-                    text("The same sessions, config, and secret store as rhema-code: a conversation saved here resumes in the terminal and the other way around.")
-                        .font(type_::LABEL)
-                        .color(t.text2),
                 ),
-        )
+        );
+    let description = col()
+        .key("about-description")
+        .w_full()
+        .padding(space::S3)
+        .gap(4.0)
+        .radius(radius::MD)
+        .fill(t.elevated)
+        .border(1.0, t.border_strong)
+        .child(
+            text("The same sessions, config, and secret store as rhema-code: a conversation saved here resumes in the terminal and the other way around.")
+                .font(type_::BODY)
+                .color(t.text2)
+                .wrap(),
+        );
+    col()
+        .key("about-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(scroll_body().pt(space::S6).child(brand).child(description))
 }
 
 /// The provider rail beside the model list: a favorites switch, then one
@@ -2889,7 +2975,7 @@ fn model_provider_rail(s: &App, t: &Theme, k: &Kit, rows: &[crate::state::ModelR
             }),
         );
     if favorites_only {
-        star = star.fill(t.accent.alpha(0.12));
+        star = star.fill(t.selection);
     }
 
     let mut rail = col()

@@ -89,13 +89,36 @@ impl Default for SettingsUi {
     }
 }
 
+/// The sidebar group a settings section sits under, matching the
+/// rhema-code settings categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsGroup {
+    Environment,
+    Session,
+    Capabilities,
+    Interface,
+    System,
+}
+
+impl SettingsGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsGroup::Environment => "Environment",
+            SettingsGroup::Session => "Session",
+            SettingsGroup::Capabilities => "Capabilities",
+            SettingsGroup::Interface => "Interface",
+            SettingsGroup::System => "System",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsSection {
     #[default]
     Environments,
-    Profiles,
     Providers,
     Models,
+    Profiles,
     Mcp,
     Appearance,
     About,
@@ -104,9 +127,9 @@ pub enum SettingsSection {
 impl SettingsSection {
     pub const ALL: &'static [SettingsSection] = &[
         SettingsSection::Environments,
-        SettingsSection::Profiles,
         SettingsSection::Providers,
         SettingsSection::Models,
+        SettingsSection::Profiles,
         SettingsSection::Mcp,
         SettingsSection::Appearance,
         SettingsSection::About,
@@ -114,13 +137,25 @@ impl SettingsSection {
 
     pub fn label(self) -> &'static str {
         match self {
-            SettingsSection::Profiles => "Profiles",
             SettingsSection::Providers => "Providers",
             SettingsSection::Models => "Models",
+            SettingsSection::Profiles => "Profiles",
             SettingsSection::Environments => "Environments",
             SettingsSection::Mcp => "MCP",
             SettingsSection::Appearance => "Appearance",
             SettingsSection::About => "About",
+        }
+    }
+
+    pub fn group(self) -> SettingsGroup {
+        match self {
+            SettingsSection::Environments => SettingsGroup::Environment,
+            SettingsSection::Providers | SettingsSection::Models | SettingsSection::Profiles => {
+                SettingsGroup::Session
+            }
+            SettingsSection::Mcp => SettingsGroup::Capabilities,
+            SettingsSection::Appearance => SettingsGroup::Interface,
+            SettingsSection::About => SettingsGroup::System,
         }
     }
 }
@@ -998,12 +1033,23 @@ mod settings_section_tests {
     }
 
     #[test]
-    fn profiles_follow_environments_in_the_settings_rail() {
+    fn the_rail_follows_the_rhema_code_groups() {
+        let groups: Vec<_> = SettingsSection::ALL
+            .iter()
+            .map(|section| (section.group().label(), section.label()))
+            .collect();
         assert_eq!(
-            SettingsSection::ALL.get(1),
-            Some(&SettingsSection::Profiles)
+            groups,
+            vec![
+                ("Environment", "Environments"),
+                ("Session", "Providers"),
+                ("Session", "Models"),
+                ("Session", "Profiles"),
+                ("Capabilities", "MCP"),
+                ("Interface", "Appearance"),
+                ("System", "About"),
+            ]
         );
-        assert_eq!(SettingsSection::Profiles.label(), "Profiles");
     }
 
     #[test]
