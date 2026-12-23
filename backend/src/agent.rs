@@ -370,6 +370,13 @@ impl Connection {
         }
     }
 
+    fn new_session_in(&self, workspace: PathBuf) {
+        match self {
+            Self::Acp(connection) => connection.new_session_in(workspace),
+            Self::Remote(connection) => connection.new_session_in(workspace),
+        }
+    }
+
     fn set_model(&self, model: String) {
         match self {
             Self::Acp(connection) => connection.set_model(model),
@@ -683,6 +690,7 @@ impl Worker {
                 Cmd::SelectSession(_) => {}
                 Cmd::Resume(path) => self.resume(path),
                 Cmd::NewSession => self.new_session(),
+                Cmd::NewSessionIn(workspace) => self.new_session_in(workspace),
                 Cmd::SetModel(model) => self.set_model(model),
                 Cmd::SetEffort(effort) => self.set_effort(effort),
                 Cmd::FetchCatalog => self.fetch_catalog(rt),
@@ -772,6 +780,7 @@ impl Worker {
             Cmd::SelectSession(session) => acp.select_session(session),
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
             Cmd::NewSession => acp.new_session(),
+            Cmd::NewSessionIn(workspace) => acp.new_session_in(workspace),
             Cmd::SetModel(qualified) => acp.set_model(qualified),
             Cmd::SetEffort(effort) => acp.set_effort(effort),
             Cmd::FetchCatalog => acp.catalog(),
@@ -2183,6 +2192,18 @@ impl Worker {
             workspace: Some(self.cfg.workspace.clone()),
         });
         self.refresh_sessions();
+    }
+
+    fn new_session_in(&mut self, workspace: PathBuf) {
+        if self.busy {
+            let _ = self.events.send(UiEvent::Notice(
+                "a turn is running; wait for it or cancel it".into(),
+                crate::state::NoticeKind::Error,
+            ));
+            return;
+        }
+        self.cfg.workspace = workspace;
+        self.new_session();
     }
 
     fn save_session(&mut self) {

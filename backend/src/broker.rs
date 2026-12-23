@@ -14,12 +14,13 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 5: profiles join the snapshot and profile commands cross the
-// wire. Wire 4 made FetchCatalog refresh the agent's provider catalogs
-// instead of re-emitting the model select cached at session start.
-// Bumping the wire also retires a persistent broker built before that
-// behaviour.
-pub(crate) const WIRE_VERSION: u32 = 5;
+// Wire 6 adds NewSessionIn, which starts a conversation in a project
+// other than the active one. Wire 5: profiles join the snapshot and
+// profile commands cross the wire. Wire 4 made FetchCatalog refresh the
+// agent's provider catalogs instead of re-emitting the model select
+// cached at session start. Bumping the wire also retires a persistent
+// broker built before that behaviour.
+pub(crate) const WIRE_VERSION: u32 = 6;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -367,6 +368,7 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::Cancel
             | Cmd::Resume(_)
             | Cmd::NewSession
+            | Cmd::NewSessionIn(_)
             | Cmd::SelectSession(_)
             | Cmd::SetModel(_)
             | Cmd::SetEffort(_)
@@ -416,7 +418,8 @@ fn command_session(app: &BackendState, command: &Cmd) -> Option<String> {
         | Cmd::SetEffort(_)
         | Cmd::FetchCatalog
         | Cmd::Mcp(_)
-        | Cmd::NewSession => app.active_session.clone(),
+        | Cmd::NewSession
+        | Cmd::NewSessionIn(_) => app.active_session.clone(),
         _ => None,
     }
 }

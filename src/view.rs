@@ -492,6 +492,7 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                     t,
                     group_index,
                     &key,
+                    workspace,
                     &workspace_label(workspace, s.workspace_home.as_deref()),
                     active_workspace,
                     collapsed,
@@ -974,27 +975,57 @@ fn workspace_header(
     t: &Theme,
     group_index: usize,
     key: &str,
+    workspace: Option<&std::path::Path>,
     label: &str,
     active: bool,
     collapsed: bool,
 ) -> El {
     let toggle_key = key.to_owned();
-    row()
+    let mut header = row()
         .key(format!("workspace-header-{group_index}"))
-        .role("button")
-        .label(format!(
-            "{} workspace {}",
-            if collapsed { "Expand" } else { "Collapse" },
-            label
-        ))
         .w_full()
         .px(space::S2)
-        .py(2.0)
+        .py(space::S1)
         .radius(radius::SM)
         .gap(space::S2)
         .center_y()
-        .hover(t.elevated)
-        .press(t.border)
+        .hover_group()
+        .child(
+            text(label.to_owned())
+                .font(type_::SECTION)
+                .color(if active { t.text2 } else { t.text3 })
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if let Some(workspace) = workspace {
+        let workspace = workspace.to_path_buf();
+        header = header.child(
+            workspace_header_button(
+                t,
+                format!("workspace-new-{group_index}"),
+                format!("New conversation in {label}"),
+            )
+            .group_opacity(0.0, 1.0)
+            .on_press(move |s: &mut App| {
+                s.cmds
+                    .send(crate::state::Cmd::NewSessionIn(workspace.clone()))
+                    .ok();
+            })
+            .child(icon(&icons::CIRCLE_PLUS, 15.0).color(t.text3)),
+        );
+    }
+    header.child(
+        workspace_header_button(
+            t,
+            format!("workspace-toggle-{group_index}"),
+            format!(
+                "{} workspace {}",
+                if collapsed { "Expand" } else { "Collapse" },
+                label
+            ),
+        )
+        .group_opacity(if collapsed { 1.0 } else { 0.0 }, 1.0)
         .on_press(move |s: &mut App| s.toggle_workspace_collapsed(&toggle_key))
         .child(
             icon(
@@ -1003,18 +1034,24 @@ fn workspace_header(
                 } else {
                     &icons::CHEVRON_DOWN
                 },
-                14.0,
+                15.0,
             )
             .color(t.text3),
-        )
-        .child(
-            text(label.to_owned())
-                .font(type_::SECTION)
-                .color(if active { t.text2 } else { t.text3 })
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
+        ),
+    )
+}
+
+/// One hover-revealed control at the end of a workspace header.
+fn workspace_header_button(t: &Theme, key: String, label: String) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .size(22.0, 22.0)
+        .center()
+        .radius(radius::SM)
+        .fill(Color::TRANSPARENT)
+        .hover(t.elevated)
+        .press(t.border)
 }
 
 fn older_sessions_row(

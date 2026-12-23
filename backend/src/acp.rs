@@ -115,6 +115,7 @@ enum Cmd {
     Cancel(String),
     Resume(String),
     NewSession,
+    NewSessionIn(PathBuf),
     SetModel {
         session: Option<String>,
         value: String,
@@ -547,6 +548,11 @@ impl Acp {
     /// Starts a fresh conversation in the selected session's workspace.
     pub fn new_session(&self) {
         let _ = self.cmds.send(Cmd::NewSession);
+    }
+
+    /// Starts a fresh conversation in another workspace.
+    pub fn new_session_in(&self, workspace: PathBuf) {
+        let _ = self.cmds.send(Cmd::NewSessionIn(workspace));
     }
 
     /// Switches the selected session's model with the picker's
@@ -1036,7 +1042,8 @@ async fn run_loop(
                         }
                     }
                     Cmd::Resume(id) => resume_session(cx, shared, id).await,
-                    Cmd::NewSession => fresh_session(cx, shared).await,
+                    Cmd::NewSession => fresh_session(cx, shared, None).await,
+                    Cmd::NewSessionIn(workspace) => fresh_session(cx, shared, Some(workspace)).await,
                     Cmd::SetModel { session, value } => {
                         switch_model(cx, shared, session, value).await;
                     }
@@ -1478,8 +1485,12 @@ fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) 
 
 /// Starts a fresh conversation; the old session stays open and keeps
 /// running in the agent, and lists in the sidebar like any saved one.
-async fn fresh_session(cx: &ConnectionTo<agent_client_protocol::Agent>, shared: &Shared) {
-    let workspace = shared.workspace();
+async fn fresh_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+    workspace: Option<PathBuf>,
+) {
+    let workspace = workspace.unwrap_or_else(|| shared.workspace());
     let session: NewSessionResponse = match cx
         .send_request(NewSessionRequest::new(workspace.clone()))
         .block_task()

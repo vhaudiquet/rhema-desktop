@@ -885,6 +885,8 @@ pub enum Cmd {
     Resume(PathBuf),
     /// Start a fresh conversation.
     NewSession,
+    /// Start a fresh conversation in another workspace.
+    NewSessionIn(PathBuf),
     /// Make a session the target of the session-wide commands that carry
     /// no id of their own (Cancel, SetModel, FetchCatalog, Mcp, NewSession).
     SelectSession(Option<String>),

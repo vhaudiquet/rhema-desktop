@@ -1227,6 +1227,10 @@ impl RemoteConnection {
         let _ = self.send(crate::state::Cmd::NewSession);
     }
 
+    pub fn new_session_in(&self, workspace: PathBuf) {
+        let _ = self.send(crate::state::Cmd::NewSessionIn(workspace));
+    }
+
     pub fn set_model(&self, model: String) {
         let _ = self.send(crate::state::Cmd::SetModel(model));
     }

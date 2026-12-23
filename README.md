@@ -56,9 +56,11 @@ rendered) instead of a terminal grid.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar groups
-  every saved session under its workspace; click to resume, right-click
-  one to rename it, collapse a workspace heading to fold its sessions,
-  or open the project menu in the title bar to jump to another
+  every saved session under its workspace. Each project heading shows
+  its name, and hovering it reveals a "+" button that starts a new
+  conversation in that project and a chevron that folds its sessions.
+  Click a session to resume it, right-click one to rename it, or open
+  the project menu in the title bar to jump to another
   workspace. The environment switcher sits beside it, and when the
   active session has a title (a custom name or a title the local model
   generated) the title bar shows it after the project. Each workspace

@@ -17,6 +17,7 @@ macro_rules! lucide {
 
 lucide!(MESSAGE_SQUARE, "message-square");
 lucide!(PLUS, "plus");
+lucide!(CIRCLE_PLUS, "circle-plus");
 lucide!(SETTINGS, "settings");
 lucide!(PANEL_LEFT, "panel-left");
 lucide!(ARROW_UP, "arrow-up");
