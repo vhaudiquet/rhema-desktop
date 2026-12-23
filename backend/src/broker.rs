@@ -14,15 +14,18 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 8: a new conversation stays a draft until its first prompt creates
-// its session. Wire 7: capabilities settings join the snapshot and
-// capability commands cross the wire. Wire 6 adds NewSessionIn, which
-// starts a conversation in a project other than the active one. Wire 5
-// made profiles join the snapshot and profile commands cross the wire.
-// Wire 4 made FetchCatalog refresh the agent's provider catalogs instead
-// of re-emitting the model select cached at session start. Bumping the
-// wire also retires a persistent broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 8;
+// Wire 9: title updates travel as SessionTitleChanged and a first-prompt
+// load that lost the selection race uses SessionLoadedBackground. Wire 8:
+// a new conversation stays a
+// draft until its first prompt creates its session. Wire 7: capabilities
+// settings join the snapshot and capability commands cross the wire. Wire
+// 6 adds NewSessionIn, which starts a conversation in a project other
+// than the active one. Wire 5 made profiles join the snapshot and
+// profile commands cross the wire. Wire 4 made FetchCatalog refresh the
+// agent's provider catalogs instead of re-emitting the model select
+// cached at session start. Bumping the wire also retires a persistent
+// broker built before that behaviour.
+pub(crate) const WIRE_VERSION: u32 = 9;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -90,9 +93,21 @@ fn read_wire_limited(reader: &mut impl BufRead, max_bytes: usize) -> Result<Wire
 }
 
 pub(crate) fn write_wire(writer: &mut impl Write, message: &WireMessage) -> Result<()> {
-    serde_json::to_writer(&mut *writer, message).context("cannot encode a broker message")?;
+    write_wire_limited(writer, message, MAX_WIRE_BYTES)
+}
+
+fn write_wire_limited(
+    writer: &mut impl Write,
+    message: &WireMessage,
+    max_bytes: usize,
+) -> Result<()> {
+    let mut bytes = serde_json::to_vec(message).context("cannot encode a broker message")?;
+    if bytes.len() > max_bytes {
+        bail!("the broker message exceeds the {max_bytes} byte limit");
+    }
+    bytes.push(b'\n');
     writer
-        .write_all(b"\n")
+        .write_all(&bytes)
         .context("cannot write a broker message")?;
     Ok(())
 }
@@ -1130,6 +1145,20 @@ mod tests {
             title: Some("Ran a command 'cargo test'".into()),
         };
         serde_json::from_value::<LegacyEvent>(serde_json::to_value(name).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn wire_writes_reject_over_limit_frames_without_partial_bytes() {
+        let message = WireMessage::Event(UiEvent::Notice(
+            "x".repeat(64),
+            crate::state::NoticeKind::Info,
+        ));
+        let mut out = Vec::new();
+        let Err(error) = write_wire_limited(&mut out, &message, 32) else {
+            panic!("an over-limit frame must fail");
+        };
+        assert!(error.to_string().contains("32 byte limit"));
+        assert!(out.is_empty(), "nothing partial lands on the wire");
     }
 
     #[test]

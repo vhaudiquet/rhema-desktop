@@ -541,15 +541,14 @@ fn local_broker() -> Result<(PathBuf, String)> {
     {
         candidates.push(parent.join(executable));
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(root) = manifest.parent() {
+    // Development builds may run from target/debug with the sibling broker
+    // in target/release or target/debug. A packaged release build never
+    // consults the build-time manifest path or the untrusted current
+    // directory: only the executable's own directory is trusted there.
+    #[cfg(debug_assertions)]
+    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         for profile in ["release", "debug"] {
             candidates.push(root.join("target").join(profile).join(executable));
-        }
-    }
-    if let Ok(current) = std::env::current_dir() {
-        for profile in ["release", "debug"] {
-            candidates.push(current.join("target").join(profile).join(executable));
         }
     }
     let mut mismatch = None;

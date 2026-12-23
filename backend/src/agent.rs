@@ -47,6 +47,9 @@ pub struct Worker {
     broker_socket_path: Option<String>,
     /// Prefs changed by a command or by live remote session metadata.
     prefs_dirty: bool,
+    /// The prefs as this worker last wrote them, the base for merging a
+    /// delta into another window's newer file.
+    prefs_saved: config::Prefs,
     cmds: std::sync::mpsc::Receiver<Cmd>,
     events: Sender<UiEvent>,
     waker: crate::state::Waker,
@@ -95,6 +98,10 @@ pub struct Worker {
     model: String,
     #[cfg(feature = "embedded")]
     thinking: ThinkingEffort,
+    /// Whether the user chose the effort explicitly, so a provider or
+    /// capability rebuild preserves it instead of restoring the profile default.
+    #[cfg(feature = "embedded")]
+    thinking_explicit: bool,
     #[cfg(feature = "embedded")]
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(feature = "embedded")]
@@ -144,6 +151,10 @@ pub fn start(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
     let local_workspace = cfg.workspace.clone();
+    // The first save writes the worker's snapshot as a baseline; later saves
+    // merge only fields that changed since the previous save so another
+    // window's concurrent preferences survive.
+    let prefs_saved = config::Prefs::default();
     #[cfg(feature = "embedded")]
     let worker = Worker {
         cmds: cmd_rx,
@@ -162,6 +173,7 @@ pub fn start(
         local_workspace,
         broker_socket_path: None,
         prefs_dirty: false,
+        prefs_saved,
         home: cfg.home.clone(),
         sessions_base: config::sessions_base(&cfg.home),
         cfg,
@@ -176,6 +188,7 @@ pub fn start(
         catalog_cards: Vec::new(),
         model: String::new(),
         thinking: ThinkingEffort::Medium,
+        thinking_explicit: false,
         cancel_flag: None,
         queued: Vec::new(),
         busy: false,
@@ -194,6 +207,7 @@ pub fn start(
         local_workspace,
         broker_socket_path: None,
         prefs_dirty: false,
+        prefs_saved,
         cfg,
     };
     let handle = std::thread::Builder::new()
@@ -867,6 +881,7 @@ impl Worker {
         handle: &tokio::runtime::Handle,
         target: Option<String>,
         resume_on_start: Option<String>,
+        draft_seed: Option<crate::acp::DraftSeed>,
     ) -> std::result::Result<AcpCandidate, anyhow::Error> {
         let environment = self.target_environment(&target)?;
         // Candidate events use the next generation, but a failed handshake
@@ -897,6 +912,7 @@ impl Worker {
                     generation,
                     Some(self.cfg.profile_name.clone()),
                     resume_on_start,
+                    draft_seed,
                 )?;
                 (
                     Connection::Acp(connection),
@@ -997,7 +1013,7 @@ impl Worker {
     ) -> std::result::Result<(), anyhow::Error> {
         let target = self.prefs.active_environment.clone();
         let resume = self.resume_on_start.take();
-        let candidate = self.start_candidate(handle, target, resume)?;
+        let candidate = self.start_candidate(handle, target, resume, None)?;
         self.publish_candidate(candidate, true, false, handle);
         Ok(())
     }
@@ -1023,7 +1039,7 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        match self.start_candidate(handle, target.clone(), None) {
+        match self.start_candidate(handle, target.clone(), None, None) {
             Ok(candidate) => {
                 // The old connection remained live during the candidate
                 // handshake. Capture its latest id once more before replacing it.
@@ -1343,7 +1359,8 @@ impl Worker {
     }
 
     fn save_prefs(&mut self) {
-        config::save_prefs(&self.cfg.home, &self.prefs);
+        self.prefs = config::merge_prefs(&self.cfg.home, &self.prefs_saved, &self.prefs);
+        self.prefs_saved = self.prefs.clone();
         self.prefs_dirty = false;
     }
 
@@ -1501,6 +1518,10 @@ impl Worker {
     /// previous profile's keys.
     fn rebuild_for_profile(&mut self, rt: &tokio::runtime::Runtime) {
         #[cfg(feature = "embedded")]
+        {
+            self.thinking_explicit = false;
+        }
+        #[cfg(feature = "embedded")]
         if self.embedded_local_active() {
             self.retire_embedded_local();
             self.provider = None;
@@ -1509,7 +1530,7 @@ impl Worker {
             return;
         }
         self.flush_environment_metadata();
-        match self.start_candidate(rt.handle(), None, None) {
+        match self.start_candidate(rt.handle(), None, None, None) {
             Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
             Err(err) => {
                 if let Some(old) = self.acp.take() {
@@ -1606,8 +1627,21 @@ impl Worker {
             let _ = self.events.send(UiEvent::BackendGeneration(0));
             // A provider edit rebuilds the backend, not the conversation.
             // A profile switch retired the agent first, so it starts fresh.
+            // An unsent draft has no agent or checkpoint yet: rebuild the
+            // provider facts without materializing a session before its
+            // first prompt.
             let session = self.agent.as_ref().map(|agent| agent.session().clone());
-            match self.resolve_backend_with(session) {
+            let draft = self.agent.is_none() && self.checkpoint.is_none();
+            if draft {
+                self.provider = None;
+                self.listing = None;
+            }
+            let rebuilt = if draft {
+                self.resolve_provider()
+            } else {
+                self.resolve_backend_with(session)
+            };
+            match rebuilt {
                 Ok(info) => {
                     let _ = self.events.send(UiEvent::BackendReady(info));
                 }
@@ -1639,13 +1673,22 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        let resume = self.acp.as_ref().and_then(Connection::session_id);
-        let candidate = match self.start_candidate(rt.handle(), None, resume.clone()) {
+        let (resume, draft_seed) = match self.acp.as_ref() {
+            Some(Connection::Acp(connection)) if connection.session_id().is_none() => {
+                (None, connection.draft_seed())
+            }
+            Some(connection) => (connection.session_id(), None),
+            None => (None, None),
+        };
+        let candidate = match self.start_candidate(rt.handle(), None, resume.clone(), draft_seed) {
             Ok(candidate) => Ok(candidate),
-            Err(err) if resume.is_some() => {
-                // A conversation with no saved turns cannot be resumed yet.
-                // Retry fresh so a provider change still takes effect there.
-                self.start_candidate(rt.handle(), None, None)
+            // Retry a fresh session only when the agent explicitly says
+            // the saved id is missing. Remaining busy, losing the network,
+            // or failing the handshake must keep the current conversation.
+            Err(err)
+                if resume.is_some() && format!("{err:#}").contains(crate::acp::RESUME_MISSING) =>
+            {
+                self.start_candidate(rt.handle(), None, None, None)
                     .map_err(|_| err)
             }
             Err(err) => Err(err),
@@ -1848,10 +1891,18 @@ impl Worker {
             None => (None, None, None),
         };
         let model = profile.model.clone().unwrap_or_default();
-        let thinking = match profile.thinking_effort() {
+        let profile_thinking = match profile.thinking_effort() {
             ThinkingEffort::Default => ThinkingEffort::Medium,
             other => other,
         };
+        let thinking = if self.thinking_explicit {
+            self.thinking
+        } else {
+            profile_thinking
+        };
+        if thinking != self.thinking {
+            let _ = self.events.send(UiEvent::ThinkingChanged(thinking));
+        }
         let built = crate::chatgpt::build(
             &kind,
             key.as_deref(),
@@ -2006,13 +2057,19 @@ impl Worker {
             ));
         }
         // The provider rebuild keeps the running session: the
-        // conversation is the user's, the model is a dial.
+        // conversation is the user's, the model is a dial. A draft has
+        // no agent yet, so it only refreshes the provider.
         let session = self.agent.as_ref().map(|agent| agent.session().clone());
+        let draft = self.agent.is_none() && self.checkpoint.is_none();
         self.provider = None;
         self.listing = None;
-        let built = self
-            .resolve_provider()
-            .and_then(|info| self.build_agent(session).map(|()| info));
+        let built = self.resolve_provider().and_then(|info| {
+            if draft {
+                Ok(info)
+            } else {
+                self.build_agent(session).map(|()| info)
+            }
+        });
         match built {
             Ok(info) => {
                 // ACP publishes ModelChanged before BackendReady. Keep the
@@ -2041,14 +2098,23 @@ impl Worker {
         }
         let effort = effort.nearest(&self.reasoning_levels);
         let previous = self.thinking;
+        let previous_explicit = self.thinking_explicit;
+        let draft = self.agent.is_none() && self.checkpoint.is_none();
         self.thinking = effort;
+        self.thinking_explicit = true;
         let session = self.agent.as_ref().map(|agent| agent.session().clone());
-        match self.build_agent(session) {
+        let result = if draft {
+            Ok(())
+        } else {
+            self.build_agent(session)
+        };
+        match result {
             Ok(()) => {
                 let _ = self.events.send(UiEvent::ThinkingChanged(effort));
             }
             Err(err) => {
                 self.thinking = previous;
+                self.thinking_explicit = previous_explicit;
                 let _ = self.events.send(UiEvent::Notice(
                     format!("cannot switch the thinking effort: {err:#}"),
                     crate::state::NoticeKind::Error,
@@ -2525,10 +2591,11 @@ mod tests {
             (
                 Worker {
                     cfg,
-                    prefs,
+                    prefs: prefs.clone(),
                     local_workspace: workspace,
                     broker_socket_path: None,
                     prefs_dirty: false,
+                    prefs_saved: config::Prefs::default(),
                     cmds: cmd_rx,
                     events: event_tx,
                     waker: crate::state::Waker::default(),
@@ -2550,6 +2617,7 @@ mod tests {
                     catalog_cards: Vec::new(),
                     model: String::new(),
                     thinking: ThinkingEffort::Medium,
+                    thinking_explicit: false,
                     cancel_flag: None,
                     queued: Vec::new(),
                     busy: false,

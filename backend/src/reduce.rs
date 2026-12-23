@@ -219,6 +219,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.active_session = active_session;
     s.multi_session = s.active_session.is_some() || !s.open_sessions.is_empty();
     s.loading_session = false;
+    s.loading_session_target = None;
     s.environment_connecting = false;
     if s.multi_session {
         s.sync_session_rows();
@@ -291,10 +292,70 @@ pub fn apply_event_with_options(s: &mut BackendState, event: UiEvent, preserve_c
 /// view when the window is showing a different session.
 fn apply_scoped_event(s: &mut BackendState, session: &str, event: UiEvent, preserve_catalog: bool) {
     s.multi_session = true;
+    if let UiEvent::SessionLoadedBackground {
+        rows,
+        checkpoint,
+        cost,
+        usage,
+        model,
+        thinking,
+        workspace,
+    } = event
+    {
+        let saved_ms = s
+            .sessions
+            .iter()
+            .find(|row| row.path.to_string_lossy() == session)
+            .map_or(0, |row| row.saved_ms);
+        let workspace_default = s.cfg.workspace.clone();
+        let default_thinking = s.active.thinking;
+        let view = s
+            .open_sessions
+            .entry(session.to_owned())
+            .or_insert_with(|| SessionView {
+                workspace: workspace_default,
+                thinking: default_thinking,
+                saved_ms,
+                ..SessionView::default()
+            });
+        apply_view_event(
+            view,
+            UiEvent::SessionLoaded {
+                rows,
+                checkpoint,
+                cost,
+                usage,
+                model,
+                thinking,
+                workspace,
+            },
+        );
+        s.sync_session_rows();
+        return;
+    }
     if matches!(&event, UiEvent::SessionLoaded { .. }) {
+        let from_draft =
+            s.active_session.is_none() && !s.loading_session && s.loading_session_target.is_none();
+        let draft_awaiting = from_draft && s.active.awaiting_turn;
+        let draft_queued = if from_draft {
+            std::mem::take(&mut s.active.queued)
+        } else {
+            Vec::new()
+        };
         ensure_active_session(s, session);
         apply_active_event(s, event, preserve_catalog);
+        if from_draft {
+            if draft_awaiting {
+                s.active.awaiting_turn = true;
+            }
+            if !draft_queued.is_empty() {
+                s.active.queued = draft_queued;
+            }
+        }
         s.loading_session = false;
+        if s.loading_session_target.as_deref() == Some(session) {
+            s.loading_session_target = None;
+        }
         s.sync_session_rows();
         return;
     }
@@ -399,13 +460,16 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             );
         }
         UiEvent::PromptFailed { prompt, error } => {
-            if let Some(index) = v.queued.iter().position(|queued| queued.prompt == prompt) {
-                v.queued.remove(index);
-            } else if v.awaiting_turn
+            // A refusal for the awaited first prompt must not pop a later
+            // queued prompt that happens to carry the same text. Awaiting is
+            // older than every queued entry, so match it first.
+            if v.awaiting_turn
                 && matches!(v.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
             {
                 v.awaiting_turn = false;
                 v.rows.pop();
+            } else if let Some(index) = v.queued.iter().position(|queued| queued.prompt == prompt) {
+                v.queued.remove(index);
             }
             v.rows.push(Row::TurnError(error));
             v.outcome = Some(TurnOutcome::Failed);
@@ -480,11 +544,40 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
                     tool.title = Some(title);
                 }
+            } else {
+                // A first-seen update may start after the pending call
+                // (in-progress or completed). Upsert its row here so its
+                // title and result have somewhere to land.
+                v.rows.push(Row::Tool(ToolRow {
+                    id,
+                    name: if name.trim().is_empty() {
+                        "tool".to_owned()
+                    } else {
+                        name
+                    },
+                    title: title.filter(|title| !title.trim().is_empty()),
+                    args: String::new(),
+                    output: String::new(),
+                    exit: None,
+                    error: false,
+                    running: true,
+                }));
             }
         }
         UiEvent::ToolCallArgsDelta { id, delta } => {
             if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
                 tool.args.push_str(&delta);
+            } else {
+                v.rows.push(Row::Tool(ToolRow {
+                    id,
+                    name: "tool".to_owned(),
+                    title: None,
+                    args: delta,
+                    output: String::new(),
+                    exit: None,
+                    error: false,
+                    running: true,
+                }));
             }
         }
         UiEvent::ToolOutputDelta { id, chunk } => {
@@ -499,6 +592,17 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                         .collect();
                     tool.output = keep.join("\n");
                 }
+            } else {
+                v.rows.push(Row::Tool(ToolRow {
+                    id,
+                    name: "tool".to_owned(),
+                    title: None,
+                    args: String::new(),
+                    output: chunk,
+                    exit: None,
+                    error: false,
+                    running: true,
+                }));
             }
         }
         UiEvent::ToolStatusNote { id: _, note: _ } => {}
@@ -513,6 +617,19 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 tool.error = is_error;
                 tool.exit = code;
                 tool.running = false;
+            } else {
+                // A tool that completed before its pending update was
+                // delivered still deserves its row.
+                v.rows.push(Row::Tool(ToolRow {
+                    id,
+                    name: "tool".to_owned(),
+                    title: None,
+                    args: String::new(),
+                    output: content,
+                    exit: code,
+                    error: is_error,
+                    running: false,
+                }));
             }
         }
         UiEvent::Usage(usage) => {
@@ -746,6 +863,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.multi_session = false;
             s.sessions.clear();
             s.loading_session = false;
+            s.loading_session_target = None;
             s.notices.clear();
             s.mcp = McpUi::default();
             s.catalog = CatalogState::Idle;
@@ -757,6 +875,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                 s.cfg.workspace = workspace.clone();
                 s.active.workspace = workspace;
                 s.loading_session = false;
+                s.loading_session_target = None;
                 if s.multi_session {
                     s.sync_session_rows();
                 }
@@ -783,6 +902,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                 ..SessionView::default()
             };
             s.loading_session = false;
+            s.loading_session_target = None;
             if s.multi_session {
                 s.sync_session_rows();
             }
@@ -830,7 +950,10 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.open_sessions.clear();
             s.active_session = None;
             s.multi_session = false;
+            s.loading_session = false;
+            s.loading_session_target = None;
         }
+        UiEvent::SessionLoadedBackground { .. } => {}
         UiEvent::SessionLoaded {
             rows,
             checkpoint,
@@ -867,6 +990,22 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                 s.sync_session_rows();
             } else {
                 stamp_active_workspace(s);
+            }
+        }
+        UiEvent::SessionTitleChanged { session, title } => {
+            for row in &mut s.sessions {
+                if row.path.to_string_lossy() == session {
+                    row.title = title.clone();
+                }
+            }
+            if s.active_session.as_deref() == Some(session.as_str()) {
+                s.active.title = Some(title.clone());
+            }
+            if let Some(view) = s.open_sessions.get_mut(&session) {
+                view.title = Some(title);
+            }
+            if s.multi_session {
+                s.sync_session_rows();
             }
         }
         UiEvent::Sessions(mut rows) => {
@@ -1662,6 +1801,136 @@ mod tests {
         assert_eq!(rows[0].path, std::path::PathBuf::from("old"));
         assert!(!rows[0].active);
         assert_eq!(rows[0].title, "started");
+    }
+
+    #[test]
+    fn prompt_failure_pops_the_awaited_bubble_before_a_same_text_queue_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        record_submission(&mut state, "same".into(), Vec::new(), false);
+        record_submission(&mut state, "same".into(), Vec::new(), true);
+        assert!(state.awaiting_turn);
+        assert_eq!(state.queued.len(), 1);
+        apply_event(
+            &mut state,
+            UiEvent::PromptFailed {
+                prompt: "same".into(),
+                error: "refused".into(),
+            },
+        );
+        assert!(!state.awaiting_turn);
+        assert_eq!(state.queued.len(), 1, "the queued prompt survives");
+        assert!(matches!(state.rows.last(), Some(Row::TurnError(_))));
+    }
+
+    #[test]
+    fn first_prompt_session_loaded_keeps_the_drafts_queued_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        record_submission(&mut state, "first".into(), Vec::new(), false);
+        record_submission(&mut state, "second".into(), Vec::new(), true);
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "new".into(),
+                event: Box::new(UiEvent::SessionLoaded {
+                    rows: vec![Row::User {
+                        text: "first".into(),
+                        images: Vec::new(),
+                    }],
+                    checkpoint: None,
+                    cost: 0.0,
+                    usage: None,
+                    model: None,
+                    thinking: rhema_core::request::ThinkingEffort::Medium,
+                    workspace: None,
+                }),
+            },
+        );
+        assert_eq!(state.active_session.as_deref(), Some("new"));
+        assert!(state.awaiting_turn);
+        assert_eq!(state.queued.len(), 1);
+        assert_eq!(state.queued[0].prompt, "second");
+    }
+
+    #[test]
+    fn a_background_session_load_does_not_replace_the_shown_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "shown".into(),
+                event: Box::new(UiEvent::SessionLoaded {
+                    rows: vec![Row::User {
+                        text: "shown".into(),
+                        images: Vec::new(),
+                    }],
+                    checkpoint: None,
+                    cost: 0.0,
+                    usage: None,
+                    model: None,
+                    thinking: rhema_core::request::ThinkingEffort::Medium,
+                    workspace: None,
+                }),
+            },
+        );
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "background".into(),
+                event: Box::new(UiEvent::SessionLoadedBackground {
+                    rows: vec![Row::User {
+                        text: "background".into(),
+                        images: Vec::new(),
+                    }],
+                    checkpoint: None,
+                    cost: 0.0,
+                    usage: None,
+                    model: None,
+                    thinking: rhema_core::request::ThinkingEffort::Medium,
+                    workspace: None,
+                }),
+            },
+        );
+        assert_eq!(state.active_session.as_deref(), Some("shown"));
+        assert_eq!(state.active.rows.len(), 1);
+        let hidden = state
+            .open_sessions
+            .get("background")
+            .expect("background session is open");
+        assert_eq!(hidden.rows.len(), 1);
+    }
+
+    #[test]
+    fn tool_updates_upsert_rows_for_omitted_and_completed_first_seen_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        apply_event(
+            &mut state,
+            UiEvent::ToolCallName {
+                id: "call".into(),
+                name: "bash".into(),
+                title: Some("Ran a command".into()),
+            },
+        );
+        assert!(matches!(
+            state.rows.last(),
+            Some(Row::Tool(tool)) if tool.id == "call" && tool.name == "bash" && tool.running
+        ));
+        apply_event(
+            &mut state,
+            UiEvent::ToolResult {
+                id: "late".into(),
+                content: "ok".into(),
+                is_error: false,
+                code: Some(0),
+            },
+        );
+        assert!(matches!(
+            state.rows.last(),
+            Some(Row::Tool(tool)) if tool.id == "late" && tool.output == "ok" && !tool.running
+        ));
     }
 
     #[test]

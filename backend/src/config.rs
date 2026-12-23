@@ -3,6 +3,7 @@
 //! cache, and the desktop's own tiny preference file.
 
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -29,11 +30,45 @@ pub struct Cfg {
     pub workspace: PathBuf,
 }
 
+/// Advisory lock held over one desktop-owned JSON/YAML update. The lock
+/// file is separate from the data file because the data write uses an
+/// atomic rename. The OS drops the lock when the guard closes.
+pub struct FileGuard {
+    _file: File,
+}
+
+fn acquire_file_lock(path: &Path) -> Result<FileGuard> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("cannot create the config directory")?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("cannot open the lock {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(FileGuard { _file: file })
+}
+
+fn config_lock_path(home: &Home) -> PathBuf {
+    home.config.join("config.lock")
+}
+
+fn prefs_lock_path(home: &Home) -> PathBuf {
+    home.config.join("desktop.json.lock")
+}
+
+fn drafts_lock_path(home: &Home) -> PathBuf {
+    home.config.join("desktop-drafts.json.lock")
+}
+
 impl Cfg {
-    /// Boots the config: discovers the home, loads the document,
-    /// migrates literal keys into the secret store, and picks the
-    /// profile this workspace last used (the default profile when none
-    /// can serve, the TUI's own startup order).
+    /// Boots the config: discovers the home, loads the document, and
+    /// picks the profile this workspace last used (the default profile
+    /// when none can serve, the TUI's own startup order).
     /// The config without touching the secret store: file reads only,
     /// so the window opens before the keychain can block startup. The
     /// worker reboots with [`Cfg::boot`] and reports the full config.
@@ -50,9 +85,8 @@ impl Cfg {
 
     pub fn boot(workspace: &Path) -> Result<Self> {
         let home = Home::discover().context("cannot discover the rhema config home")?;
-        let mut doc = SettingsDocument::load().context("cannot read the rhema config")?;
+        let doc = SettingsDocument::load().context("cannot read the rhema config")?;
         let secrets = home.secret_store();
-        doc.settings.migrate_secrets(secrets.as_ref());
         let profile_name = startup_profile(&doc, workspace, Some(secrets.as_ref()));
         Ok(Cfg {
             home,
@@ -70,8 +104,37 @@ impl Cfg {
     /// Persists the document (the whole file, other consumers' keys
     /// carried through `rest`).
     pub fn save(&self) -> Result<()> {
+        let _guard = acquire_file_lock(&config_lock_path(&self.home))?;
+        self.save_locked()
+    }
+
+    pub(crate) fn save_locked(&self) -> Result<()> {
         SettingsDocument::save_to(&self.home.config_file(), &self.doc)
             .context("cannot save the rhema config")
+    }
+
+    /// Acquires the config lock and reloads the latest document so a
+    /// command mutates the file other windows already updated instead of
+    /// overwriting their changes with this worker's older copy.
+    pub fn lock_and_reload(&mut self) -> Result<FileGuard> {
+        let guard = acquire_file_lock(&config_lock_path(&self.home))?;
+        self.doc = SettingsDocument::load_from(&self.home.config_file())
+            .context("cannot read the rhema config")?;
+        Ok(guard)
+    }
+
+    /// Whether any instance in the document still references `secret_ref`.
+    pub fn secret_ref_in_use(&self, secret_ref: &str) -> bool {
+        fn walk(value: &serde_json::Value, id: &str) -> bool {
+            match value {
+                serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
+                    (key == "secret_ref" && value.as_str() == Some(id)) || walk(value, id)
+                }),
+                serde_json::Value::Array(values) => values.iter().any(|value| walk(value, id)),
+                _ => false,
+            }
+        }
+        serde_json::to_value(&self.doc).is_ok_and(|doc| walk(&doc, secret_ref))
     }
 
     /// Every configured profile, sorted by name, with the facts the
@@ -103,23 +166,25 @@ impl Cfg {
         if name.is_empty() {
             anyhow::bail!("a profile needs a name");
         }
+        let _guard = self.lock_and_reload()?;
         if self.doc.settings.profiles.contains_key(&name) {
             anyhow::bail!("a profile named {name} already exists");
         }
         self.doc.settings.profiles.insert(name, Profile::default());
-        self.save()
+        self.save_locked()
     }
 
     /// Switches the active profile and remembers it for this workspace,
     /// the same `last_profile_by_workspace` map the terminal writes.
     pub fn select_profile(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
+        let _guard = self.lock_and_reload()?;
         if !self.doc.settings.profiles.contains_key(name) {
             anyhow::bail!("no profile named {name}");
         }
         self.profile_name = name.to_owned();
         self.remember_profile(name);
-        self.save()
+        self.save_locked()
     }
 
     /// Records the profile this workspace last used. Ancestor lookup
@@ -162,6 +227,7 @@ impl Cfg {
         key: &str,
         base_url: &str,
     ) -> Result<()> {
+        let _guard = self.lock_and_reload()?;
         let secrets = self.home.secret_store();
         let mut instance = ProviderInstance {
             provider: kind.to_owned(),
@@ -187,30 +253,37 @@ impl Cfg {
                 profile.provider = Some(kind.to_owned());
                 profile.instance = Some(name.to_owned());
             });
-        self.save()
+        self.save_locked()
     }
 
-    /// Removes an instance from the running profile; clears its secret.
+    /// Removes an instance from the running profile; clears its secret
+    /// after the config save succeeds and only when no instance still uses it.
     pub fn remove_instance(&mut self, name: &str) -> Result<()> {
+        let _guard = self.lock_and_reload()?;
         let secrets = self.home.secret_store();
         let mut profile = self.profile();
-        if let Some(instance) = profile.remove_instance(name)
-            && let Some(secret_ref) = &instance.secret_ref
-        {
-            let _ = secrets.delete(secret_ref);
-        }
+        let removed_secret = profile
+            .remove_instance(name)
+            .and_then(|instance| instance.secret_ref);
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |stored| {
                 *stored = profile.clone();
             });
-        self.save()
+        self.save_locked()?;
+        if let Some(secret_ref) = removed_secret
+            && !self.secret_ref_in_use(&secret_ref)
+        {
+            let _ = secrets.delete(&secret_ref);
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(feature = "embedded"), allow(dead_code))]
     /// Points the profile at an instance's model: the instance and its
     /// kind become active, the model id is stored bare.
     pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
+        let _guard = self.lock_and_reload()?;
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |profile| {
@@ -218,7 +291,7 @@ impl Cfg {
                 profile.provider = Some(kind.to_owned());
                 profile.model = Some(model.to_owned());
             });
-        self.save()
+        self.save_locked()
     }
 }
 
@@ -477,7 +550,7 @@ fn json_string_head(raw: &str) -> String {
 
 /// The desktop's own preferences, beside the shared config: things the
 /// terminal has no use for.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, Default)]
 pub struct Prefs {
     #[serde(default)]
     pub appearance: Option<Appearance>,
@@ -616,16 +689,150 @@ fn sanitize_prefs(mut prefs: Prefs) -> Prefs {
     prefs
 }
 
-/// Persists the prefs; best effort. A unique same-directory temporary file
-/// prevents concurrent windows from colliding, and rename keeps readers from
-/// seeing partial JSON.
+/// Persists the prefs; best effort. The lock serializes windows and the
+/// atomic rename keeps readers from seeing partial JSON.
 pub fn save_prefs(home: &Home, prefs: &Prefs) {
+    let Ok(_guard) = acquire_file_lock(&prefs_lock_path(home)) else {
+        return;
+    };
     write_json_file(&prefs_file(home), prefs);
+}
+
+/// Merges the fields this process changed between `before` and `after`
+/// into the latest on-disk preferences, under the preferences lock. A
+/// second window therefore keeps the fields it changed while this one
+/// updated different fields or map entries.
+pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
+    let Ok(_guard) = acquire_file_lock(&prefs_lock_path(home)) else {
+        return after.clone();
+    };
+    let mut disk = load_prefs(home);
+    if before.appearance != after.appearance {
+        disk.appearance = after.appearance;
+    }
+    if before.sidebar_open != after.sidebar_open {
+        disk.sidebar_open = after.sidebar_open;
+    }
+    if before.collapsed_workspaces != after.collapsed_workspaces {
+        disk.collapsed_workspaces = after.collapsed_workspaces.clone();
+    }
+    if before.show_older_workspaces != after.show_older_workspaces {
+        disk.show_older_workspaces = after.show_older_workspaces.clone();
+    }
+    if before.window_size != after.window_size {
+        disk.window_size = after.window_size;
+    }
+    if before.content_font != after.content_font {
+        disk.content_font = after.content_font.clone();
+    }
+    if before.content_size != after.content_size {
+        disk.content_size = after.content_size;
+    }
+    if before.active_environment != after.active_environment {
+        disk.active_environment = after.active_environment.clone();
+    }
+    if before.chatgpt_host_id != after.chatgpt_host_id {
+        disk.chatgpt_host_id = after.chatgpt_host_id.clone();
+    }
+    if before.favorite_models != after.favorite_models {
+        disk.favorite_models = after.favorite_models.clone();
+    }
+    merge_environments(before, after, &mut disk);
+    merge_string_map(
+        &before.environment_models,
+        &after.environment_models,
+        &mut disk.environment_models,
+    );
+    merge_string_map(
+        &before.session_titles,
+        &after.session_titles,
+        &mut disk.session_titles,
+    );
+    write_json_file(&prefs_file(home), &disk);
+    disk
+}
+
+fn merge_environments(before: &Prefs, after: &Prefs, disk: &mut Prefs) {
+    if before.environments == after.environments {
+        return;
+    }
+    let previous: BTreeMap<&str, &crate::remote::RemoteEnvironment> = before
+        .environments
+        .iter()
+        .map(|environment| (environment.name.as_str(), environment))
+        .collect();
+    let current: BTreeMap<&str, &crate::remote::RemoteEnvironment> = after
+        .environments
+        .iter()
+        .map(|environment| (environment.name.as_str(), environment))
+        .collect();
+    for (name, environment) in &current {
+        if previous.get(name) != Some(environment) {
+            if let Some(slot) = disk
+                .environments
+                .iter_mut()
+                .find(|stored| stored.name == *name)
+            {
+                *slot = (*environment).clone();
+            } else {
+                disk.environments.push((*environment).clone());
+            }
+        }
+    }
+    for name in previous.keys().filter(|name| !current.contains_key(*name)) {
+        disk.environments.retain(|stored| stored.name != *name);
+    }
+}
+
+fn merge_string_map(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    disk: &mut BTreeMap<String, String>,
+) {
+    for (key, value) in after {
+        if before.get(key) != Some(value) {
+            disk.insert(key.clone(), value.clone());
+        }
+    }
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            disk.remove(key);
+        }
+    }
 }
 
 /// Persists the session drafts; best effort and atomic like the prefs.
 pub fn save_drafts(home: &Home, drafts: &BTreeMap<String, SavedDraft>) {
+    let Ok(_guard) = acquire_file_lock(&drafts_lock_path(home)) else {
+        return;
+    };
     write_json_file(&drafts_file(home), drafts);
+}
+
+/// Merges this window's draft changes into the latest on-disk drafts
+/// under the drafts lock. Cleared drafts are removed only when no other
+/// window has since written a newer value for the same id.
+pub fn merge_drafts(
+    home: &Home,
+    before: &BTreeMap<String, SavedDraft>,
+    after: &BTreeMap<String, SavedDraft>,
+) -> BTreeMap<String, SavedDraft> {
+    let Ok(_guard) = acquire_file_lock(&drafts_lock_path(home)) else {
+        return after.clone();
+    };
+    let mut disk = load_drafts(home);
+    for (id, draft) in after {
+        if before.get(id) != Some(draft) {
+            disk.insert(id.clone(), draft.clone());
+        }
+    }
+    for (id, draft) in before {
+        if !after.contains_key(id) && disk.get(id) == Some(draft) {
+            disk.remove(id);
+        }
+    }
+    write_json_file(&drafts_file(home), &disk);
+    disk
 }
 
 fn write_json_file(path: &Path, value: &impl serde::Serialize) {
@@ -807,6 +1014,78 @@ mod prefs_tests {
                 .map(String::as_str),
             Some("Release checklist")
         );
+    }
+
+    #[test]
+    fn concurrent_profile_creates_merge_instead_of_losing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let handles: Vec<_> = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    let mut cfg = Cfg {
+                        home: Home::under_home(&root),
+                        doc: SettingsDocument::default(),
+                        profile_name: rhema_config::DEFAULT_PROFILE.to_owned(),
+                        workspace: root.join("project"),
+                    };
+                    cfg.add_profile(name).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cfg = Cfg {
+            home: Home::under_home(&root),
+            doc: SettingsDocument::default(),
+            profile_name: rhema_config::DEFAULT_PROFILE.to_owned(),
+            workspace: root.join("project"),
+        };
+        let saved = SettingsDocument::load_from(&cfg.home.config_file()).unwrap();
+        assert!(saved.settings.profiles.contains_key("one"));
+        assert!(saved.settings.profiles.contains_key("two"));
+    }
+
+    #[test]
+    fn pref_and_draft_merges_keep_another_windows_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under_home(dir.path());
+        let base = Prefs::default();
+        let mut first = base.clone();
+        first.favorite_models.push("openai/gpt".into());
+        let mut second = base.clone();
+        second.content_font = Some("Inter".into());
+        let after_first = merge_prefs(&home, &base, &first);
+        assert_eq!(after_first.favorite_models, vec!["openai/gpt".to_owned()]);
+        let merged = merge_prefs(&home, &base, &second);
+        assert_eq!(merged.favorite_models, vec!["openai/gpt".to_owned()]);
+        assert_eq!(merged.content_font.as_deref(), Some("Inter"));
+
+        let empty = BTreeMap::new();
+        let mut one = empty.clone();
+        one.insert(
+            "a".to_owned(),
+            SavedDraft {
+                text: "one".into(),
+                images: Vec::new(),
+            },
+        );
+        let mut two = empty.clone();
+        two.insert(
+            "b".to_owned(),
+            SavedDraft {
+                text: "two".into(),
+                images: Vec::new(),
+            },
+        );
+        merge_drafts(&home, &empty, &one);
+        let merged = merge_drafts(&home, &empty, &two);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged["a"].text, "one");
+        assert_eq!(merged["b"].text, "two");
     }
 
     #[test]

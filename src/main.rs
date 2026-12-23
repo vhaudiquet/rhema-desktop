@@ -688,9 +688,12 @@ fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraf
 }
 
 /// Writes the unsent drafts to disk so they survive a restart and
-/// show again when their session is opened.
-pub(crate) fn persist_drafts(s: &App) {
-    config::save_drafts(&s.cfg.home, &saved_drafts(s));
+/// show again when their session is opened. Only this window's changes
+/// merge into the shared file, keeping another window's drafts.
+pub(crate) fn persist_drafts(s: &mut App) {
+    let current = saved_drafts(s);
+    let merged = config::merge_drafts(&s.cfg.home, &s.saved_drafts_on_disk, &current);
+    s.saved_drafts_on_disk = merged;
 }
 
 fn initial_state(
@@ -704,7 +707,9 @@ fn initial_state(
     let sidebar_open = prefs.sidebar_open.unwrap_or(true);
     let appearance = prefs.appearance.unwrap_or(palette::Appearance::Dark);
     let content_size = prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT);
-    let drafts = config::load_drafts(&cfg.home)
+    let saved_drafts_on_disk = config::load_drafts(&cfg.home);
+    let drafts = saved_drafts_on_disk
+        .clone()
         .into_iter()
         .filter_map(|(id, saved)| {
             let draft = draft_from_saved(saved);
@@ -738,6 +743,7 @@ fn initial_state(
         palette: state::CommandPalette::default(),
         pending: Vec::new(),
         drafts,
+        saved_drafts_on_disk,
         images: None,
         previews: std::collections::HashMap::new(),
         markdown_images,
@@ -1399,6 +1405,8 @@ pub(crate) fn switch_to_open_session(s: &mut App, key: &str) -> bool {
     if !s.switch_session(key) {
         return false;
     }
+    s.loading_session = false;
+    s.loading_session_target = None;
     stash_draft(s, before.as_deref());
     let after = s.active_session.clone();
     restore_draft(s, after.as_deref());
@@ -1553,10 +1561,14 @@ use rhema_desktop_backend::reduce::{
     steer_transcript, submit_transcript,
 };
 
-/// Sends UI-owned preference fields to the worker, which merges them with
-/// its live environment metadata and scoped models, then writes the prefs file.
+/// Merges this window's changed preference fields into the shared prefs
+/// file under the cross-process lock, then sends the merged snapshot to
+/// the worker, which merges its live environment metadata and models.
 pub(crate) fn save_ui_prefs(s: &mut App) {
-    let _ = s.cmds.send(Cmd::PrefsChanged(Box::new(s.prefs.clone())));
+    let merged = config::merge_prefs(&s.cfg.home, &s.prefs_base, &s.prefs);
+    s.prefs = merged.clone();
+    s.prefs_base = merged.clone();
+    let _ = s.cmds.send(Cmd::PrefsChanged(Box::new(merged)));
 }
 
 fn now_ms() -> u64 {

@@ -427,8 +427,10 @@ fn postures(host: Option<&str>, network: Option<bool>) -> BwrapSettings {
 /// Nothing is rebuilt here: the worker decides when the backend
 /// restarts.
 pub fn apply(cfg: &mut Cfg, command: Command) -> anyhow::Result<()> {
+    let _guard = cfg.lock_and_reload()?;
     let secrets = cfg.home.secret_store();
     let profile_name = cfg.profile_name.clone();
+    let mut removed_secrets: Vec<String> = Vec::new();
     match command {
         Command::ToggleSkill { name } => {
             let name = name.trim().to_owned();
@@ -525,7 +527,7 @@ pub fn apply(cfg: &mut Cfg, command: Command) -> anyhow::Result<()> {
             if let Some(removed) = removed
                 && let Some(id) = removed.secret_ref
             {
-                let _ = secrets.delete(&id);
+                removed_secrets.push(id);
             }
         }
         Command::MoveWebsearch { name, up } => {
@@ -652,7 +654,7 @@ pub fn apply(cfg: &mut Cfg, command: Command) -> anyhow::Result<()> {
             if let Some(removed) = removed
                 && let Some(id) = removed.secret_ref
             {
-                let _ = secrets.delete(&id);
+                removed_secrets.push(id);
             }
         }
         Command::SetDefaultDecision { name } => {
@@ -758,7 +760,13 @@ pub fn apply(cfg: &mut Cfg, command: Command) -> anyhow::Result<()> {
             }
         }
     }
-    cfg.save()
+    cfg.save_locked()?;
+    for id in removed_secrets {
+        if !cfg.secret_ref_in_use(&id) {
+            let _ = secrets.delete(&id);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

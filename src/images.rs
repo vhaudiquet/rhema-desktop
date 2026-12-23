@@ -1178,7 +1178,11 @@ mod tests {
         let sources: Vec<String> = (0..5).map(|n| format!("shot{n}.png")).collect();
         let mut ready = [false; 5];
         let mut requests = 0;
-        for _ in 0..200 {
+        // Decoding happens on worker threads. Poll until they settle with
+        // a real deadline rather than a fixed loop count that can expire
+        // first on a loaded machine.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
             // Each render asks the gallery for every item, as `gallery::view` does.
             for (n, src) in sources.iter().enumerate() {
                 if let Some(image) = images.image_for(&cache, workspace, src, "ref")
@@ -1192,7 +1196,7 @@ mod tests {
                 images.complete(&cache, request, Some(b64.clone()), None);
             }
             images.poll();
-            if ready.iter().all(|&done| done) {
+            if ready.iter().all(|&done| done) || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));

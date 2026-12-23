@@ -1138,6 +1138,7 @@ fn session_row(
                     crate::switch_to_open_session(s, &press_key);
                 } else if !s.loading_session {
                     s.loading_session = true;
+                    s.loading_session_target = Some(press_key.clone());
                     let _ = s.cmds.send(crate::state::Cmd::Resume(press_path.clone()));
                 }
             })
@@ -1207,23 +1208,38 @@ fn session_row(
     } else {
         (metadata, t.text3)
     };
-    let status_line = if show_workspace {
+    content = if show_workspace {
         let project = workspace_label(session.workspace.as_deref(), s.workspace_home.as_deref());
-        format!("{project} · {status}")
+        content.child(
+            rune::row()
+                .w_full()
+                .min_w(0.0)
+                .gap(space::S2)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(project)
+                        .font(type_::MONO_CAPTION.mono())
+                        .color(t.text3)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(status)
+                        .font(type_::MONO_CAPTION.mono())
+                        .color(status_color),
+                ),
+        )
     } else {
-        status.clone()
+        content.child(
+            text(status)
+                .font(type_::MONO_CAPTION.mono())
+                .color(status_color)
+                .truncate()
+                .w_full(),
+        )
     };
-    let status_start = status_line.len() - status.len();
-    content = content.child(
-        text(status_line)
-            .font(type_::MONO_CAPTION.mono())
-            .color(t.text3)
-            .truncate()
-            .w_full()
-            .spans(
-                [rune::Span::new(status_start, status_start + status.len()).color(status_color)],
-            ),
-    );
     row = row.child(content);
     row
 }

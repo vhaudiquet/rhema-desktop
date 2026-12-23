@@ -435,7 +435,13 @@ pub struct BackendState {
     /// here either has no allowance endpoint or has not reported yet.
     pub provider_allowances: BTreeMap<String, ProviderAllowance>,
     pub prefs: crate::config::Prefs,
+    /// The preferences this window last merged/sent, the base for a
+    /// field-level delta into the shared prefs file.
+    pub prefs_base: crate::config::Prefs,
     pub environment_connecting: bool,
+    /// The saved session a window is waiting to resume. A first-prompt
+    /// SessionLoaded for another session must not activate over it.
+    pub loading_session_target: Option<String>,
 }
 
 impl std::ops::Deref for BackendState {
@@ -462,6 +468,7 @@ impl BackendState {
             ..SessionView::default()
         };
         let capabilities = Some(crate::capabilities::Snapshot::from_cfg(&cfg));
+        let prefs_base = prefs.clone();
         Self {
             cfg,
             workspace_home,
@@ -482,7 +489,9 @@ impl BackendState {
             profile_name: None,
             provider_allowances: BTreeMap::new(),
             prefs,
+            prefs_base,
             environment_connecting: false,
+            loading_session_target: None,
         }
     }
 
@@ -1143,8 +1152,26 @@ pub enum UiEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace: Option<PathBuf>,
     },
+    /// A first-prompt session was created while the user had already
+    /// selected another session or draft. Its transcript belongs in the
+    /// open-session map, without pulling the shown view back to it.
+    SessionLoadedBackground {
+        rows: Vec<Row>,
+        checkpoint: Option<PathBuf>,
+        cost: f64,
+        usage: Option<Usage>,
+        model: Option<String>,
+        thinking: ThinkingEffort,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<PathBuf>,
+    },
     /// The saved-session list.
     Sessions(Vec<SessionRow>),
+    /// One session's title changed (generated title arrived, rename).
+    SessionTitleChanged {
+        session: String,
+        title: String,
+    },
 }
 
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;

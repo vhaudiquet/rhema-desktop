@@ -1274,11 +1274,6 @@ struct Watch {
     /// Jobs currently running, in first-seen order, with the row as it
     /// was first seen: a finish announces the command it started with.
     running: Vec<(String, rhema_bash::jobs::JobRow)>,
-    /// Ids whose end this subscription already minted. One end's
-    /// event tail (`job_stopped`, then the `job_removed` a later
-    /// `job rm` fires) stays one finish; a restart's `job_started`
-    /// clears the id, because a new run deserves its own finish.
-    finished: HashSet<String>,
 }
 
 impl Watch {
@@ -1342,7 +1337,6 @@ fn on_event(
     let id = event.row.id.as_str();
     match event.kind {
         EventKind::Added | EventKind::Started => {
-            watch.finished.remove(id);
             if !watch.is_tracked(id) {
                 watch
                     .running
@@ -1359,7 +1353,6 @@ fn on_event(
                 .find(|(tracked, _)| tracked == id)
                 .map(|(_, row)| row.clone());
             watch.untrack(id);
-            watch.finished.insert(event.row.id.clone());
             if stopped.contains(id) {
                 // The model ordered this end; the stop's own output
                 // was the confirmation. No finish, no announcement.

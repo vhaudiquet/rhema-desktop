@@ -823,6 +823,10 @@ pub struct App {
     pub pending: Vec<PendingImage>,
     /// Unsent composer text and attachments, keyed by session id.
     pub drafts: HashMap<String, ComposerDraft>,
+    /// The draft map this window last wrote to disk, so a save merges
+    /// only this window's changes into another window's drafts.
+    pub saved_drafts_on_disk:
+        std::collections::BTreeMap<String, rhema_desktop_backend::config::SavedDraft>,
     pub images: Option<Arc<rune::ImageCache>>,
     /// Decoded sent-image previews, keyed by their inline base64 data.
     pub previews: HashMap<String, rune::Pixels>,
@@ -1108,6 +1112,7 @@ impl App {
             crate::switch_to_open_session(self, &key);
         } else if !self.loading_session {
             self.loading_session = true;
+            self.loading_session_target = Some(key);
             let _ = self.cmds.send(Cmd::Resume(path));
         }
     }

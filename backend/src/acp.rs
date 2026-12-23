@@ -137,6 +137,16 @@ enum Cmd {
     Shutdown,
 }
 
+/// The choices a rebuilt connection restores for an unsent draft: the
+/// model and effort the user picked before its first prompt created a
+/// session. A handshake exits in draft mode instead of replacing it
+/// with a fresh empty session.
+#[derive(Clone, Debug, Default)]
+pub struct DraftSeed {
+    pub preferred_model: Option<String>,
+    pub pending_effort: Option<ThinkingEffort>,
+}
+
 /// One open session's connection-side state. The window keeps the
 /// displayed transcript; the connection keeps the protocol facts an
 /// event needs to reduce into that session's view.
@@ -225,6 +235,10 @@ struct Core {
     /// A thinking effort chosen while the window shows a draft, applied
     /// when the draft's first prompt creates its session.
     pending_effort: Option<ThinkingEffort>,
+    /// Bumped whenever the user selects another session or starts a draft.
+    /// A first prompt that finishes session/new after that must not pull
+    /// the view back to the session it created.
+    selection_epoch: u64,
 }
 
 impl Core {
@@ -421,13 +435,14 @@ impl Acp {
         generation: u64,
         profile: Option<String>,
         resume_on_start: Option<String>,
+        draft_seed: Option<DraftSeed>,
     ) -> Result<Acp> {
         let (command, args) = command_line(profile.as_deref());
         let mut config = AcpAgentConfig::new(command);
         if !args.is_empty() {
             config = config.args(args);
         }
-        start_body_with_resume(
+        start_body_with_options(
             handle,
             workspace,
             events,
@@ -435,6 +450,7 @@ impl Acp {
             AcpAgent::new(config),
             generation,
             resume_on_start,
+            draft_seed,
         )
     }
 
@@ -480,10 +496,25 @@ impl Acp {
         session(&self.shared)
     }
 
+    /// The model and effort choices a fresh connection should restore for
+    /// an unsent draft (when no session is selected).
+    pub fn draft_seed(&self) -> Option<DraftSeed> {
+        let core = self.shared.core();
+        core.selected.is_none().then(|| DraftSeed {
+            preferred_model: core.preferred_model.clone(),
+            pending_effort: core.pending_effort,
+        })
+    }
+
     /// Makes `session` the target of commands that carry no session id
     /// of their own. Switching the shown session in the window calls it.
     pub fn select_session(&self, session: Option<String>) {
-        self.shared.core().selected = session;
+        let mut core = self.shared.core();
+        if core.selected != session {
+            core.selection_epoch = core.selection_epoch.wrapping_add(1);
+        }
+        core.selected = session;
+        core.pending_effort = None;
     }
 
     /// Sends a prompt to the selected session. A negotiated agent steers
@@ -585,6 +616,11 @@ impl Acp {
     /// Loads a saved session, the id the sidebar listed. In ACP mode
     /// the sidebar's "path" is the agent's session id, opaque here.
     pub fn resume(&self, id: String) {
+        {
+            let mut core = self.shared.core();
+            core.selection_epoch = core.selection_epoch.wrapping_add(1);
+            core.pending_effort = None;
+        }
         let _ = self.cmds.send(Cmd::Resume(id));
     }
 
@@ -605,8 +641,19 @@ impl Acp {
     /// away, before the command loop handles the new-session command.
     fn begin_draft(&self, workspace: PathBuf) {
         let mut core = self.shared.core();
+        // A new draft starts with the effort shown by the session the
+        // user was looking at, not the connection's default.
+        if let Some(effort) = core
+            .selected
+            .as_ref()
+            .and_then(|id| core.sessions.get(id))
+            .map(|entry| effort_from_options(&entry.options))
+        {
+            core.pending_effort = Some(effort);
+        }
         core.selected = None;
         core.current_workspace = Some(workspace);
+        core.selection_epoch = core.selection_epoch.wrapping_add(1);
     }
 
     /// Switches the selected session's model with the picker's
@@ -697,6 +744,7 @@ fn start_body<T: ConnectTo<Client> + 'static>(
     )
 }
 
+#[cfg(test)]
 fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
     handle: &tokio::runtime::Handle,
     workspace: PathBuf,
@@ -705,6 +753,29 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
     transport: T,
     generation: u64,
     resume_on_start: Option<String>,
+) -> Result<Acp> {
+    start_body_with_options(
+        handle,
+        workspace,
+        events,
+        waker,
+        transport,
+        generation,
+        resume_on_start,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_body_with_options<T: ConnectTo<Client> + 'static>(
+    handle: &tokio::runtime::Handle,
+    workspace: PathBuf,
+    events: Sender<UiEvent>,
+    waker: crate::state::Waker,
+    transport: T,
+    generation: u64,
+    resume_on_start: Option<String>,
+    draft_seed: Option<DraftSeed>,
 ) -> Result<Acp> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
     let busy = Arc::new(AtomicBool::new(false));
@@ -757,8 +828,13 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
             .connect_with(
                 transport,
                 move |cx: ConnectionTo<agent_client_protocol::Agent>| async move {
-                    if let Err(report) =
-                        handshake(&cx, &connect_shared, resume_on_start.as_deref()).await
+                    if let Err(report) = handshake(
+                        &cx,
+                        &connect_shared,
+                        resume_on_start.as_deref(),
+                        draft_seed.as_ref(),
+                    )
+                    .await
                     {
                         signal_ready(&connect_ready, Err(anyhow::anyhow!("{report}")));
                         return Err(AcpError::internal_error());
@@ -821,6 +897,11 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
     }
 }
 
+/// Marks a session/resume failure that means the saved id no longer exists
+/// (the agent answered method-not-found/resource-not-found). The worker
+/// retries fresh only for this path, never for an arbitrary handshake error.
+pub(crate) const RESUME_MISSING: &str = "session/resume: missing saved session";
+
 /// The optional Rhema features negotiated in initialize's `_meta`.
 /// Version mismatch and malformed values mean "not available".
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -864,6 +945,7 @@ async fn handshake(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Shared,
     resume_on_start: Option<&str>,
+    draft_seed: Option<&DraftSeed>,
 ) -> std::result::Result<(), String> {
     let initialize: InitializeResponse = cx
         .send_request(InitializeRequest::new(
@@ -910,8 +992,33 @@ async fn handshake(
     if let Some(id) = resume_on_start {
         let resumed = resume_session_request(cx, shared, id.to_owned())
             .await
-            .map_err(|err| format!("session/resume: {err}"))?;
+            .map_err(|err| {
+                if err.starts_with(RESUME_MISSING) {
+                    err
+                } else {
+                    format!("session/resume: {err}")
+                }
+            })?;
         emit_resumed_session(shared, resumed, Some(extensions.mcp));
+        return Ok(());
+    }
+    if let Some(seed) = draft_seed {
+        let workspace = shared.workspace();
+        {
+            let mut core = shared.core();
+            core.selected = None;
+            core.current_workspace = Some(workspace.clone());
+            if let Some(model) = seed.preferred_model.clone() {
+                core.preferred_model = Some(model);
+            }
+            if let Some(effort) = seed.pending_effort {
+                core.pending_effort = Some(effort);
+            }
+        }
+        shared.emit(UiEvent::SessionDraft { workspace });
+        shared.emit(UiEvent::McpSupport(extensions.mcp));
+        shared.refresh_busy();
+        let _ = shared.cmds.send(Cmd::List);
         return Ok(());
     }
     let workspace = shared.workspace();
@@ -1178,11 +1285,52 @@ fn spawn_prompt(
     images: Vec<rhema_core::message::Image>,
     done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
-    let cx = cx.clone();
+    // Publish the prompt request before returning to the command loop.
+    // `block_task` enqueues it during this call (not when first polled), so
+    // a Cancel handled next can only follow the request instead of beating
+    // a spawned task that has not started yet.
+    let prepared = if session.is_empty() || !shared.core().sessions.contains_key(&session) {
+        Err("no session is open".to_owned())
+    } else if !images.is_empty() && !shared.core().images_supported {
+        Err("the agent does not accept image prompts".to_owned())
+    } else {
+        let mut blocks = Vec::new();
+        if !prompt.is_empty() {
+            blocks.push(ContentBlock::Text(TextContent::new(prompt.clone())));
+        }
+        for image in &images {
+            blocks.push(ContentBlock::Image(ImageContent::new(
+                image.inline_data().unwrap_or_default().to_owned(),
+                image.media_type.as_str(),
+            )));
+        }
+        Ok(cx
+            .send_request(PromptRequest::new(session.clone(), blocks))
+            .block_task())
+    };
+    let response = match prepared {
+        Ok(response) => response,
+        Err(error) => {
+            prompt_failed(shared, &session, prompt, error);
+            let _ = done.send((session, false));
+            return;
+        }
+    };
     let shared = shared.clone();
     let done = done.clone();
     tokio::spawn(async move {
-        let accepted = prompt_request(&cx, &shared, &session, prompt, images).await;
+        let accepted = match response.await {
+            Ok(_) => true,
+            Err(err) => {
+                prompt_failed(
+                    &shared,
+                    &session,
+                    prompt,
+                    format!("the agent refused the prompt: {err}"),
+                );
+                false
+            }
+        };
         let _ = done.send((session, accepted));
     });
 }
@@ -1562,57 +1710,6 @@ async fn mcp_request(
     }
 }
 
-/// One prompt: acceptance is the response, the turn is the stream. An
-/// error response (a bad image, an unknown session) is that prompt's
-/// failure, not the connection's, so the loop stays.
-async fn prompt_request(
-    cx: &ConnectionTo<agent_client_protocol::Agent>,
-    shared: &Shared,
-    session_id: &str,
-    prompt: String,
-    images: Vec<rhema_core::message::Image>,
-) -> bool {
-    if session_id.is_empty() || !shared.core().sessions.contains_key(session_id) {
-        prompt_failed(shared, session_id, prompt, "no session is open".to_owned());
-        return false;
-    }
-    if !images.is_empty() && !shared.core().images_supported {
-        prompt_failed(
-            shared,
-            session_id,
-            prompt,
-            "the agent does not accept image prompts".to_owned(),
-        );
-        return false;
-    }
-    let mut blocks = Vec::new();
-    if !prompt.is_empty() {
-        blocks.push(ContentBlock::Text(TextContent::new(prompt.clone())));
-    }
-    for image in images {
-        blocks.push(ContentBlock::Image(ImageContent::new(
-            image.inline_data().unwrap_or_default().to_owned(),
-            image.media_type.as_str(),
-        )));
-    }
-    match cx
-        .send_request(PromptRequest::new(session_id.to_owned(), blocks))
-        .block_task()
-        .await
-    {
-        Ok(_) => true,
-        Err(err) => {
-            prompt_failed(
-                shared,
-                session_id,
-                prompt,
-                format!("the agent refused the prompt: {err}"),
-            );
-            false
-        }
-    }
-}
-
 /// Releases one acceptance and removes its bubble after a refusal.
 fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) {
     {
@@ -1655,6 +1752,16 @@ async fn start_session_for_prompt(
     prompt: &str,
     images: &[rhema_core::message::Image],
 ) -> Option<String> {
+    if !images.is_empty() && !shared.core().images_supported {
+        prompt_failed(
+            shared,
+            "",
+            prompt.to_owned(),
+            "the agent does not accept image prompts".to_owned(),
+        );
+        return None;
+    }
+    let selection_epoch = shared.core().selection_epoch;
     let workspace = shared.workspace();
     let session: NewSessionResponse = match cx
         .send_request(NewSessionRequest::new(workspace.clone()))
@@ -1763,13 +1870,16 @@ async fn start_session_for_prompt(
         if let Some(options) = options {
             core.session_mut(&id).options = options;
         }
-        core.pending_effort = None;
     }
-    let (model, thinking, cost) = {
+    let (model, thinking, cost, still_selected) = {
         let mut core = shared.core();
         core.draft_accepted = core.draft_accepted.saturating_sub(1);
-        core.selected = Some(id.clone());
-        core.current_workspace = Some(workspace.clone());
+        let still_selected = core.selection_epoch == selection_epoch;
+        if still_selected {
+            core.pending_effort = None;
+            core.selected = Some(id.clone());
+            core.current_workspace = Some(workspace.clone());
+        }
         let entry = core.session_mut(&id);
         entry.accepted = entry.accepted.saturating_add(1);
         entry.write_ms = crate::reduce::now_ms();
@@ -1777,6 +1887,7 @@ async fn start_session_for_prompt(
             entry.model.as_deref().and_then(bare_model),
             effort_from_options(&entry.options),
             entry.cost,
+            still_selected,
         )
     };
     shared.refresh_busy();
@@ -1786,21 +1897,33 @@ async fn start_session_for_prompt(
             crate::state::SentImage::pending(image.inline_data().unwrap_or_default().to_owned())
         })
         .collect();
-    shared.emit_session(
-        &id,
+    let rows = vec![Row::User {
+        text: prompt.to_owned(),
+        images: sent,
+    }];
+    let checkpoint = Some(PathBuf::from(&id));
+    let event = if still_selected {
         UiEvent::SessionLoaded {
-            rows: vec![Row::User {
-                text: prompt.to_owned(),
-                images: sent,
-            }],
-            checkpoint: Some(PathBuf::from(&id)),
+            rows,
+            checkpoint,
             cost,
             usage: None,
             model,
             thinking,
             workspace: Some(workspace),
-        },
-    );
+        }
+    } else {
+        UiEvent::SessionLoadedBackground {
+            rows,
+            checkpoint,
+            cost,
+            usage: None,
+            model,
+            thinking,
+            workspace: Some(workspace),
+        }
+    };
+    shared.emit_session(&id, event);
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
     let _ = shared.cmds.send(Cmd::List);
@@ -1867,6 +1990,9 @@ async fn resume_session_request(
             }
             drop(core);
             shared.refresh_busy();
+            if err.code == AcpErrorCode::RESOURCE_NOT_FOUND {
+                return Err(format!("{RESUME_MISSING}: {err}"));
+            }
             return Err(err.to_string());
         }
     };
@@ -2596,7 +2722,17 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 }),
             );
         }
-        SessionUpdate::SessionInfoUpdate(_update) => {
+        SessionUpdate::SessionInfoUpdate(update) => {
+            // The generated title arrives before (or without) a refreshed
+            // list; push it now so an open sidebar row does not miss it.
+            if let MaybeUndefined::Value(title) = update.title
+                && !title.trim().is_empty()
+            {
+                shared.emit(UiEvent::SessionTitleChanged {
+                    session: session.to_owned(),
+                    title,
+                });
+            }
             // The activity stamp moved: the sidebar re-reads.
             let _ = shared.cmds.send(Cmd::List);
         }
@@ -2807,9 +2943,12 @@ fn replay_user_message(shared: &Shared, message: agent_client_protocol::v2::sche
 /// arguments the row's title renders from.
 fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
     let id = update.tool_call_id.0.as_ref().to_owned();
-    let status = match into_value(update.status.clone()) {
-        Some(status) => status,
-        None => return,
+    // ACP status has patch semantics: omitted leaves an existing call's
+    // status unchanged (pending for a new call), null resets to pending.
+    let status = match &update.status {
+        MaybeUndefined::Undefined => None,
+        MaybeUndefined::Null => Some(ToolCallStatus::Pending),
+        MaybeUndefined::Value(status) => Some(status.clone()),
     };
     let name = into_value(update.name.clone());
     let content: Vec<String> = match into_value(update.content.clone()) {
@@ -2821,8 +2960,10 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
     let title = into_value(update.title.clone());
     let has_display = name.as_ref().is_some_and(|name| !name.trim().is_empty())
         || title.as_ref().is_some_and(|title| !title.trim().is_empty());
-    let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
-    let is_error = matches!(status, ToolCallStatus::Failed);
+    let completed = status
+        .as_ref()
+        .is_some_and(|status| matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed));
+    let is_error = matches!(status, Some(ToolCallStatus::Failed));
 
     if shared.core().replaying(session) {
         replay_tool(
@@ -2831,17 +2972,10 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
         return;
     }
     match status {
-        ToolCallStatus::Pending => {
-            shared.emit_session(
-                session,
-                UiEvent::ToolCallStart {
-                    id,
-                    name: name.unwrap_or_else(|| "tool".to_owned()),
-                    title,
-                },
-            );
-        }
-        ToolCallStatus::InProgress => {
+        // Omitted status is a patch, not a discarded update: a new call
+        // defaults to pending, an existing one keeps its state. Name/title
+        // patches and streamed content must still reach the row.
+        None => {
             if has_display {
                 shared.emit_session(
                     session,
@@ -2852,6 +2986,37 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
                     },
                 );
             }
+            for chunk in content {
+                shared.emit_session(
+                    session,
+                    UiEvent::ToolOutputDelta {
+                        id: id.clone(),
+                        chunk,
+                    },
+                );
+            }
+        }
+        Some(ToolCallStatus::Pending) => {
+            shared.emit_session(
+                session,
+                UiEvent::ToolCallStart {
+                    id,
+                    name: name.unwrap_or_else(|| "tool".to_owned()),
+                    title,
+                },
+            );
+        }
+        Some(ToolCallStatus::InProgress) => {
+            // Upsert the running row first: a first-seen in-progress
+            // update must create it instead of landing nowhere.
+            shared.emit_session(
+                session,
+                UiEvent::ToolCallStart {
+                    id: id.clone(),
+                    name: name.unwrap_or_else(|| "tool".to_owned()),
+                    title,
+                },
+            );
             for chunk in content {
                 shared.emit_session(
                     session,
@@ -2898,7 +3063,6 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
         _ => {}
     }
 }
-
 /// Fills the replay buffer's tool row: a pending call opens it (the
 /// replay announces calls before their results), later updates close
 /// it.
@@ -2908,7 +3072,7 @@ fn replay_tool(
     id: &str,
     name: Option<String>,
     title: Option<String>,
-    status: ToolCallStatus,
+    status: Option<ToolCallStatus>,
     content: Vec<String>,
     raw_input: Option<serde_json::Value>,
     raw_output: Option<serde_json::Value>,
@@ -2963,15 +3127,15 @@ fn replay_tool(
         row.args = args.to_string();
     }
     match status {
-        ToolCallStatus::Completed | ToolCallStatus::Failed => {
+        Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
             row.output = content.join("\n");
-            row.error = matches!(status, ToolCallStatus::Failed);
+            row.error = matches!(status, Some(ToolCallStatus::Failed));
             row.exit = exit_code(raw_output.as_ref());
         }
-        ToolCallStatus::InProgress => {
+        Some(ToolCallStatus::InProgress) => {
             row.output.push_str(&content.join("\n"));
         }
-        ToolCallStatus::Pending => {}
+        Some(ToolCallStatus::Pending) | None => {}
         _ => {}
     }
 }
@@ -5440,7 +5604,9 @@ mod tests {
             UiEvent::EnvironmentFailed { .. } => "EnvironmentFailed",
             UiEvent::SessionDraft { .. } => "SessionDraft",
             UiEvent::SessionLoaded { .. } => "SessionLoaded",
+            UiEvent::SessionLoadedBackground { .. } => "SessionLoadedBackground",
             UiEvent::Sessions(_) => "Sessions",
+            UiEvent::SessionTitleChanged { .. } => "SessionTitleChanged",
             UiEvent::SessionEvent { event, .. } => event_kind(event),
             UiEvent::StepStart { .. } => "StepStart",
         }
