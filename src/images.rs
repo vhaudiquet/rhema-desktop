@@ -68,6 +68,11 @@ struct Entries {
     generation: u64,
     /// The generation `poll` last reported.
     seen_generation: u64,
+    /// The render epoch, advanced by `poll` once a render has queried an image.
+    epoch: u64,
+    /// Whether an image was queried since the last `poll`, so the next poll
+    /// starts a new render epoch.
+    rendered: bool,
     /// The active remote environment, or `None` for a local session.
     scope: Option<String>,
     /// The worker command channel used for remote file reads.
@@ -79,6 +84,10 @@ struct Entries {
 }
 
 struct Entry {
+    /// The render epoch that last asked for the picture, so eviction keeps
+    /// images the current view still draws instead of re-reading them every
+    /// frame.
+    used: u64,
     /// The file stamp the picture was read at, `None` for data URLs.
     stamp: Option<Stamp>,
     /// The rendered reference (session and message row) that last asked the broker for a remote file.
@@ -132,6 +141,7 @@ impl MarkdownImages {
         entries.failed.clear();
         entries.failed_reference.clear();
         entries.pending.clear();
+        entries.rendered = false;
         entries.generation += 1;
     }
 
@@ -163,7 +173,10 @@ impl MarkdownImages {
             Source::Data(bytes) => {
                 let key = format!("data:{}", src.trim());
                 let mut entries = self.entries.lock().unwrap();
-                if let Some(entry) = entries.map.get(&key) {
+                entries.rendered = true;
+                let epoch = entries.epoch;
+                if let Some(entry) = entries.map.get_mut(&key) {
+                    entry.used = epoch;
                     return Some(entry.image.clone());
                 }
                 let image = cache.load(bytes);
@@ -171,6 +184,7 @@ impl MarkdownImages {
                 entries.insert(
                     key,
                     Entry {
+                        used: 0,
                         stamp: None,
                         reference: None,
                         image: image.clone(),
@@ -190,9 +204,12 @@ impl MarkdownImages {
                 };
                 let key = path.to_string_lossy().into_owned();
                 let mut entries = self.entries.lock().unwrap();
-                if let Some(entry) = entries.map.get(&key)
+                entries.rendered = true;
+                let epoch = entries.epoch;
+                if let Some(entry) = entries.map.get_mut(&key)
                     && entry.stamp == Some(stamp)
                 {
+                    entry.used = epoch;
                     return Some(entry.image.clone());
                 }
                 let bytes = std::fs::read(&path).ok()?;
@@ -201,6 +218,7 @@ impl MarkdownImages {
                 entries.insert(
                     key,
                     Entry {
+                        used: 0,
                         stamp: Some(stamp),
                         reference: None,
                         image: image.clone(),
@@ -299,6 +317,7 @@ impl MarkdownImages {
                 state.insert(
                     key,
                     Entry {
+                        used: 0,
                         stamp: None,
                         reference: Some(reference),
                         image,
@@ -325,16 +344,24 @@ impl MarkdownImages {
     fn remote_file(&self, workspace: &Path, src: String, reference: &str) -> Option<Image> {
         let key = remote_file_key(workspace, &src);
         let mut state = self.entries.lock().unwrap();
+        state.rendered = true;
+        let epoch = state.epoch;
         let cached = state
             .map
-            .get(&key)
+            .get_mut(&key)
             .filter(|entry| entry.reference.as_deref() == Some(reference))
-            .map(|entry| entry.image.clone());
+            .map(|entry| {
+                entry.used = epoch;
+                entry.image.clone()
+            });
         if cached.is_some() {
             return cached;
         }
         if state.loading.contains(&key) || state.loading.len() >= MAX_REMOTE_FETCHES {
-            return state.map.get(&key).map(|entry| entry.image.clone());
+            return state.map.get_mut(&key).map(|entry| {
+                entry.used = epoch;
+                entry.image.clone()
+            });
         }
         if state.failed.contains(&key) {
             if state.failed_reference.get(&key).map(String::as_str) == Some(reference) {
@@ -361,7 +388,10 @@ impl MarkdownImages {
                 reference: reference.to_owned(),
             },
         );
-        let previous = state.map.get(&key).map(|entry| entry.image.clone());
+        let previous = state.map.get_mut(&key).map(|entry| {
+            entry.used = epoch;
+            entry.image.clone()
+        });
         drop(state);
         let sent = cmds.send(Cmd::ReadImage {
             request,
@@ -385,6 +415,11 @@ impl MarkdownImages {
     /// call, so the window should redraw.
     pub fn poll(&self) -> bool {
         let mut entries = self.entries.lock().unwrap();
+        if entries.rendered {
+            entries.rendered = false;
+            entries.epoch = entries.epoch.saturating_add(1);
+            entries.trim();
+        }
         let mut changed = entries.generation != entries.seen_generation;
         entries.seen_generation = entries.generation;
         for entry in entries.map.values_mut() {
@@ -401,7 +436,10 @@ impl MarkdownImages {
     fn remote(&self, cache: &Arc<ImageCache>, url: String) -> Option<Image> {
         let key = remote_key(&url);
         let mut state = self.entries.lock().unwrap();
-        if let Some(entry) = state.map.get(&key) {
+        state.rendered = true;
+        let epoch = state.epoch;
+        if let Some(entry) = state.map.get_mut(&key) {
+            entry.used = epoch;
             return Some(entry.image.clone());
         }
         if state.failed.contains(&url)
@@ -434,6 +472,7 @@ impl MarkdownImages {
                     state.insert(
                         remote_key(&fetch_url),
                         Entry {
+                            used: 0,
                             stamp: None,
                             reference: None,
                             image,
@@ -530,14 +569,25 @@ fn remote_file_key(workspace: &Path, src: &str) -> String {
 }
 
 impl Entries {
-    fn insert(&mut self, key: String, entry: Entry) {
+    fn insert(&mut self, key: String, mut entry: Entry) {
+        entry.used = self.epoch;
         if self.map.contains_key(&key) {
             self.order.retain(|existing| existing != &key);
         }
         self.order.push(key.clone());
         self.map.insert(key, entry);
+        self.trim();
+    }
+
+    /// Drops the least recently rendered entries over the count or decoded
+    /// byte budget. Entries the last render still asked for are pinned: a
+    /// gallery of images larger than the budget must stay cached instead of
+    /// evicting and re-reading its own pictures every frame.
+    fn trim(&mut self) {
         while self.order.len() > MAX_ENTRIES {
-            self.evict_oldest();
+            if !self.evict_oldest() {
+                break;
+            }
         }
         while self.order.len() > 1 {
             let total: usize = self
@@ -549,15 +599,25 @@ impl Entries {
             if total <= MAX_DECODED_BYTES {
                 break;
             }
-            self.evict_oldest();
+            if !self.evict_oldest() {
+                break;
+            }
         }
     }
 
-    fn evict_oldest(&mut self) {
-        if !self.order.is_empty() {
-            let oldest = self.order.remove(0);
-            self.map.remove(&oldest);
-        }
+    /// Evicts the oldest entry not touched by the current or previous
+    /// render. Returns whether an entry was removed.
+    fn evict_oldest(&mut self) -> bool {
+        let Some(position) = self.order.iter().position(|key| {
+            self.map
+                .get(key)
+                .is_some_and(|entry| entry.used.saturating_add(1) < self.epoch)
+        }) else {
+            return false;
+        };
+        let key = self.order.remove(position);
+        self.map.remove(&key);
+        true
     }
 }
 
@@ -1101,6 +1161,56 @@ mod tests {
             images
                 .image(&cache, workspace, ".rhema/missing.png")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_large_remote_gallery_stays_cached_between_renders() {
+        use base64::Engine as _;
+
+        let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+        let (cmds, rx) = std::sync::mpsc::channel();
+        let images = MarkdownImages::default().with_commands(cmds);
+        images.set_scope(Some("box".to_owned()));
+        let workspace = Path::new("/remote/project");
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><rect width="1000" height="1000" fill="#123456"/></svg>"##;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(svg);
+        let sources: Vec<String> = (0..5).map(|n| format!("shot{n}.png")).collect();
+        let mut ready = [false; 5];
+        let mut requests = 0;
+        for _ in 0..200 {
+            // Each render asks the gallery for every item, as `gallery::view` does.
+            for (n, src) in sources.iter().enumerate() {
+                if let Some(image) = images.image_for(&cache, workspace, src, "ref")
+                    && image.is_ready()
+                {
+                    ready[n] = true;
+                }
+            }
+            while let Ok(Cmd::ReadImage { request, .. }) = rx.try_recv() {
+                requests += 1;
+                images.complete(&cache, request, Some(b64.clone()), None);
+            }
+            images.poll();
+            if ready.iter().all(|&done| done) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(ready.iter().all(|&done| done), "all five pictures decode");
+        assert_eq!(requests, 5, "five images need five broker reads");
+        for _ in 0..5 {
+            for src in &sources {
+                assert!(
+                    images.image_for(&cache, workspace, src, "ref").is_some(),
+                    "a visible image stays cached instead of being evicted"
+                );
+            }
+            images.poll();
+        }
+        assert!(
+            rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "rendering the gallery again does not re-read its images"
         );
     }
 }
