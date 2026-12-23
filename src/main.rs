@@ -1293,8 +1293,9 @@ fn apply_window_event(s: &mut App, event: UiEvent) {
     }
 }
 
-/// Switches to a new conversation draft. The backend creates no agent
-/// session until the first prompt is sent.
+/// Switches to a new conversation draft in the current project or the
+/// given workspace. The backend creates no agent session until the first
+/// prompt is sent.
 pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf>) {
     if s.backend.is_none() || s.environment_connecting {
         let text = if s.environment_connecting {
@@ -1308,7 +1309,7 @@ pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf
         });
         return;
     }
-    let target = workspace.clone().unwrap_or_else(|| s.cfg.workspace.clone());
+    let target = workspace.unwrap_or_else(|| s.cfg.workspace.clone());
     let old_empty = s.active_session.is_some()
         && s.active.write_ms == 0
         && !s
@@ -1321,12 +1322,13 @@ pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf
         s.pending.clear();
         crate::persist_drafts(s);
     }
-    apply_event(s, UiEvent::SessionDraft { workspace: target });
-    let command = match workspace {
-        Some(workspace) => Cmd::NewSessionIn(workspace),
-        None => Cmd::NewSession,
-    };
-    if s.cmds.send(command).is_err() {
+    apply_event(
+        s,
+        UiEvent::SessionDraft {
+            workspace: target.clone(),
+        },
+    );
+    if s.cmds.send(Cmd::NewSessionIn(target)).is_err() {
         s.notices.push(state::Notice {
             text: "The agent connection is closed.".to_owned(),
             kind: state::NoticeKind::Error,
