@@ -403,6 +403,8 @@ pub struct BackendState {
     pub workspace_home: Option<PathBuf>,
     pub backend: Option<BackendInfo>,
     pub backend_generation: u64,
+    /// The default model new conversations use in the active environment.
+    pub default_model: Option<String>,
     pub catalog: CatalogState,
     pub mcp: McpUi,
     pub notices: Vec<Notice>,
@@ -461,6 +463,7 @@ impl std::ops::DerefMut for BackendState {
 impl BackendState {
     pub fn new(cfg: Cfg, prefs: crate::config::Prefs) -> Self {
         let thinking = cfg.profile().thinking_effort();
+        let default_model = cfg.default_model();
         let workspace_home = Some(cfg.home.home.clone());
         let active = SessionView {
             workspace: cfg.workspace.clone(),
@@ -474,6 +477,7 @@ impl BackendState {
             workspace_home,
             backend: None,
             backend_generation: 0,
+            default_model,
             catalog: CatalogState::Idle,
             mcp: McpUi::default(),
             notices: Vec::new(),
@@ -669,6 +673,7 @@ impl BackendSnapshot {
         Self {
             workspace: state.cfg.workspace.clone(),
             backend: state.backend.clone(),
+            default_model: state.default_model.clone(),
             catalog: state.catalog.clone(),
             mcp_snapshot: state.mcp.snapshot.clone(),
             mcp_supported: state.mcp.supported,
@@ -740,6 +745,9 @@ impl BackendInfo {
 pub struct BackendSnapshot {
     pub workspace: PathBuf,
     pub backend: Option<BackendInfo>,
+    /// The default model new sessions use. Older brokers omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     pub catalog: CatalogState,
     pub mcp_snapshot: Option<crate::mcp::Snapshot>,
     pub mcp_supported: Option<bool>,
@@ -780,8 +788,9 @@ pub struct BackendSnapshot {
     /// Older brokers omit this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_allowances: BTreeMap<String, ProviderAllowance>,
-    /// Whether the window should apply its saved model after this snapshot.
-    /// Provider-only refreshes set this to false; old brokers default to true.
+    /// Whether the window should apply its saved default model after this
+    /// snapshot. Provider-only refreshes set this to false; old brokers
+    /// default to true.
     #[serde(default = "default_restore_model")]
     pub restore_model: bool,
     /// The session the snapshot's flat fields describe.
@@ -815,12 +824,12 @@ impl BackendState {
         self.backend.as_ref().and_then(BackendInfo::qualified_model)
     }
 
-    /// The saved model for this environment when the active backend has not
-    /// adopted it yet. Attach and session snapshots use this to restore the
-    /// environment's choice without changing another environment's model.
-    pub fn saved_model_switch(&self) -> Option<String> {
+    /// The desktop's saved default for this environment when the attached
+    /// backend has not adopted it yet. Attach restores the default for new
+    /// sessions without touching the conversation that is already open.
+    pub fn saved_default_switch(&self) -> Option<String> {
         let saved = crate::config::scoped_model(&self.prefs)?;
-        (self.model_qualified().as_deref() != Some(saved)).then(|| saved.to_owned())
+        (self.default_model.as_deref() != Some(saved)).then(|| saved.to_owned())
     }
 
     /// Whether the foreground turn or an accepted prompt still owns the
@@ -916,8 +925,12 @@ pub enum Cmd {
     /// Make a session the target of the session-wide commands that carry
     /// no id of their own (Cancel, SetModel, FetchCatalog, Mcp, NewSession).
     SelectSession(Option<String>),
-    /// Switch the model (no restart, next turn).
+    /// Switch the current conversation's model (no restart, next turn).
+    /// Never changes the default for new conversations.
     SetModel(String),
+    /// Set the default model for new conversations in the active
+    /// environment. Existing conversations keep their own models.
+    SetDefaultModel(String),
     /// Switch the thinking effort (no restart, next turn).
     SetEffort(ThinkingEffort),
     /// Add a provider to the active environment's own rhema profile.

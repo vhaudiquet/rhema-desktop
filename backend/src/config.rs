@@ -101,6 +101,31 @@ impl Cfg {
         self.doc.settings.effective(Some(&self.profile_name))
     }
 
+    /// The profile's default model as the picker spells it,
+    /// `instance/model-id`, when one is configured. The instance is the
+    /// normalized namespace ACP model selects use.
+    pub fn default_model(&self) -> Option<String> {
+        let profile = self.profile();
+        let model = profile
+            .model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())?;
+        if let Some(instance) = profile
+            .instance
+            .as_deref()
+            .filter(|instance| !instance.trim().is_empty())
+        {
+            return Some(format!(
+                "{}/{model}",
+                normalize_instance_name(instance)
+            ));
+        }
+        let kind = profile
+            .provider_name()
+            .filter(|kind| !kind.trim().is_empty())?;
+        Some(format!("{kind}/{model}"))
+    }
+
     /// Persists the document (the whole file, other consumers' keys
     /// carried through `rest`).
     pub fn save(&self) -> Result<()> {
@@ -282,11 +307,23 @@ impl Cfg {
     /// Points the profile at an instance's model: the instance and its
     /// kind become active, the model id is stored bare.
     pub fn set_active_model(&mut self, instance: &str, kind: &str, model: &str) -> Result<()> {
+        self.set_default_model(Some(instance), kind, model)
+    }
+
+    /// Saves the default model for new sessions. `instance` is the
+    /// profile's provider instance name, or `None` for an environment-only
+    /// provider configured by kind.
+    pub fn set_default_model(
+        &mut self,
+        instance: Option<&str>,
+        kind: &str,
+        model: &str,
+    ) -> Result<()> {
         let _guard = self.lock_and_reload()?;
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |profile| {
-                profile.instance = Some(instance.to_owned());
+                profile.instance = instance.map(str::to_owned);
                 profile.provider = Some(kind.to_owned());
                 profile.model = Some(model.to_owned());
             });
@@ -389,7 +426,7 @@ pub struct Prefs {
     /// None selects this machine. A name selects a saved environment.
     #[serde(default)]
     pub active_environment: Option<String>,
-    /// Qualified model choices by environment scope. The local machine has
+    /// Qualified default models by environment scope. The local machine has
     /// its own key, which cannot collide with an environment name.
     #[serde(default)]
     pub environment_models: BTreeMap<String, String>,
@@ -405,6 +442,16 @@ pub struct Prefs {
 }
 
 const LOCAL_MODEL_SCOPE: &str = "local";
+
+/// The spelling ACP model namespaces use for a profile instance name:
+/// trimmed, lowercased, and whitespace runs replaced by one dash.
+pub fn normalize_instance_name(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+}
 
 /// The preference-map key for an environment. Prefixes keep the local key
 /// distinct from every valid environment name.
@@ -891,6 +938,48 @@ mod profile_tests {
             profile_name: rhema_config::DEFAULT_PROFILE.to_owned(),
             workspace: root.join("project"),
         }
+    }
+
+    #[test]
+    fn the_default_model_uses_the_acp_instance_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        let mut profile = Profile::default();
+        profile.instances.insert(
+            "OpenCode Go".to_owned(),
+            ProviderInstance {
+                provider: "opencode".to_owned(),
+                api_key: Some("test-key".to_owned()),
+                secret_ref: None,
+                base_url: None,
+                api: None,
+                upstream: None,
+            },
+        );
+        profile.instance = Some("OpenCode Go".to_owned());
+        profile.provider = Some("opencode".to_owned());
+        profile.model = Some("kimi-k3".to_owned());
+        cfg.doc
+            .settings
+            .profiles
+            .insert(rhema_config::DEFAULT_PROFILE.to_owned(), profile);
+        assert_eq!(
+            cfg.default_model().as_deref(),
+            Some("opencode-go/kimi-k3")
+        );
+        let env_only = Profile {
+            provider: Some("anthropic".to_owned()),
+            model: Some("claude-sonnet".to_owned()),
+            ..Profile::default()
+        };
+        cfg.doc
+            .settings
+            .profiles
+            .insert(rhema_config::DEFAULT_PROFILE.to_owned(), env_only);
+        assert_eq!(
+            cfg.default_model().as_deref(),
+            Some("anthropic/claude-sonnet")
+        );
     }
 
     #[test]

@@ -152,6 +152,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     let BackendSnapshot {
         workspace,
         backend,
+        default_model,
         catalog,
         mcp_snapshot,
         mcp_supported,
@@ -181,6 +182,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         open_sessions,
     } = snapshot;
     s.cfg.workspace = workspace.clone();
+    s.default_model = default_model;
     s.provider_rows = providers;
     s.profiles = profiles;
     s.capabilities = capabilities;
@@ -756,13 +758,18 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
     match event {
         UiEvent::Booted(cfg) => {
             let cfg = *cfg;
-            s.active.thinking = cfg.profile().thinking_effort();
+            let default_model = cfg.default_model();
+            let profile_changed = s.backend.is_none() || s.cfg.profile_name != cfg.profile_name;
+            if profile_changed {
+                s.active.thinking = cfg.profile().thinking_effort();
+                s.provider_allowances.clear();
+            }
             s.workspace_home = Some(cfg.home.home.clone());
             s.profiles = Some(cfg.profile_rows());
             s.profile_name = None;
+            s.default_model = default_model;
             s.cfg = cfg;
             s.capabilities = Some(crate::capabilities::Snapshot::from_cfg(&s.cfg));
-            s.provider_allowances.clear();
         }
         UiEvent::Catalog(rows) => {
             s.catalog = CatalogState::Ready(rows);
@@ -801,10 +808,6 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         }
         UiEvent::ModelChanged(qualified) => {
             let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
-            s.prefs.environment_models.insert(
-                crate::config::model_scope(s.prefs.active_environment.as_deref()),
-                qualified.clone(),
-            );
             if let Some(backend) = s.active.backend.as_mut() {
                 set_qualified_model(backend, &qualified);
             }
@@ -848,6 +851,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             s.provider_rows = None;
             s.profiles = None;
             s.capabilities = local.then(|| crate::capabilities::Snapshot::from_cfg(&s.cfg));
+            s.default_model = local.then(|| s.cfg.default_model()).flatten();
             s.profile_name = None;
             s.provider_allowances.clear();
             // The old connection's transcript must not remain visible under
@@ -1322,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn model_choices_follow_the_active_environment() {
+    fn booted_updates_the_default_without_reset_the_open_session() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
         state.backend = Some(state::BackendInfo {
@@ -1332,23 +1336,65 @@ mod tests {
             vision: None,
             reasoning_levels: Vec::new(),
         });
+        state.active.thinking = rhema_core::request::ThinkingEffort::High;
+        let mut cfg = state.cfg.clone();
+        cfg.doc.settings.set_for_profile(Some(&cfg.profile_name), |profile| {
+            profile.provider = Some("opencode".to_owned());
+            profile.instance = Some("OpenCode Go".to_owned());
+            profile.model = Some("kimi-k3".to_owned());
+        });
+
+        apply_event(&mut state, UiEvent::Booted(Box::new(cfg)));
+
+        assert_eq!(
+            state.default_model.as_deref(),
+            Some("opencode-go/kimi-k3")
+        );
+        assert_eq!(
+            state.active.thinking,
+            rhema_core::request::ThinkingEffort::High
+        );
+        assert_eq!(
+            state.backend.as_ref().and_then(|b| b.qualified_model()),
+            Some("one/old".to_owned())
+        );
+    }
+
+    #[test]
+    fn session_model_switches_do_not_change_the_saved_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        state.backend = Some(state::BackendInfo {
+            kind: "acp".into(),
+            instance: Some("one".into()),
+            model: Some("old".into()),
+            vision: None,
+            reasoning_levels: Vec::new(),
+        });
+        state.default_model = Some("one/default".into());
+        state.prefs.environment_models.insert(
+            crate::config::model_scope(None),
+            "one/default".to_owned(),
+        );
+        assert_eq!(state.saved_default_switch(), None);
 
         apply_event(&mut state, UiEvent::ModelChanged("one/new".into()));
-        assert_eq!(crate::config::scoped_model(&state.prefs), Some("one/new"));
-        assert_eq!(state.saved_model_switch(), None);
-
-        state.prefs.active_environment = Some("box".into());
-        apply_event(&mut state, UiEvent::ModelChanged("two/remote".into()));
+        assert_eq!(
+            state.backend.as_ref().and_then(|b| b.qualified_model()),
+            Some("one/new".to_owned())
+        );
+        assert_eq!(state.default_model.as_deref(), Some("one/default"));
         assert_eq!(
             crate::config::scoped_model(&state.prefs),
-            Some("two/remote")
+            Some("one/default")
         );
-        assert_eq!(state.saved_model_switch(), None);
+        assert_eq!(state.saved_default_switch(), None);
 
-        state.prefs.active_environment = None;
-        assert_eq!(crate::config::scoped_model(&state.prefs), Some("one/new"));
-        state.backend.as_mut().unwrap().model = Some("old".into());
-        assert_eq!(state.saved_model_switch().as_deref(), Some("one/new"));
+        state.default_model = Some("one/older".into());
+        assert_eq!(
+            state.saved_default_switch().as_deref(),
+            Some("one/default")
+        );
     }
 
     #[test]

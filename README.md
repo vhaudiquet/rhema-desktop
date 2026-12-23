@@ -40,7 +40,8 @@ rendered) instead of a terminal grid.
   and live agent state on the left, and the model picker (provider
   mark, model name, and chevron), thinking effort, context gauge,
   session cost, and remaining allowance on the right. The model item
-  opens the catalog above the bar.
+  opens the catalog above the bar and switches only the conversation
+  on screen.
 - **Command palette**: Cmd+K on macOS and Ctrl+K on Windows and Linux
   opens a filterable list of window actions: new conversation, cancel the
   running turn, attach images, switch model, thinking effort, theme,
@@ -51,7 +52,7 @@ rendered) instead of a terminal grid.
   settings page lists each profile with its provider, model, key state,
   and the active one. Switch rebuilds the backend on the selected
   profile, records it as this workspace's last profile, and clears the
-  environment's remembered model so the profile's own model applies.
+  environment's saved default so the profile's own model applies.
   Creating a profile adds an empty entry and leaves the active profile
   alone; add its provider on the Providers page after switching.
 - **Sessions** save to the same cache rhema-code uses
@@ -80,13 +81,17 @@ rendered) instead of a terminal grid.
   OpenAI to local llama.cpp and Strata servers. SubQ is listed for both
   its subscription plans and its pay-as-you-go API.
 - **Models** come from the active environment's live session selects
-  across every provider instance. Click a row to switch. The picker
-  opens on favorites across every provider, searches by name or id,
-  filters by provider from its left rail, and stars favorites, which
-  save in the desktop prefs and sort above the rest. The desktop saves
-  the qualified choice per environment and reapplies it when that
-  environment attaches or loads a session. Pricing, context window, and
-  the vision verdict follow the agent's model metadata.
+  across every provider instance. In Settings → Models, click a row to
+  set the default for new sessions in that environment; the desktop
+  saves it per environment and reapplies it when the environment
+  attaches, while open conversations keep their models. The status bar
+  picker switches only the current conversation. The picker opens on
+  favorites across every provider, searches by name or id, filters by
+  provider from its left rail, and stars favorites, which save in the
+  desktop prefs and sort above the rest. Existing sessions keep the
+  model they started with unless the status bar picker changes it.
+  Pricing, context window, and the vision verdict follow the agent's
+  model metadata.
 - **MCP** settings live in the same store as the terminal. The
   settings sheet lists stdio and HTTP servers, adds and removes them,
   and mutes them without exposing environment or header values.

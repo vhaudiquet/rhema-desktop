@@ -14,8 +14,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 
-// Wire 9: title updates travel as SessionTitleChanged and a first-prompt
-// load that lost the selection race uses SessionLoadedBackground. Wire 8:
+// Wire 10: SetDefaultModel changes the default for new sessions without
+// switching the open conversation, and snapshots carry that default. Wire
+// 9: title updates travel as SessionTitleChanged and a first-prompt load
+// that lost the selection race uses SessionLoadedBackground. Wire 8:
 // a new conversation stays a
 // draft until its first prompt creates its session. Wire 7: capabilities
 // settings join the snapshot and capability commands cross the wire. Wire
@@ -25,7 +27,7 @@ use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
 // agent's provider catalogs instead of re-emitting the model select
 // cached at session start. Bumping the wire also retires a persistent
 // broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 9;
+pub(crate) const WIRE_VERSION: u32 = 10;
 
 /// The version line identifies both the crate and the wire shape. The
 /// desktop compares it before reusing a persistent remote broker.
@@ -435,6 +437,7 @@ fn remote_command(command: &Cmd) -> bool {
             | Cmd::NewSessionIn(_)
             | Cmd::SelectSession(_)
             | Cmd::SetModel(_)
+            | Cmd::SetDefaultModel(_)
             | Cmd::SetEffort(_)
             | Cmd::AddProvider { .. }
             | Cmd::RemoveProvider(_)
@@ -827,6 +830,9 @@ mod tests {
     #[test]
     fn broker_accepts_session_and_active_environment_settings() {
         assert!(remote_command(&Cmd::Cancel));
+        assert!(remote_command(&Cmd::SetDefaultModel(
+            "work/gpt-5.6".to_owned()
+        )));
         assert!(remote_command(&Cmd::FetchCatalog));
         assert!(remote_command(&Cmd::AddProvider {
             name: "work".to_owned(),

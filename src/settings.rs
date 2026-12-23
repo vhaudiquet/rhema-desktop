@@ -1895,7 +1895,10 @@ fn validate_environment_uniqueness(
 // --- Models --------------------------------------------------------------
 
 fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
-    let hint = format!("The model choice is saved for {}.", environment_scope(s));
+    let hint = format!(
+        "Click a model to set the default for new sessions on {}.",
+        environment_scope(s)
+    );
     let mut actions = Vec::new();
     match &s.catalog {
         CatalogState::Ready(rows) => actions.push(
@@ -1937,7 +1940,15 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 continue;
             }
             shown += 1;
-            list.push(model_row(s, t, model, index));
+            let selected = s.default_model.as_deref() == Some(model.qualified().as_str());
+            list.push(model_row(
+                s,
+                t,
+                model,
+                index,
+                selected,
+                ModelPick::Default,
+            ));
         }
         if shown == 0 {
             body = body.child(empty_note("No model matches the filter.", t));
@@ -2049,6 +2060,25 @@ fn model_provider_label(entry: Option<&'static ProviderEntry>, instance: &str) -
     }
 }
 
+/// Sets the default model for new sessions in the active environment.
+/// The current conversation keeps its own model.
+fn select_default_model(s: &mut App, qualified: &str) {
+    let scope = rhema_desktop_backend::config::model_scope(s.prefs.active_environment.as_deref());
+    s.prefs
+        .environment_models
+        .insert(scope, qualified.to_owned());
+    crate::save_ui_prefs(s);
+    if s.cmds
+        .send(crate::state::Cmd::SetDefaultModel(qualified.to_owned()))
+        .is_err()
+    {
+        s.notices.push(crate::state::Notice {
+            text: "The agent connection is closed.".to_owned(),
+            kind: crate::state::NoticeKind::Error,
+        });
+    }
+}
+
 /// Switches the session's model and closes the picker.
 fn select_model(s: &mut App, qualified: &str) {
     if s.turn_pending() {
@@ -2071,7 +2101,20 @@ fn select_model(s: &mut App, qualified: &str) {
     s.picker.open = false;
 }
 
-fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -> El {
+#[derive(Clone, Copy)]
+enum ModelPick {
+    Default,
+    Session,
+}
+
+fn model_row(
+    s: &App,
+    t: &Theme,
+    model: &crate::state::ModelRow,
+    index: usize,
+    selected: bool,
+    pick: ModelPick,
+) -> El {
     let qualified = model.qualified();
     let title = model.card.display_name.clone();
     let favorite = is_favorite(s, model);
@@ -2083,7 +2126,6 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
         .card
         .pricing
         .map(|p| format!("${:.2}/${:.2}", p.input_per_mtok, p.output_per_mtok));
-    let selected = model.selected;
 
     let favorite_qualified = qualified.clone();
     let favorite_title = title.clone();
@@ -2120,7 +2162,10 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
         );
 
     let select_qualified = qualified.clone();
-    let select_label = format!("Use {title}");
+    let select_label = match pick {
+        ModelPick::Default => format!("Set {title} as the default model"),
+        ModelPick::Session => format!("Use {title}"),
+    };
     let mut meta = row()
         .w_full()
         .gap(space::S2)
@@ -2147,7 +2192,10 @@ fn model_row(s: &App, t: &Theme, model: &crate::state::ModelRow, index: usize) -
         .min_w(0.0)
         .gap(space::S2)
         .center_y()
-        .on_press(move |s: &mut App| select_model(s, &select_qualified))
+        .on_press(move |s: &mut App| match pick {
+            ModelPick::Default => select_default_model(s, &select_qualified),
+            ModelPick::Session => select_model(s, &select_qualified),
+        })
         .child(
             col()
                 .grow(1.0)
@@ -4757,7 +4805,9 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
             };
             let built = visible
                 .drain(..)
-                .map(|(index, model)| model_row(s, t, model, index))
+                .map(|(index, model)| {
+                    model_row(s, t, model, index, model.selected, ModelPick::Session)
+                })
                 .collect();
             (Some(model_provider_rail(s, t, k, rows)), built, empty)
         }

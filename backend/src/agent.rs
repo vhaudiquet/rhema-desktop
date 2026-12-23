@@ -480,6 +480,10 @@ impl Worker {
                 self.prefs_changed(*incoming);
                 return;
             }
+            Cmd::SetDefaultModel(qualified) => {
+                self.set_default_model(qualified);
+                return;
+            }
             Cmd::Capabilities(command) => {
                 self.capability_command(rt, command);
                 return;
@@ -545,9 +549,10 @@ impl Worker {
                 | Cmd::RemoveProvider(_)
                 | Cmd::AddProfile(_)
                 | Cmd::SelectProfile(_)
+                | Cmd::SetDefaultModel(_)
                 | Cmd::Capabilities(_) => {
                     unreachable!(
-                        "provider, profile, and capability commands are handled before ACP dispatch"
+                        "provider, profile, capability, and default model commands are handled before ACP dispatch"
                     )
                 }
                 Cmd::SelectEnvironment(_)
@@ -596,9 +601,10 @@ impl Worker {
             | Cmd::RemoveProvider(_)
             | Cmd::AddProfile(_)
             | Cmd::SelectProfile(_)
+            | Cmd::SetDefaultModel(_)
             | Cmd::Capabilities(_) => {
                 unreachable!(
-                    "provider, profile, and capability commands are handled before ACP dispatch"
+                    "provider, profile, capability, and default model commands are handled before ACP dispatch"
                 )
             }
             Cmd::SelectEnvironment(_)
@@ -674,6 +680,7 @@ impl Worker {
                     self.waker.clone(),
                     generation,
                     Some(self.cfg.profile_name.clone()),
+                    self.cfg.default_model(),
                     resume_on_start,
                     draft_seed,
                 )?;
@@ -1164,6 +1171,51 @@ impl Worker {
         wake(&self.waker);
     }
 
+    /// Saves the default model for new conversations in the active
+    /// environment. The open conversation keeps its model.
+    fn set_default_model(&mut self, qualified: String) {
+        if self.remote_selected() {
+            self.forward_provider(Cmd::SetDefaultModel(qualified));
+            return;
+        }
+        let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
+        let profile = self.cfg.profile().clone();
+        let Some((instance, kind, bare)) = split_qualified(&profile, &qualified) else {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("{qualified} names no logged-in instance"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        };
+        if let Err(err) = self
+            .cfg
+            .set_default_model(instance.as_deref(), &kind, &bare)
+        {
+            let _ = self.events.send(UiEvent::Notice(
+                format!("cannot save the default model: {err:#}"),
+                crate::state::NoticeKind::Error,
+            ));
+            wake(&self.waker);
+            return;
+        }
+        let namespace = instance
+            .as_deref()
+            .map(config::normalize_instance_name)
+            .unwrap_or_else(|| kind.clone());
+        let qualified = format!("{namespace}/{bare}");
+        let _ = self
+            .events
+            .send(UiEvent::Booted(Box::new(self.cfg.clone())));
+        match self.acp.as_ref() {
+            Some(Connection::Acp(connection)) => {
+                connection.set_default_model(Some(qualified));
+            }
+            Some(Connection::Remote(_)) | None => {}
+        }
+        wake(&self.waker);
+    }
+
     fn capability_command(
         &mut self,
         rt: &tokio::runtime::Runtime,
@@ -1344,6 +1396,60 @@ impl Worker {
     }
 }
 
+/// Splits a qualified `instance/model-id` pick into the instance name,
+/// its kind, and the bare model id. The instance name matches as a
+/// prefix (model ids carry their own slashes); the longest name wins.
+/// A bare id falls back to the profile's active instance.
+fn split_qualified(
+    profile: &rhema_config::Profile,
+    qualified: &str,
+) -> Option<(Option<String>, String, String)> {
+    let mut names: Vec<(&String, String)> = profile
+        .instances
+        .keys()
+        .map(|name| (name, config::normalize_instance_name(name)))
+        .collect();
+    names.sort_by_key(|(name, namespace)| std::cmp::Reverse(name.len().max(namespace.len())));
+    for (name, namespace) in names {
+        for prefix in [namespace.as_str(), name.as_str()] {
+            if prefix.is_empty() {
+                continue;
+            }
+            if let Some(rest) = qualified.strip_prefix(prefix)
+                && let Some(bare) = rest.strip_prefix('/')
+            {
+                let kind = profile.instances.get(name)?.provider.clone();
+                return Some((Some(name.clone()), kind, bare.to_owned()));
+            }
+        }
+    }
+    if let Some((namespace, bare)) = qualified.split_once('/') {
+        // An environment-only backend is addressed by its provider kind.
+        if rhema_config::provider_info(namespace).is_some() {
+            let instance = profile
+                .instance_for_provider(namespace)
+                .map(|(name, _)| name.to_owned());
+            return Some((instance, namespace.to_owned(), bare.to_owned()));
+        }
+        return None;
+    }
+    // Bare model id: the profile's active instance or provider serves it.
+    if let Some(instance) = profile.instance.as_deref()
+        && let Some(entry) = profile.instances.get(instance)
+    {
+        return Some((
+            Some(instance.to_owned()),
+            entry.provider.clone(),
+            qualified.to_owned(),
+        ));
+    }
+    let kind = profile.provider_name()?;
+    let instance = profile
+        .instance_for_provider(&kind)
+        .map(|(name, _)| name.to_owned());
+    Some((instance, kind, qualified.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,6 +1460,46 @@ mod tests {
             host: "dev@example.com".to_owned(),
             ..RemoteEnvironment::empty()
         }
+    }
+
+    #[test]
+    fn qualified_model_picks_resolve_normalized_instance_names() {
+        let mut profile = rhema_config::Profile::default();
+        profile.instances.insert(
+            "OpenCode Go".to_owned(),
+            rhema_config::ProviderInstance {
+                provider: "opencode".to_owned(),
+                api_key: None,
+                secret_ref: None,
+                base_url: None,
+                api: None,
+                upstream: None,
+            },
+        );
+        assert_eq!(
+            split_qualified(&profile, "opencode-go/kimi-k3"),
+            Some((
+                Some("OpenCode Go".to_owned()),
+                "opencode".to_owned(),
+                "kimi-k3".to_owned()
+            ))
+        );
+        assert_eq!(
+            split_qualified(&profile, "opencode/kimi-k3"),
+            Some((
+                Some("OpenCode Go".to_owned()),
+                "opencode".to_owned(),
+                "kimi-k3".to_owned()
+            ))
+        );
+        let env_only = rhema_config::Profile {
+            provider: Some("anthropic".to_owned()),
+            ..rhema_config::Profile::default()
+        };
+        assert_eq!(
+            split_qualified(&env_only, "anthropic/claude-sonnet"),
+            Some((None, "anthropic".to_owned(), "claude-sonnet".to_owned()))
+        );
     }
 
     #[test]

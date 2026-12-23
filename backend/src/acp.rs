@@ -125,7 +125,9 @@ enum Cmd {
 /// with a fresh empty session.
 #[derive(Clone, Debug, Default)]
 pub struct DraftSeed {
-    pub preferred_model: Option<String>,
+    /// A model explicitly picked for this draft only. A draft without
+    /// one follows the default model for new sessions.
+    pub draft_model: Option<String>,
     pub pending_effort: Option<ThinkingEffort>,
 }
 
@@ -211,9 +213,12 @@ struct Core {
     catalog_applied_id: u64,
     /// Prompts submitted from a draft that still has no agent session.
     draft_accepted: usize,
-    /// The model the next created session should use, matching the
-    /// desktop's saved model choice.
-    preferred_model: Option<String>,
+    /// The default model for new sessions, set from Settings → Models.
+    /// Existing sessions keep their own models.
+    default_model: Option<String>,
+    /// A model explicitly picked in the status bar while the window
+    /// shows a draft with no session yet. Applies to that draft only.
+    draft_model: Option<String>,
     /// A thinking effort chosen while the window shows a draft, applied
     /// when the draft's first prompt creates its session.
     pending_effort: Option<ThinkingEffort>,
@@ -224,6 +229,14 @@ struct Core {
 }
 
 impl Core {
+    /// The model a draft's first session will use: an explicit draft
+    /// pick, otherwise the default for new sessions.
+    fn draft_model_choice(&self) -> Option<&str> {
+        self.draft_model
+            .as_deref()
+            .or(self.default_model.as_deref())
+    }
+
     fn replaying(&self, session: &str) -> bool {
         self.replay.is_some() && self.replay_session.as_deref() == Some(session)
     }
@@ -409,6 +422,7 @@ impl Acp {
     /// the `Err` the worker falls back from.
     #[allow(clippy::too_many_lines)]
     /// Starts a candidate whose events stay buffered until `activate`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_generated(
         handle: &tokio::runtime::Handle,
         workspace: PathBuf,
@@ -416,6 +430,7 @@ impl Acp {
         waker: crate::state::Waker,
         generation: u64,
         profile: Option<String>,
+        default_model: Option<String>,
         resume_on_start: Option<String>,
         draft_seed: Option<DraftSeed>,
     ) -> Result<Acp> {
@@ -431,6 +446,7 @@ impl Acp {
             waker,
             AcpAgent::new(config),
             generation,
+            default_model,
             resume_on_start,
             draft_seed,
         )
@@ -483,9 +499,25 @@ impl Acp {
     pub fn draft_seed(&self) -> Option<DraftSeed> {
         let core = self.shared.core();
         core.selected.is_none().then(|| DraftSeed {
-            preferred_model: core.preferred_model.clone(),
+            draft_model: core.draft_model.clone(),
             pending_effort: core.pending_effort,
         })
+    }
+
+    /// Sets the default model new sessions use. The open conversation
+    /// keeps its model; a draft without its own pick shows the new
+    /// default.
+    pub fn set_default_model(&self, model: Option<String>) {
+        let model = model.map(|model| model.strip_prefix('/').unwrap_or(&model).to_owned());
+        let show = {
+            let mut core = self.shared.core();
+            let changed = core.default_model != model;
+            core.default_model = model.clone();
+            changed && core.selected.is_none() && core.draft_model.is_none()
+        };
+        if show && let Some(model) = model {
+            self.shared.emit(UiEvent::ModelChanged(model));
+        }
     }
 
     /// Makes `session` the target of commands that carry no session id
@@ -497,6 +529,9 @@ impl Acp {
         }
         core.selected = session;
         core.pending_effort = None;
+        if core.selected.is_some() {
+            core.draft_model = None;
+        }
     }
 
     /// Sends a prompt to the selected session. A negotiated agent steers
@@ -602,6 +637,7 @@ impl Acp {
             let mut core = self.shared.core();
             core.selection_epoch = core.selection_epoch.wrapping_add(1);
             core.pending_effort = None;
+            core.draft_model = None;
         }
         let _ = self.cmds.send(Cmd::Resume(id));
     }
@@ -635,6 +671,7 @@ impl Acp {
         }
         core.selected = None;
         core.current_workspace = Some(workspace);
+        core.draft_model = None;
         core.selection_epoch = core.selection_epoch.wrapping_add(1);
     }
 
@@ -743,6 +780,7 @@ fn start_body_with_resume<T: ConnectTo<Client> + 'static>(
         waker,
         transport,
         generation,
+        None,
         resume_on_start,
         None,
     )
@@ -756,6 +794,7 @@ fn start_body_with_options<T: ConnectTo<Client> + 'static>(
     waker: crate::state::Waker,
     transport: T,
     generation: u64,
+    default_model: Option<String>,
     resume_on_start: Option<String>,
     draft_seed: Option<DraftSeed>,
 ) -> Result<Acp> {
@@ -775,7 +814,10 @@ fn start_body_with_options<T: ConnectTo<Client> + 'static>(
         waker: waker.clone(),
         cmds: tx.clone(),
         workspace,
-        core: Mutex::new(Core::default()),
+        core: Mutex::new(Core {
+            default_model,
+            ..Core::default()
+        }),
     });
 
     // The connection runs for the app's whole life on the worker's
@@ -986,18 +1028,20 @@ async fn handshake(
     }
     if let Some(seed) = draft_seed {
         let workspace = shared.workspace();
-        {
+        let model = {
             let mut core = shared.core();
             core.selected = None;
             core.current_workspace = Some(workspace.clone());
-            if let Some(model) = seed.preferred_model.clone() {
-                core.preferred_model = Some(model);
-            }
+            core.draft_model = seed.draft_model.clone();
             if let Some(effort) = seed.pending_effort {
                 core.pending_effort = Some(effort);
             }
-        }
+            core.draft_model_choice().map(str::to_owned)
+        };
         shared.emit(UiEvent::SessionDraft { workspace });
+        if let Some(model) = model {
+            shared.emit(UiEvent::ModelChanged(model));
+        }
         shared.emit(UiEvent::McpSupport(extensions.mcp));
         shared.refresh_busy();
         let _ = shared.cmds.send(Cmd::List);
@@ -1012,19 +1056,26 @@ async fn handshake(
     let id = id_string(&session.session_id);
     let (model, thinking) = {
         let mut core = shared.core();
-        let entry = core.session_mut(&id);
-        entry.workspace = Some(workspace.clone());
-        entry.options = session.config_options;
-        entry.model = model_value(&entry.options);
-        entry.cost = 0.0;
-        entry.turn_open = false;
-        entry.turn_automatic = false;
-        entry.turn_steered = 0;
-        entry.accepted = 0;
-        entry.live_visible = false;
-        let model = entry.model.as_deref().and_then(bare_model);
-        let thinking = effort_from_options(&entry.options);
-        core.preferred_model = entry.model.clone();
+        let (model, thinking, current) = {
+            let entry = core.session_mut(&id);
+            entry.workspace = Some(workspace.clone());
+            entry.options = session.config_options;
+            entry.model = model_value(&entry.options);
+            entry.cost = 0.0;
+            entry.turn_open = false;
+            entry.turn_automatic = false;
+            entry.turn_steered = 0;
+            entry.accepted = 0;
+            entry.live_visible = false;
+            (
+                entry.model.as_deref().and_then(bare_model),
+                effort_from_options(&entry.options),
+                entry.model.clone(),
+            )
+        };
+        if core.default_model.is_none() {
+            core.default_model = current;
+        }
         core.selected = Some(id.clone());
         core.current_workspace = Some(workspace.clone());
         (model, thinking)
@@ -1521,7 +1572,10 @@ async fn catalog_request(
         .sessions
         .get(&session_id)
         .and_then(|entry| entry.model.clone());
-    let preferred = shared.core().preferred_model.clone();
+    let preferred = shared
+        .core()
+        .draft_model_choice()
+        .map(str::to_owned);
     let request = crate::catalog::Request {
         session_id: session_id.clone(),
     };
@@ -1716,12 +1770,17 @@ fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) 
 /// is sent.
 async fn draft_session(shared: &Shared, workspace: Option<PathBuf>) {
     let workspace = workspace.unwrap_or_else(|| shared.workspace());
-    {
+    let model = {
         let mut core = shared.core();
         core.selected = None;
         core.current_workspace = Some(workspace.clone());
-    }
+        core.draft_model = None;
+        core.draft_model_choice().map(str::to_owned)
+    };
     shared.emit(UiEvent::SessionDraft { workspace });
+    if let Some(model) = model {
+        shared.emit(UiEvent::ModelChanged(model));
+    }
     shared.refresh_busy();
 }
 
@@ -1780,19 +1839,11 @@ async fn start_session_for_prompt(
         entry.accepted = 0;
         entry.live_visible = false;
     }
-    if shared.core().preferred_model.is_none() {
-        let model = shared
-            .core()
-            .sessions
-            .get(&id)
-            .and_then(|entry| entry.model.clone());
-        shared.core().preferred_model = model;
-    }
     let (preferred_model, pending_effort, current_model, current_effort) = {
         let core = shared.core();
         let entry = core.sessions.get(&id)?;
         (
-            core.preferred_model.clone(),
+            core.draft_model_choice().map(str::to_owned),
             core.pending_effort,
             entry.model.clone(),
             effort_from_options(&entry.options),
@@ -1824,7 +1875,6 @@ async fn start_session_for_prompt(
             let entry = core.session_mut(&id);
             entry.options = options;
             entry.model = model_value(&entry.options);
-            core.preferred_model = entry.model.clone();
         }
     }
     if let Some(effort) = pending_effort.filter(|effort| *effort != current_effort) {
@@ -1859,6 +1909,7 @@ async fn start_session_for_prompt(
         let still_selected = core.selection_epoch == selection_epoch;
         if still_selected {
             core.pending_effort = None;
+            core.draft_model = None;
             core.selected = Some(id.clone());
             core.current_workspace = Some(workspace.clone());
         }
@@ -1991,7 +2042,7 @@ async fn resume_session_request(
         core.current_workspace = Some(workspace.clone());
         let mcp_applied_id = core.mcp_next_id;
         let catalog_applied_id = core.catalog_next_id;
-        let (values, model) = {
+        let values = {
             let entry = core.session_mut(&id);
             entry.workspace = Some(workspace);
             entry.options = response.config_options;
@@ -1999,17 +2050,14 @@ async fn resume_session_request(
             entry.live_visible = false;
             entry.accepted = accepted;
             (
-                (
-                    rows,
-                    entry.cost,
-                    entry.turn_open,
-                    entry.turn_automatic,
-                    accepted,
-                ),
-                entry.model.clone(),
+                rows,
+                entry.cost,
+                entry.turn_open,
+                entry.turn_automatic,
+                accepted,
             )
         };
-        core.preferred_model = model;
+        core.draft_model = None;
         core.mcp_applied_id = mcp_applied_id;
         core.catalog_applied_id = catalog_applied_id;
         values
@@ -2103,7 +2151,7 @@ async fn switch_model(
 ) {
     let Some(session_id) = target.or_else(|| session(shared)) else {
         let value = value.strip_prefix('/').unwrap_or(&value).to_owned();
-        shared.core().preferred_model = Some(value.clone());
+        shared.core().draft_model = Some(value.clone());
         shared.emit(UiEvent::ModelChanged(value));
         return;
     };
@@ -2129,7 +2177,6 @@ async fn switch_model(
                     entry.model = model_value(&entry.options);
                     (entry.model.clone(), effort_from_options(&entry.options))
                 };
-                core.preferred_model = current.clone();
                 (current, thinking)
             };
             shared.emit_session(&session_id, UiEvent::ThinkingChanged(thinking));
@@ -2727,7 +2774,6 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                     entry.model = model_value(&entry.options);
                     (entry.model.clone(), effort_from_options(&entry.options))
                 };
-                core.preferred_model = current.clone();
                 (current, thinking)
             };
             shared.emit_session(session, UiEvent::ThinkingChanged(thinking));
@@ -4162,6 +4208,64 @@ mod tests {
             Some("anthropic/claude-sonnet-4")
         );
         assert_eq!(bare_model("plain").as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn default_model_joins_drafts_without_touching_open_sessions() {
+        let (shared, rx) = test_shared();
+        {
+            let mut core = shared.core();
+            core.selected = Some("s".to_owned());
+            core.default_model = Some("one/old".to_owned());
+            let entry = core.session_mut("s");
+            entry.model = Some("one/old".to_owned());
+        }
+        let (cmds, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let acp = Acp {
+            cmds,
+            busy: shared.busy.clone(),
+            shared: Arc::new(shared),
+            connection: Mutex::new(None),
+            stopped: Mutex::new(None),
+            shutdown_lock: Mutex::new(()),
+        };
+
+        acp.set_default_model(Some("one/new".to_owned()));
+        {
+            let shared = acp.shared.core();
+            assert_eq!(shared.default_model.as_deref(), Some("one/new"));
+            assert_eq!(
+                shared.sessions.get("s").and_then(|s| s.model.as_deref()),
+                Some("one/old")
+            );
+        }
+        assert!(rx.try_recv().is_err(), "an open session keeps its model");
+
+        {
+            let mut shared = acp.shared.core();
+            shared.selected = None;
+            shared.draft_model = None;
+        }
+        acp.set_default_model(Some("one/newer".to_owned()));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::ModelChanged(model)) if model == "one/newer"
+        ));
+
+        {
+            let mut shared = acp.shared.core();
+            shared.draft_model = Some("one/picked".to_owned());
+        }
+        acp.set_default_model(Some("one/latest".to_owned()));
+        assert!(
+            rx.try_recv().is_err(),
+            "an explicit draft pick is not replaced by a default change"
+        );
+        {
+            let shared = acp.shared.core();
+            assert_eq!(shared.draft_model.as_deref(), Some("one/picked"));
+            assert_eq!(shared.default_model.as_deref(), Some("one/latest"));
+        }
     }
 
     #[test]

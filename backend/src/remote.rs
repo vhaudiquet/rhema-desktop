@@ -2095,6 +2095,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         BackendSnapshot {
             workspace: PathBuf::from("/work/project"),
             backend: None,
+            default_model: None,
             catalog: crate::state::CatalogState::Idle,
             mcp_snapshot: None,
             mcp_supported: None,
@@ -2129,6 +2130,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     fn provider_rows_round_trip_and_old_snapshots_remain_read_only() {
         let mut current = snapshot();
         current.restore_model = false;
+        current.default_model = Some("work/gpt-5.6".to_owned());
         current.providers = Some(vec![crate::state::InstanceRow {
             name: "work".into(),
             kind: "openai".into(),
@@ -2144,6 +2146,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let encoded = serde_json::to_value(&current).unwrap();
         let decoded: BackendSnapshot = serde_json::from_value(encoded.clone()).unwrap();
         assert!(!decoded.restore_model);
+        assert_eq!(decoded.default_model.as_deref(), Some("work/gpt-5.6"));
         let rows = decoded.providers.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "work");
@@ -2157,10 +2160,12 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         object.remove("profiles");
         object.remove("profile_name");
         object.remove("restore_model");
+        object.remove("default_model");
         let decoded: BackendSnapshot = serde_json::from_value(old).unwrap();
         assert!(decoded.providers.is_none());
         assert!(decoded.profiles.is_none());
         assert!(decoded.profile_name.is_none());
+        assert!(decoded.default_model.is_none());
         assert!(decoded.restore_model);
     }
 

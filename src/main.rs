@@ -1412,7 +1412,6 @@ fn apply_event(s: &mut App, event: UiEvent) {
     let mut refresh_mcp = false;
     let before_session = s.active_session.clone();
     let inner = event_payload(&event);
-    let model_changed = matches!(inner, UiEvent::ModelChanged(_));
     let connection_restored = matches!(
         inner,
         UiEvent::EnvironmentChanged { .. } | UiEvent::BackendReady(_) | UiEvent::BackendSnapshot(_)
@@ -1527,11 +1526,8 @@ fn apply_event(s: &mut App, event: UiEvent) {
             s.schedule_reconnect();
         }
     }
-    if model_changed && active_target {
-        save_ui_prefs(s);
-    }
-    if restore_scoped_model && let Some(model) = s.saved_model_switch() {
-        let _ = s.cmds.send(Cmd::SetModel(model));
+    if restore_scoped_model && let Some(model) = s.saved_default_switch() {
+        let _ = s.cmds.send(Cmd::SetDefaultModel(model));
     }
     if hydrate {
         crate::view::hydrate_previews(s);
