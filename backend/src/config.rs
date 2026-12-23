@@ -860,11 +860,13 @@ fn drafts_file(home: &Home) -> PathBuf {
 }
 
 /// The stored base URL an add-form instance carries, else the profile's
-/// own route resolution. Anthropic accepts a route override through the
-/// add form; the config crate's `instance_url` resolves OpenAI, Z.ai,
-/// OpenCode, and llama.cpp. Strata's URL travels as the local server URL.
+/// own route resolution. Anthropic and Fireworks accept a route override
+/// (the add form only shows the field for Anthropic); the config crate's
+/// `instance_url` resolves OpenAI, Z.ai, OpenCode, Mistral, SubQ, and
+/// llama.cpp in newer releases. Strata's URL travels as the local server
+/// URL.
 pub fn instance_base_url(profile: &Profile, instance: &ProviderInstance) -> Option<String> {
-    if instance.provider == "anthropic" {
+    if matches!(instance.provider.as_str(), "anthropic" | "fireworks") {
         return instance
             .base_url
             .as_deref()
@@ -965,19 +967,21 @@ mod prefs_tests {
     }
 
     #[test]
-    fn anthropic_instances_keep_their_base_url() {
+    fn anthropic_and_fireworks_instances_keep_their_base_url() {
         let profile = Profile::default();
-        let mut instance = ProviderInstance {
-            provider: "anthropic".to_owned(),
-            base_url: Some("https://proxy.example/anthropic".to_owned()),
-            ..ProviderInstance::default()
-        };
-        assert_eq!(
-            instance_base_url(&profile, &instance).as_deref(),
-            Some("https://proxy.example/anthropic")
-        );
-        instance.base_url = Some("   ".to_owned());
-        assert_eq!(instance_base_url(&profile, &instance), None);
+        for (provider, url) in [
+            ("anthropic", "https://proxy.example/anthropic"),
+            ("fireworks", "https://us.api.fireworks.ai/inference/v1"),
+        ] {
+            let mut instance = ProviderInstance {
+                provider: provider.to_owned(),
+                base_url: Some(format!("  {url}  ")),
+                ..ProviderInstance::default()
+            };
+            assert_eq!(instance_base_url(&profile, &instance).as_deref(), Some(url));
+            instance.base_url = Some("   ".to_owned());
+            assert_eq!(instance_base_url(&profile, &instance), None);
+        }
     }
 
     #[test]

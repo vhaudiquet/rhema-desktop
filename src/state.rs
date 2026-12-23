@@ -595,6 +595,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         icon: &crate::icons::MISTRAL,
     },
     ProviderEntry {
+        kind: "fireworks",
+        label: "Fireworks",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::FIREWORKS,
+    },
+    ProviderEntry {
         kind: "subq",
         label: "SubQ API",
         access: ProviderAccess::Api,
@@ -1244,6 +1250,14 @@ mod settings_section_tests {
             instance_provider_icon("subq").unwrap(),
             &crate::icons::SUBQ
         ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("fireworks").unwrap(),
+            &crate::icons::FIREWORKS
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("fireworks-eu").unwrap(),
+            &crate::icons::FIREWORKS
+        ));
         assert!(instance_provider_icon("personal").is_none());
     }
 
@@ -1268,6 +1282,18 @@ mod settings_section_tests {
     #[test]
     fn only_openai_and_anthropic_ask_for_a_base_url() {
         assert_eq!(KIND_TAKES_BASE_URL, &["openai", "anthropic"]);
+    }
+
+    #[test]
+    fn fireworks_is_listed_as_an_api_provider() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "fireworks")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Fireworks");
+        assert_eq!(rows[0].access, ProviderAccess::Api);
+        assert!(std::ptr::eq(rows[0].icon, &crate::icons::FIREWORKS));
     }
 
     #[test]
