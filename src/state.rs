@@ -83,7 +83,7 @@ impl Default for SettingsUi {
             font_filter: rune::TextEdit::default(),
             size_field: NumberFieldState::default(),
             add_filter: rune::TextEdit::default(),
-            pos: [180.0, 90.0],
+            pos: [0.0, 0.0],
             size: [880.0, 600.0],
         }
     }
@@ -1030,6 +1030,11 @@ mod settings_section_tests {
             Some(&SettingsSection::Environments)
         );
         assert_eq!(SettingsUi::default().section, SettingsSection::Environments);
+    }
+
+    #[test]
+    fn the_settings_sheet_opens_centered() {
+        assert_eq!(SettingsUi::default().pos, [0.0, 0.0]);
     }
 
     #[test]
