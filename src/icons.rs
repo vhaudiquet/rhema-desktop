@@ -91,6 +91,7 @@ provider!(GOOGLE, "google");
 provider!(DEEPSEEK, "deepseek");
 provider!(SUBQ, "subq");
 provider!(LLAMA, "llama");
+provider!(STRATA, "strata");
 
 /// Looks up one of the icons offered by the environment editor.
 pub fn environment_icon(name: &str) -> Option<&'static Icon> {
@@ -141,6 +142,7 @@ mod tests {
             &DEEPSEEK,
             &SUBQ,
             &LLAMA,
+            &STRATA,
         ] {
             assert!(
                 icon.view_box().is_some(),

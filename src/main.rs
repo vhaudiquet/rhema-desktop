@@ -567,6 +567,18 @@ fn main() {
                 .expect("the catalog lists Anthropic");
             s.settings.add = Some(add);
         }),
+        ("provider-form-strata", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Providers;
+            let mut add = crate::state::AddProvider::open();
+            add.picking = false;
+            add.kind = crate::state::PROVIDER_CATALOG
+                .iter()
+                .position(|entry| entry.kind == "strata")
+                .expect("the catalog lists Strata");
+            s.settings.add = Some(add);
+        }),
     ];
 
     let app = rune::App::new_with(spec, move || state).on_network_change(on_network_change);

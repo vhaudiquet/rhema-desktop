@@ -56,7 +56,7 @@ fn store(
 pub fn build(
     kind: &str,
     api_key: Option<&str>,
-    llama_url: Option<&str>,
+    local_url: Option<&str>,
     base_url: Option<&str>,
     api: Option<&str>,
     upstream: Option<&serde_json::Value>,
@@ -72,5 +72,5 @@ pub fn build(
         let store = instance.and_then(|instance| store(instance, secrets));
         return Ok(rhema_provider_registry::build_chatgpt(key, store));
     }
-    rhema_provider_registry::build(kind, api_key, llama_url, base_url, api, upstream)
+    rhema_provider_registry::build(kind, api_key, local_url, base_url, api, upstream)
 }

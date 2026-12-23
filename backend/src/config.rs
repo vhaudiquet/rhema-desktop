@@ -92,7 +92,7 @@ impl Cfg {
                     .model
                     .clone()
                     .filter(|model| !model.trim().is_empty()),
-                usable: profile.has_credentials(Some(secrets.as_ref())),
+                usable: profile_can_serve(profile, Some(secrets.as_ref())).is_some(),
             })
             .collect()
     }
@@ -171,8 +171,8 @@ impl Cfg {
             api: None,
             upstream: None,
         };
-        // The key goes into the encrypted store when one is given; the
-        // llama-cpp kind needs none.
+        // The key goes into the encrypted store when one is given; local
+        // servers need none.
         if !key.trim().is_empty() {
             let id = rhema_config::secrets::fresh_id();
             secrets
@@ -279,9 +279,9 @@ pub fn profile_can_serve(
 ) -> Option<String> {
     let kind = profile.provider_name()?;
     match kind.as_str() {
-        // The server-backed kind needs no key; its URL is the profile's
-        // or the default.
-        "llama-cpp" => Some(kind),
+        // Local servers need no key; their URL is the instance's, the
+        // environment's, or the default.
+        "llama-cpp" | "strata" => Some(kind),
         _ => {
             profile.api_key(&kind, secrets)?;
             Some(kind)
@@ -654,8 +654,8 @@ fn drafts_file(home: &Home) -> PathBuf {
 
 /// The stored base URL an add-form instance carries, else the profile's
 /// own route resolution. Anthropic accepts a route override through the
-/// add form; the config crate's `instance_url` only resolves OpenAI,
-/// Z.ai, OpenCode, and llama.cpp.
+/// add form; the config crate's `instance_url` resolves OpenAI, Z.ai,
+/// OpenCode, and llama.cpp. Strata's URL travels as the local server URL.
 pub fn instance_base_url(profile: &Profile, instance: &ProviderInstance) -> Option<String> {
     if instance.provider == "anthropic" {
         return instance
@@ -666,6 +666,38 @@ pub fn instance_base_url(profile: &Profile, instance: &ProviderInstance) -> Opti
             .map(str::to_owned);
     }
     profile.instance_url(instance)
+}
+
+/// The server URL for a local provider kind. `STRATA_URL` or
+/// `LLAMA_CPP_URL` wins, then the stored instance URL, then the kind's
+/// default.
+pub fn local_server_url(
+    profile: &Profile,
+    kind: &str,
+    instance: Option<&ProviderInstance>,
+) -> String {
+    let (env, default) = if kind == "strata" {
+        ("STRATA_URL", "http://127.0.0.1:8080")
+    } else {
+        ("LLAMA_CPP_URL", "http://localhost:8080")
+    };
+    let from_env = std::env::var(env)
+        .ok()
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    let stored = match instance {
+        Some(instance) => instance.base_url.as_deref(),
+        None => profile
+            .instance_for_provider(kind)
+            .and_then(|(_, instance)| instance.base_url.as_deref()),
+    };
+    let from_instance = stored
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned);
+    from_env
+        .or(from_instance)
+        .unwrap_or_else(|| default.to_owned())
 }
 
 /// Allocates the next session checkpoint path for a workspace, the
@@ -690,6 +722,39 @@ mod prefs_tests {
             host: "dev@example.com".to_owned(),
             ..crate::remote::RemoteEnvironment::empty()
         }
+    }
+
+    #[test]
+    fn strata_can_serve_without_a_key_and_resolves_its_server_url() {
+        let mut profile = Profile {
+            provider: Some("strata".to_owned()),
+            ..Profile::default()
+        };
+        assert_eq!(profile_can_serve(&profile, None).as_deref(), Some("strata"));
+
+        let instance = ProviderInstance {
+            provider: "strata".to_owned(),
+            base_url: Some("  http://127.0.0.1:9000  ".to_owned()),
+            ..ProviderInstance::default()
+        };
+        assert_eq!(
+            local_server_url(&profile, "strata", Some(&instance)),
+            "http://127.0.0.1:9000"
+        );
+        profile.instances.insert("Strata".to_owned(), instance);
+        assert_eq!(
+            local_server_url(&profile, "strata", None),
+            "http://127.0.0.1:9000"
+        );
+        let blank = ProviderInstance {
+            provider: "strata".to_owned(),
+            base_url: Some("   ".to_owned()),
+            ..ProviderInstance::default()
+        };
+        assert_eq!(
+            local_server_url(&profile, "strata", Some(&blank)),
+            "http://127.0.0.1:8080"
+        );
     }
 
     #[test]

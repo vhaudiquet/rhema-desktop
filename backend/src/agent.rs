@@ -1780,10 +1780,10 @@ impl Worker {
             .context("no provider with usable credentials; open Settings → Providers")?;
         let secrets = self.secrets();
         let key = profile.api_key(&kind, Some(secrets.as_ref()));
-        let llama_url = profile.llama_cpp_url();
         let active_instance = profile
             .instance_for_provider(&kind)
             .map(|(_, instance)| instance);
+        let local_url = config::local_server_url(&profile, &kind, active_instance);
         let (base_url, api, upstream) = match active_instance {
             Some(instance) => (
                 config::instance_base_url(&profile, instance),
@@ -1803,7 +1803,7 @@ impl Worker {
         let built = crate::chatgpt::build(
             &kind,
             key.as_deref(),
-            Some(&llama_url),
+            Some(&local_url),
             base_url.as_deref(),
             api,
             upstream.as_ref(),
@@ -2020,7 +2020,6 @@ impl Worker {
             profile.instance.as_deref().unwrap_or(""),
             profile.model.as_deref().unwrap_or("")
         );
-        let llama_url = profile.llama_cpp_url();
         let secrets = self.secrets();
         let mut rows: Vec<crate::state::ModelRow> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
@@ -2035,10 +2034,11 @@ impl Worker {
                 .upstream
                 .as_ref()
                 .and_then(|up| up.provider_object());
+            let local_url = config::local_server_url(&profile, &instance.provider, Some(instance));
             let built = crate::chatgpt::build(
                 &instance.provider,
                 key.as_deref(),
-                Some(&llama_url),
+                Some(&local_url),
                 instance.base_url.as_deref(),
                 instance.api.as_ref().map(|api| api.as_str()),
                 upstream.as_ref(),

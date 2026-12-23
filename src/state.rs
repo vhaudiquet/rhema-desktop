@@ -375,6 +375,21 @@ pub fn provider_uses_login(kind: &str) -> bool {
 /// Kinds whose instance can point at a custom base route.
 pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "anthropic"];
 
+/// Local server kinds: their server URL is optional and their bearer
+/// key, when the server asks for one, is optional too.
+pub fn provider_is_local_server(kind: &str) -> bool {
+    matches!(kind, "llama-cpp" | "strata")
+}
+
+/// The placeholder for a local server kind's optional URL field.
+pub fn local_server_placeholder(kind: &str) -> Option<&'static str> {
+    match kind {
+        "llama-cpp" => Some("http://localhost:8080"),
+        "strata" => Some("http://127.0.0.1:8080"),
+        _ => None,
+    }
+}
+
 /// The add dialog's catalog, one entry per kind and access route the
 /// registry serves, in the order the dialog lists them: subscriptions,
 /// api keys, local servers. SubQ appears under both access kinds
@@ -464,6 +479,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         label: "llama.cpp",
         access: ProviderAccess::Local,
         icon: &crate::icons::LLAMA,
+    },
+    ProviderEntry {
+        kind: "strata",
+        label: "Strata",
+        access: ProviderAccess::Local,
+        icon: &crate::icons::STRATA,
     },
 ];
 
@@ -1111,6 +1132,34 @@ mod settings_section_tests {
     #[test]
     fn only_openai_and_anthropic_ask_for_a_base_url() {
         assert_eq!(KIND_TAKES_BASE_URL, &["openai", "anthropic"]);
+    }
+
+    #[test]
+    fn strata_is_listed_as_a_local_server() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "strata")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Strata");
+        assert_eq!(rows[0].access, ProviderAccess::Local);
+        assert!(std::ptr::eq(rows[0].icon, &crate::icons::STRATA));
+    }
+
+    #[test]
+    fn local_servers_take_an_optional_key_and_server_url() {
+        assert!(provider_is_local_server("llama-cpp"));
+        assert!(provider_is_local_server("strata"));
+        assert!(!provider_is_local_server("openai"));
+        assert_eq!(
+            local_server_placeholder("llama-cpp"),
+            Some("http://localhost:8080")
+        );
+        assert_eq!(
+            local_server_placeholder("strata"),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(local_server_placeholder("openai"), None);
     }
 
     #[test]

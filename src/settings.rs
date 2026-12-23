@@ -18,7 +18,8 @@ use crate::icons;
 use crate::palette::{self, Appearance, Theme};
 use crate::state::{
     App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, ProviderEntry, ProviderLogin,
-    SettingsGroup, SettingsSection, provider_uses_login,
+    SettingsGroup, SettingsSection, local_server_placeholder, provider_is_local_server,
+    provider_uses_login,
 };
 
 /// Builds the settings dialog into `layer`.
@@ -893,9 +894,14 @@ fn provider_form(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -
             .color(t.text3)
             .wrap(),
         );
-    } else if entry.kind != "llama-cpp" {
+    } else {
+        let (label, placeholder) = if provider_is_local_server(entry.kind) {
+            ("API key (optional)", "Optional bearer key")
+        } else {
+            ("API key", "sk-…")
+        };
         form = form.child(
-            field("API key", &add.key, "sk-…", t, |s| {
+            field(label, &add.key, placeholder, t, |s| {
                 &mut s
                     .settings
                     .add
@@ -908,10 +914,9 @@ fn provider_form(s: &App, t: &Theme, k: &Kit, add: &crate::state::AddProvider) -
     }
     let url_field = if takes_base_url {
         Some(("Base URL (optional)", "https://…"))
-    } else if entry.kind == "llama-cpp" {
-        Some(("Server URL (optional)", "http://localhost:8080"))
     } else {
-        None
+        local_server_placeholder(entry.kind)
+            .map(|placeholder| ("Server URL (optional)", placeholder))
     };
     if let Some((label, placeholder)) = url_field {
         form = form.child(
@@ -1409,7 +1414,7 @@ fn save_provider(s: &mut App) {
         start_provider_login(s);
         return;
     }
-    let needs_key = kind != "llama-cpp";
+    let needs_key = !provider_is_local_server(&kind);
     if needs_key && key.is_empty() {
         if let Some(add) = s.settings.add.as_mut() {
             add.error = Some("That provider needs an API key.".to_owned());

@@ -319,8 +319,15 @@ fn subagent_providers(
             }
         }
     }
+    let active = profile.provider_name();
     for info in rhema_config::PROVIDERS {
         let kind = info.name;
+        // A local server is an address to point at, not a login: with no
+        // stored instance it is listed only when the profile runs it, or
+        // llama.cpp and Strata would both probe the same default port.
+        if matches!(kind, "llama-cpp" | "strata") && active.as_deref() != Some(kind) {
+            continue;
+        }
         let has_instance = profile
             .instance_entries()
             .iter()
@@ -357,10 +364,10 @@ fn backend_for(
     }
     if rhema_config::provider_info(namespace).is_some() {
         let key = profile.api_key(namespace, secrets);
-        let llama_url = profile.llama_cpp_url();
+        let local_url = config::local_server_url(profile, namespace, None);
         let (base_url, api, upstream) = match profile.instance_for_provider(namespace) {
             Some((_, instance)) => (
-                config::instance_base_url(&profile, instance),
+                config::instance_base_url(profile, instance),
                 instance.api.as_ref().map(|api| api.as_str()),
                 instance
                     .upstream
@@ -372,7 +379,7 @@ fn backend_for(
         return registry::build(
             namespace,
             key.as_deref(),
-            Some(&llama_url),
+            Some(&local_url),
             base_url.as_deref(),
             api,
             upstream.as_ref(),
@@ -395,7 +402,7 @@ fn build_instance(
             .as_deref()
             .and_then(|id| secrets.and_then(|s| s.get(id).ok().flatten()))
     });
-    let llama_url = profile.llama_cpp_url();
+    let local_url = config::local_server_url(profile, &instance.provider, Some(instance));
     let upstream = instance
         .upstream
         .as_ref()
@@ -403,7 +410,7 @@ fn build_instance(
     let built = registry::build(
         &instance.provider,
         key.as_deref(),
-        Some(&llama_url),
+        Some(&local_url),
         instance.base_url.as_deref(),
         instance.api.as_ref().map(|api| api.as_str()),
         upstream.as_ref(),
