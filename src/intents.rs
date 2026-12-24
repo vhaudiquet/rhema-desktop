@@ -336,6 +336,12 @@ mod tests {
     }
 
     #[test]
+    fn a_negated_redirected_command_parses() {
+        assert!(summary("! ls 2>/dev/null").is_some());
+        assert!(summary("! ls 2>/dev/null | head").is_some());
+    }
+
+    #[test]
     fn a_broken_command_falls_back() {
         assert!(summary("if (( ").is_none() || summary("'unclosed").is_none());
     }

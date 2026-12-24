@@ -583,9 +583,9 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bash-intent-filter"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd9660d94571465b3dfb680af1d8d1eb4991cb78d841b453007f09092bef9b2d"
+checksum = "90763a14b633e84d8ebd35aefdaf1ce2ec9679ea621dc8e0fcd41b0cadb28543"
 dependencies = [
  "thiserror 2.0.21",
  "tree-sitter",
