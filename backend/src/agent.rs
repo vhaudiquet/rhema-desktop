@@ -882,7 +882,8 @@ impl Worker {
             || self.prefs.environment_models != incoming.environment_models
             || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id
             || self.prefs.favorite_models != incoming.favorite_models
-            || self.prefs.session_titles != incoming.session_titles;
+            || self.prefs.session_titles != incoming.session_titles
+            || self.prefs.archived_sessions != incoming.archived_sessions;
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
@@ -892,6 +893,7 @@ impl Worker {
         self.prefs.content_size = incoming.content_size;
         self.prefs.favorite_models = incoming.favorite_models;
         self.prefs.session_titles = incoming.session_titles;
+        self.prefs.archived_sessions = incoming.archived_sessions;
         self.prefs.chatgpt_host_id = incoming
             .chatgpt_host_id
             .or(self.prefs.chatgpt_host_id.take());

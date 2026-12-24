@@ -439,6 +439,10 @@ pub struct Prefs {
     /// Custom sidebar names for saved sessions, keyed by session path.
     #[serde(default)]
     pub session_titles: BTreeMap<String, String>,
+    /// Session paths the sidebar files behind their workspace's older
+    /// sessions, whatever their save date.
+    #[serde(default)]
+    pub archived_sessions: Vec<String>,
 }
 
 const LOCAL_MODEL_SCOPE: &str = "local";
@@ -608,6 +612,9 @@ pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
         &after.session_titles,
         &mut disk.session_titles,
     );
+    if before.archived_sessions != after.archived_sessions {
+        disk.archived_sessions = after.archived_sessions.clone();
+    }
     write_json_file(&prefs_file(home), &disk);
     disk
 }
@@ -773,6 +780,21 @@ mod prefs_tests {
                 .get("/cache/sessions/ws/one.json")
                 .map(String::as_str),
             Some("Release checklist")
+        );
+    }
+
+    #[test]
+    fn archived_sessions_survive_a_prefs_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under_home(dir.path());
+        let prefs = Prefs {
+            archived_sessions: vec!["/cache/sessions/ws/one.json".to_owned()],
+            ..Prefs::default()
+        };
+        save_prefs(&home, &prefs);
+        assert_eq!(
+            load_prefs(&home).archived_sessions,
+            vec!["/cache/sessions/ws/one.json".to_owned()]
         );
     }
 

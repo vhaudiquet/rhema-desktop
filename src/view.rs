@@ -429,7 +429,8 @@ fn sidebar_active_button(s: &App, t: &Theme) -> El {
 
 fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let sessions = s.sidebar_sessions();
-    let in_window = default_window(&sessions, now_ms());
+    let archived = &s.prefs.archived_sessions;
+    let in_window = default_window(&sessions, now_ms(), archived);
     let mut list = col()
         .key("session-list")
         .w_full()
@@ -472,7 +473,8 @@ fn sidebar(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
             let mut rows = Vec::new();
             for &index in &group.sessions {
                 let row_key = sessions[index].path.to_string_lossy();
-                let visible = in_window[index] || s.is_session_open(&row_key);
+                let filed = archived.iter().any(|entry| *entry == row_key);
+                let visible = !filed && (in_window[index] || s.is_session_open(&row_key));
                 if visible {
                     rows.push(session_row(s, t, k, &sessions, index, false));
                 } else {
@@ -592,12 +594,28 @@ fn local_day(saved_ms: u64) -> Option<chrono::NaiveDate> {
 
 /// Which sessions each workspace shows before its older toggle. A
 /// workspace shows sessions saved in the last day, or the day of its
-/// newest session when every session is older than that.
-fn default_window(sessions: &[crate::state::SessionRow], now_ms: u64) -> Vec<bool> {
+/// newest session when every session is older than that. Archived
+/// sessions never count: the sidebar files them behind the toggle
+/// whatever their date, and the window covers the rest as if the
+/// archived ones were not there.
+fn default_window(
+    sessions: &[crate::state::SessionRow],
+    now_ms: u64,
+    archived: &[String],
+) -> Vec<bool> {
     let mut shown = vec![false; sessions.len()];
     for group in workspace_groups(sessions) {
-        let recent: Vec<usize> = group
+        let kept: Vec<usize> = group
             .sessions
+            .iter()
+            .copied()
+            .filter(|&index| {
+                !archived
+                    .iter()
+                    .any(|key| *key == sessions[index].path.to_string_lossy())
+            })
+            .collect();
+        let recent: Vec<usize> = kept
             .iter()
             .copied()
             .filter(|&index| now_ms.saturating_sub(sessions[index].saved_ms) < SESSION_RECENT_MS)
@@ -608,8 +626,7 @@ fn default_window(sessions: &[crate::state::SessionRow], now_ms: u64) -> Vec<boo
             }
             continue;
         }
-        let Some(newest) = group
-            .sessions
+        let Some(newest) = kept
             .iter()
             .copied()
             .max_by_key(|&index| sessions[index].saved_ms)
@@ -617,7 +634,7 @@ fn default_window(sessions: &[crate::state::SessionRow], now_ms: u64) -> Vec<boo
             continue;
         };
         let day = local_day(sessions[newest].saved_ms);
-        for &index in &group.sessions {
+        for &index in &kept {
             if local_day(sessions[index].saved_ms) == day {
                 shown[index] = true;
             }
@@ -630,8 +647,9 @@ fn default_window(sessions: &[crate::state::SessionRow], now_ms: u64) -> Vec<boo
 fn visible_sessions(
     sessions: &[crate::state::SessionRow],
     now_ms: u64,
+    archived: &[String],
 ) -> Vec<crate::state::SessionRow> {
-    let shown = default_window(sessions, now_ms);
+    let shown = default_window(sessions, now_ms, archived);
     sessions
         .iter()
         .zip(shown)
@@ -898,7 +916,7 @@ fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>)
     if !s.workspace_picker.open {
         return;
     }
-    let sessions = visible_sessions(&s.sidebar_sessions(), now_ms());
+    let sessions = visible_sessions(&s.sidebar_sessions(), now_ms(), &s.prefs.archived_sessions);
     let rows: Vec<El> = workspace_options(&sessions, &s.cfg.workspace, s.workspace_home.as_deref())
         .into_iter()
         .enumerate()
@@ -1253,11 +1271,24 @@ fn session_menu(s: &App, _t: &Theme, k: &rune_kit::Kit, trigger: El, layer: &mut
     let key = menu.key.clone();
     let title = menu.title.clone();
     let default_title = menu.default_title.clone();
+    let filed = s.session_archived(&menu.key);
+    let archive_key = menu.key.clone();
     context_menu("session-menu", trigger, Some(menu.point))
         .item(
             rune_kit::MenuItem::new("Rename").on_select(move |s: &mut App| {
                 s.begin_session_rename(&key, &title, &default_title);
             }),
+        )
+        .item(
+            rune_kit::MenuItem::new(if filed { "Unarchive" } else { "Archive" }).on_select(
+                move |s: &mut App| {
+                    if filed {
+                        s.unarchive_session(&archive_key);
+                    } else {
+                        s.archive_session(&archive_key);
+                    }
+                },
+            ),
         )
         .on_close(|s: &mut App| s.session_menu = None)
         .build(k, layer)
@@ -3029,11 +3060,65 @@ mod tests {
             session("/b", "b-same-day", at(12, 20, 9)),
             session("/b", "b-day-before", at(12, 19, 23)),
         ];
-        let kept: Vec<String> = visible_sessions(&sessions, now)
+        let kept: Vec<String> = visible_sessions(&sessions, now, &[])
             .into_iter()
             .map(|row| row.path.to_string_lossy().into_owned())
             .collect();
         assert_eq!(kept, vec!["a-fresh", "b-newest", "b-same-day"]);
+    }
+
+    #[test]
+    fn archived_sessions_file_behind_the_older_toggle_without_moving_the_rest() {
+        use chrono::TimeZone;
+
+        let at = |month, day, hour| {
+            chrono::Local
+                .with_ymd_and_hms(2026, month, day, hour, 0, 0)
+                .single()
+                .expect("a local time")
+                .timestamp_millis() as u64
+        };
+        let now = at(12, 22, 18);
+        let session = |workspace: &str, id: &str, saved_ms: u64| crate::state::SessionRow {
+            path: std::path::PathBuf::from(id),
+            title: id.to_owned(),
+            saved_ms,
+            active: false,
+            workspace: Some(std::path::PathBuf::from(workspace)),
+        };
+        let archived =
+            |keys: &[&str]| -> Vec<String> { keys.iter().map(|key| (*key).to_owned()).collect() };
+
+        // Archiving a fresh session hides it while the other fresh ones stay.
+        let sessions = vec![
+            session("/a", "a-fresh", at(12, 22, 10)),
+            session("/a", "a-archived", at(12, 22, 11)),
+            session("/a", "a-old", at(12, 20, 12)),
+        ];
+        let filed = archived(&["a-archived"]);
+        let kept: Vec<String> = visible_sessions(&sessions, now, &filed)
+            .into_iter()
+            .map(|row| row.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, vec!["a-fresh"]);
+        assert_eq!(
+            default_window(&sessions, now, &filed),
+            vec![true, false, false]
+        );
+
+        // Archiving the workspace's only fresh session hands the window to
+        // the newest archived-free day.
+        let sessions = vec![
+            session("/a", "a-archived", at(12, 22, 11)),
+            session("/a", "a-old", at(12, 20, 12)),
+            session("/a", "a-old-same-day", at(12, 20, 9)),
+            session("/a", "a-day-before", at(12, 19, 23)),
+        ];
+        let kept: Vec<String> = visible_sessions(&sessions, now, &filed)
+            .into_iter()
+            .map(|row| row.path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept, vec!["a-old", "a-old-same-day"]);
     }
 
     #[test]

@@ -1092,6 +1092,39 @@ impl App {
         crate::save_ui_prefs(self);
     }
 
+    /// Whether the sidebar files session `key` behind its workspace's
+    /// older sessions, whatever its save date.
+    pub fn session_archived(&self, key: &str) -> bool {
+        self.prefs
+            .archived_sessions
+            .iter()
+            .any(|entry| entry == key)
+    }
+
+    /// Files one session behind its workspace's older sessions and saves
+    /// the choice with the other UI preferences.
+    pub fn archive_session(&mut self, key: &str) {
+        if self.session_archived(key) {
+            return;
+        }
+        self.prefs.archived_sessions.push(key.to_owned());
+        crate::save_ui_prefs(self);
+    }
+
+    /// Returns a filed session to the sidebar's default window and saves
+    /// the choice with the other UI preferences.
+    pub fn unarchive_session(&mut self, key: &str) {
+        if let Some(index) = self
+            .prefs
+            .archived_sessions
+            .iter()
+            .position(|entry| entry == key)
+        {
+            self.prefs.archived_sessions.remove(index);
+            crate::save_ui_prefs(self);
+        }
+    }
+
     /// Switches to another project: opens an already-open session there,
     /// resumes its newest saved session, or leaves the transcript alone
     /// when the project has no sessions yet. The target group unfolds so
