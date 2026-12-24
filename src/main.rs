@@ -648,6 +648,10 @@ fn main() {
             traffic_lights: None,
             drag_regions: true,
         });
+    // `cargo run` launches a bare executable, not an .app bundle, so macOS has no
+    // Info.plist icon to draw. Give the Dock, taskbar and window an icon at runtime.
+    rune::set_app_icon(include_bytes!("../assets/app-icon.png"))
+        .expect("the bundled app icon decodes");
     app.run();
     if let Some(worker) = worker {
         worker.join();
