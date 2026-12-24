@@ -24,7 +24,9 @@ rendered) instead of a terminal grid.
   'pattern' in src/", `printf > file` as "Write file x". The labels
   come from the same bash-intent-filter crate rhema-code's transcript
   uses; unmodeled commands render as "Ran command <command>". Every row
-  carries its exit code and expands to the full output.
+  carries its exit code and expands to the full output. When a bash `see`
+  views image files, the same pictures draw under the row and open in
+  the full-window preview on click.
 - **Icons** use Lucide for controls and environment glyphs. Provider
   marks come from OpenCode's provider sprite, except the SubQ mark from
   SubQ's brand symbol, the llama.cpp mark from llama.app, the Strata

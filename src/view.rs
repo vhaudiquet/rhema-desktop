@@ -1640,7 +1640,7 @@ fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize)
                 text.as_str(),
                 &format!("assistant-{index}-content"),
             )),
-        Row::Tool(tool) => tool_row(t, tool, index),
+        Row::Tool(tool) => tool_row(s, t, tool, index),
         Row::Meta(note) => text(note.clone())
             .key(format!("meta-{index}"))
             .font(mono_ui())
@@ -1756,7 +1756,7 @@ fn user_row(
     )
 }
 
-fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
+fn tool_row(s: &App, t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
     let is_bash = tool.name == "bash";
     let failed = tool.error || tool.exit.is_some_and(|code| code != 0);
 
@@ -1805,6 +1805,19 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
         lines = vec![(&icons::SQUARE_TERMINAL, label, false)];
     }
 
+    // A bash `see` call shows the model pictures; surface the same files
+    // under the tool row. Staged markers name the files the shell
+    // actually read, which also covers paths built from variables.
+    let viewed = if is_bash && !tool.running {
+        crate::intents::shown_images(
+            command.as_deref().unwrap_or_default(),
+            &tool.output,
+            !failed,
+        )
+    } else {
+        Vec::new()
+    };
+
     let line_count = lines.len();
 
     let mut column = col()
@@ -1850,6 +1863,18 @@ fn tool_row(t: &Theme, tool: &crate::state::ToolRow, index: usize) -> El {
             line_row = line_row.child(text("Failed.").font(type_::LABEL).color(t.error));
         }
         column = column.child(line_row);
+    }
+    if !viewed.is_empty() {
+        let items: Vec<crate::gallery::GalleryItem> = viewed
+            .into_iter()
+            .map(|path| crate::gallery::GalleryItem {
+                alt: path.clone(),
+                src: path,
+            })
+            .collect();
+        let session = s.active_session.as_deref().unwrap_or("");
+        let key = format!("{session}:tool-{index}-images");
+        column = column.child(crate::gallery::view(s, t, &items, &key).pt(space::S2));
     }
     column
 }

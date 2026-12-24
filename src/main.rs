@@ -232,6 +232,29 @@ fn main() {
                 streaming: false,
             }];
         }),
+        ("see-image", |s: &mut App| {
+            s.cfg.workspace = env!("CARGO_MANIFEST_DIR").into();
+            s.rows = vec![
+                Row::Assistant {
+                    text: "Let me look at the screenshot.".into(),
+                    streaming: false,
+                },
+                Row::Tool(ToolRow {
+                    id: "see-1".into(),
+                    name: "bash".into(),
+                    title: None,
+                    args: r#"{"command":"see assets/demo-screenshot.png"}"#.into(),
+                    output: "exit code 0\n--- stdout ---\n[image staged for viewing: assets/demo-screenshot.png]\n--- stderr ---\n".into(),
+                    exit: Some(0),
+                    error: false,
+                    running: false,
+                }),
+                Row::Assistant {
+                    text: "The dark strip under the title bar is still there.".into(),
+                    streaming: false,
+                },
+            ];
+        }),
         ("markdown-remote", |s: &mut App| {
             s.rows = vec![Row::Assistant {
                 text: "Here is a remote picture:\n\n![Remote picture](https://httpbin.org/image/png)\n\nIt loads over HTTPS and opens in the preview on click.".into(),

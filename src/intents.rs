@@ -21,6 +21,8 @@ pub struct Interpretation {
     pub icon: &'static Icon,
     pub label: String,
     pub elevated: bool,
+    /// The image file a `see` call viewed, when its argument names one.
+    pub image: Option<String>,
 }
 
 /// Every modeled effect of a bash command, in command order. `None`
@@ -42,9 +44,74 @@ pub fn interpretations(command: &str) -> Option<Vec<Interpretation>> {
                 icon: icon_for(intent.kind.clone()),
                 label: label_for(intent),
                 elevated: intent.elevated,
+                image: seen_image(&intent.kind),
             })
             .collect(),
     )
+}
+
+/// The image path one `see` intent names: a literal argument that the
+/// parser can resolve. Stdin (`see < file`) and paths carrying globs or
+/// expansions have no fixed file to display.
+fn seen_image(kind: &IntentKind) -> Option<String> {
+    let IntentKind::Custom(intent) = kind else {
+        return None;
+    };
+    if intent.action != "see" {
+        return None;
+    }
+    let target = intent.targets.first()?;
+    let path = target.text.trim();
+    (!path.is_empty() && !target.glob && !target.dynamic).then(|| path.to_owned())
+}
+
+/// The image files a `see` call showed the model. Marker lines in the
+/// call's output name every staged file with the path the shell
+/// expanded; a successful call with no marker falls back to the literal
+/// paths in its command line.
+pub fn shown_images(command: &str, output: &str, succeeded: bool) -> Vec<String> {
+    let staged: Vec<String> = output.lines().filter_map(staged_image).collect();
+    if !staged.is_empty() {
+        return unique(staged);
+    }
+    if !succeeded {
+        return Vec::new();
+    }
+    let images = interpretations(command)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interpretation| interpretation.image)
+        .collect();
+    unique(images)
+}
+
+/// Drops repeated paths while keeping the order they were first shown.
+fn unique(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .filter(|path| seen.insert(path.clone()))
+        .collect()
+}
+
+/// The path a `see` staging marker names, ignoring the stdin form whose
+/// marker carries a byte count instead.
+fn staged_image(line: &str) -> Option<String> {
+    let path = line
+        .trim()
+        .strip_prefix("[image staged for viewing: ")?
+        .strip_suffix(']')?
+        .trim();
+    if path.is_empty() {
+        return None;
+    }
+    if let Some(bytes) = path.strip_suffix(" bytes")
+        && !bytes.is_empty()
+        && bytes.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(path.to_owned())
 }
 
 /// The first sentence and icon for a bash command's effects. The count
@@ -378,6 +445,48 @@ mod tests {
         assert!(std::ptr::eq(icon, &icons::EYE));
         assert_eq!(label, "Viewed image a.png");
         assert_eq!(more, 1);
+    }
+
+    #[test]
+    fn a_see_call_keeps_the_image_path() {
+        let all = interpretations("see screenshot.png").expect("parses");
+        assert_eq!(all[0].image.as_deref(), Some("screenshot.png"));
+
+        let all = interpretations("see 'a shot.png' b.png").expect("parses");
+        assert_eq!(all[0].image.as_deref(), Some("a shot.png"));
+        assert_eq!(all[1].image.as_deref(), Some("b.png"));
+
+        let all = interpretations("see").expect("parses");
+        assert_eq!(all[0].image, None);
+
+        let all = interpretations("see $SHOT").expect("parses");
+        assert_eq!(all[0].image, None);
+
+        let all = interpretations("see *.png").expect("parses");
+        assert_eq!(all[0].image, None);
+    }
+
+    #[test]
+    fn shown_images_read_staged_markers_before_the_command_line() {
+        let output = "exit code 0\n--- stdout ---\n[image staged for viewing: /tmp/a.png]\n[image staged for viewing: 512 bytes]\n--- stderr ---\n";
+        assert_eq!(
+            shown_images(r#"see "$SHOT""#, output, true),
+            vec!["/tmp/a.png".to_owned()]
+        );
+
+        // A failed call with no marker staged nothing.
+        assert!(shown_images("see missing.png", "exit code 2\n--- stdout ---\n", false).is_empty());
+
+        // A success with no marker still shows its literal arguments.
+        assert_eq!(
+            shown_images("see a.png a.png", "", true),
+            vec!["a.png".to_owned()]
+        );
+        assert_eq!(
+            shown_images("see a.png 2>/dev/null && true", "", true),
+            vec!["a.png".to_owned()]
+        );
+        assert!(shown_images("see", "", true).is_empty());
     }
 
     #[test]
