@@ -29,10 +29,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // them; nothing sits over the bar on Linux. The title bar floats
     // over both columns so the sidebar surface reaches the window top.
     let insets = cx.chrome_insets();
-    let titlebar = chrome_titlebar(s, &t, insets.leading)
+    let mut titlebar_overlays = Vec::new();
+    let titlebar = chrome_titlebar(s, &t, &k, insets.leading, &mut titlebar_overlays)
         .absolute(0.0, insets.top)
         .w_full();
     overlays.push(titlebar);
+    overlays.extend(titlebar_overlays);
     let main_column = col()
         .key("main-column")
         .grow(1.0)
@@ -246,7 +248,13 @@ fn theme_of(s: &App) -> Theme {
 
 // --- Title bar -----------------------------------------------------------
 
-fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
+fn chrome_titlebar(
+    s: &App,
+    t: &Theme,
+    k: &rune_kit::Kit,
+    leading_controls: f32,
+    layer: &mut Vec<El>,
+) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
     let folder = folder_label(&prefix, &parents, &folder);
     let environment = s.active_environment();
@@ -325,6 +333,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
                 s.sidebar_open = !s.sidebar_open;
                 if !s.sidebar_open {
                     s.session_menu = None;
+                    s.new_session_menu = false;
                 }
             },
         ));
@@ -333,14 +342,7 @@ fn chrome_titlebar(s: &App, t: &Theme, leading_controls: f32) -> El {
             .w(SIDEBAR_W)
             .child(sidebar_active_button(s, t))
             .child(spacer())
-            .child(title_button(
-                s,
-                "tb-new",
-                "New conversation (Ctrl+N)",
-                &icons::PLUS,
-                t,
-                |s: &mut App| crate::open_new_session(s, None),
-            ));
+            .child(new_session_button(s, t, k, layer));
     }
 
     let mut bar = row()
@@ -399,6 +401,41 @@ fn title_button(
         .press(t.border)
         .on_press(move |s: &mut App| press(s))
         .child(icon(glyph, 16.0).color(t.text2))
+}
+
+/// The sidebar + button and its menu: start here, or pick another folder.
+fn new_session_button(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
+    let trigger = title_button(
+        s,
+        "tb-new",
+        "New conversation (Ctrl+N)",
+        &icons::PLUS,
+        t,
+        |s: &mut App| s.new_session_menu = !s.new_session_menu,
+    );
+    rune_kit::Menu::new("new-session-menu")
+        .label("New conversation")
+        .trigger(trigger)
+        .open(s.new_session_menu)
+        .min_width(212.0)
+        .on_close(|s: &mut App| s.new_session_menu = false)
+        .item(
+            rune_kit::MenuItem::new("In current project")
+                .key("new-session-current")
+                .on_select(|s: &mut App| {
+                    s.new_session_menu = false;
+                    crate::open_new_session(s, None);
+                }),
+        )
+        .item(
+            rune_kit::MenuItem::new("Open a new project")
+                .key("new-session-project")
+                .on_select_tx(|s: &mut App, tx: &mut Tx| {
+                    s.new_session_menu = false;
+                    crate::open_new_project(s, tx);
+                }),
+        )
+        .build(k, layer)
 }
 
 fn sidebar_active_button(s: &App, t: &Theme) -> El {
@@ -970,6 +1007,30 @@ fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>)
                 .child(text(count).font(mono_ui()).color(t.text3))
         })
         .collect();
+    let open_new = row()
+        .key("workspace-open-new")
+        .role("button")
+        .label("Open a new project")
+        .w_full()
+        .px(space::S3)
+        .py(7.0)
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::SM)
+        .hover(t.elevated)
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            s.workspace_picker.open = false;
+            crate::open_new_project(s, tx);
+        })
+        .child(icon(&icons::FOLDER_PLUS, 14.0).color(t.text3))
+        .child(
+            text("Open a new project")
+                .font(type_::LABEL)
+                .color(t.text)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     rune_kit::Popover::new("workspace-picker")
         .anchor_key("workspace-title")
         .open(true)
@@ -978,11 +1039,25 @@ fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>)
         .on_close(|s: &mut App| s.workspace_picker.open = false)
         .child(
             col()
+                .key("workspace-picker-body")
                 .w_full()
-                .max_h(360.0)
-                .scroll(ScrollSpec::default())
                 .gap(2.0)
-                .children(rows),
+                .child(
+                    col()
+                        .key("workspace-options")
+                        .w_full()
+                        .max_h(320.0)
+                        .scroll(ScrollSpec::default())
+                        .gap(2.0)
+                        .children(rows),
+                )
+                .child(
+                    el().key("workspace-picker-separator")
+                        .w_full()
+                        .h(1.0)
+                        .fill(t.border),
+                )
+                .child(open_new),
         )
         .build(k, layer);
 }

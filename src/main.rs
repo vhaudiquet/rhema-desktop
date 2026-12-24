@@ -150,6 +150,10 @@ fn main() {
             session_workspaces_scene(s);
             s.workspace_picker.open = true;
         }),
+        ("new-session-menu", |s: &mut App| {
+            session_workspaces_scene(s);
+            s.new_session_menu = true;
+        }),
         ("environment-picker", |s: &mut App| {
             remote_settings_scene(s);
             let now = now_ms();
@@ -754,6 +758,7 @@ fn initial_state(
         picker: state::ModelPicker::default(),
         effort_picker: false,
         workspace_picker: state::WorkspacePicker::default(),
+        new_session_menu: false,
         environment_picker: false,
         palette: state::CommandPalette::default(),
         slash: state::SlashMenu::default(),
@@ -1304,16 +1309,59 @@ fn apply_window_event(s: &mut App, event: UiEvent) {
     }
 }
 
+/// Why a new conversation cannot start right now, when it cannot.
+fn new_session_block(s: &App) -> Option<&'static str> {
+    if s.backend.is_none() || s.environment_connecting {
+        Some(if s.environment_connecting {
+            "Wait for the environment switch to finish before starting a session."
+        } else {
+            "The agent is not connected."
+        })
+    } else {
+        None
+    }
+}
+
+/// Lets the user pick a folder for a fresh conversation in another project.
+pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
+    if let Some(text) = new_session_block(s) {
+        s.notices.push(state::Notice {
+            text: text.to_owned(),
+            kind: state::NoticeKind::Info,
+        });
+        return;
+    }
+    if s.active_environment().is_some() {
+        s.notices.push(state::Notice {
+            text: "Open a new project is only available on this machine.".to_owned(),
+            kind: state::NoticeKind::Info,
+        });
+        return;
+    }
+    let options = rune::FileDialogOptions {
+        title: "Open a new project".into(),
+        directory: Some(s.cfg.workspace.clone()),
+        confirm_label: Some("Open project".into()),
+        ..Default::default()
+    };
+    tx.open_folder(options, |s: &mut App, result, _tx| match result {
+        Ok(Some(folder)) => {
+            let folder = folder.canonicalize().unwrap_or(folder);
+            open_new_session(s, Some(folder));
+        }
+        Ok(None) => {}
+        Err(err) => s.notices.push(state::Notice {
+            text: format!("cannot open the folder picker: {err}"),
+            kind: state::NoticeKind::Error,
+        }),
+    });
+}
+
 /// Switches to a new conversation draft in the current project or the
 /// given workspace. The backend creates no agent session until the first
 /// prompt is sent.
 pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf>) {
-    if s.backend.is_none() || s.environment_connecting {
-        let text = if s.environment_connecting {
-            "Wait for the environment switch to finish before starting a session."
-        } else {
-            "The agent is not connected."
-        };
+    if let Some(text) = new_session_block(s) {
         s.notices.push(state::Notice {
             text: text.to_owned(),
             kind: state::NoticeKind::Info,
@@ -1704,6 +1752,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.workspace_picker.open = false;
                 s.environment_picker = false;
                 s.session_menu = None;
+                s.new_session_menu = false;
             }
             true
         }
@@ -1719,6 +1768,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.sidebar_open = !s.sidebar_open;
             if !s.sidebar_open {
                 s.session_menu = None;
+                s.new_session_menu = false;
             }
             s.prefs.sidebar_open = Some(s.sidebar_open);
             save_ui_prefs(s);

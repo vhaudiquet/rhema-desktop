@@ -45,9 +45,9 @@ rendered) instead of a terminal grid.
 - **Command palette**: Cmd+K on macOS and Ctrl+K on Windows and Linux
   opens a filterable list of window actions: new conversation, cancel the
   running turn, attach images, switch model, thinking effort, theme,
-  settings pages, projects, and saved sessions. Type to filter, Up and Down
-  move the highlight, Enter runs the command, and Escape or the same
-  shortcut closes it.
+  settings pages, projects, open a new project, and saved sessions.
+  Type to filter, Up and Down move the highlight, Enter runs the command,
+  and Escape or the same shortcut closes it.
 - **Slash commands**: typing `/` in the composer opens the completion
   list above the input, fed by the desktop's own command table and by
   the commands the live agent advertises over ACP
@@ -77,18 +77,21 @@ rendered) instead of a terminal grid.
 - **Sessions** save to the same cache rhema-code uses
   (`$XDG_CACHE_HOME/rhema/sessions`), so a conversation started here
   resumes in the terminal and the other way around. The sidebar groups
-  every saved session under its workspace. Each project heading shows
-  its name, and hovering it reveals a "+" button that starts a new
-  conversation in that project and a chevron that folds its sessions.
-  Click a session to resume it, right-click one to rename it, or open
-  the project menu in the title bar to jump to another
-  workspace. The environment switcher sits beside it, and when the
-  active session has a title (a custom name or a title the local model
-  generated) the title bar shows it after the project. Each workspace
-  shows sessions saved in the last day; when
-  all its sessions are older, it shows the day of its newest session,
-  and a toggle reveals the rest. Custom names save in the desktop
-  preferences.
+  every saved session under its workspace. The "+" button at the top of
+  the sidebar opens a menu: "In current project" starts a new
+  conversation in the current project, and "Open a new project" picks
+  a folder and starts a new conversation there. Each project heading
+  shows its name, and hovering it reveals a "+" button that starts a
+  new conversation in that project and a chevron that folds its
+  sessions. Click a session to resume it, right-click one to rename it,
+  or open the project menu in the title bar to jump to another
+  workspace or choose "Open a new project". The environment switcher
+  sits beside it, and when the active session has a title (a custom
+  name or a title the local model generated) the title bar shows it
+  after the project. Each workspace shows sessions saved in the last
+  day; when all its sessions are older, it shows the day of its newest
+  session, and a toggle reveals the rest. Custom names save in the
+  desktop preferences.
 - **Providers** come from the active environment's shared config
   (`~/.config/rhema/config.yaml` on that machine) and its encrypted
   secret store. The "+" button in the settings sheet opens a dialog
@@ -202,7 +205,8 @@ endpoint's saved session.
 
 The environment belongs to the SSH host and port, not to one project. Duplicate
 destinations are rejected. Its sidebar groups sessions from every workspace
-under workspace headings. Resume sends the session's directory back to ACP.
+under workspace headings. The folder picker behind "Open a new project"
+browses this machine only. Resume sends the session's directory back to ACP.
 After a resume, a new conversation starts in the same workspace. Before the
 first resume, it starts in the remote home.
 

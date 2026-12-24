@@ -25,6 +25,7 @@ pub enum Action {
     SetEffort(rhema_core::request::ThinkingEffort),
     SetAppearance(Appearance),
     OpenWorkspace(PathBuf),
+    OpenNewProject,
     OpenSession { key: String, path: PathBuf },
 }
 
@@ -190,6 +191,16 @@ pub fn commands(s: &App) -> Vec<Command> {
             action: Action::OpenWorkspace(option.workspace),
         });
     }
+    out.push(Command {
+        group: "Projects",
+        label: "Open a new project".into(),
+        keywords: "project workspace open folder pick",
+        icon: &icons::FOLDER_PLUS,
+        shortcut: None,
+        hint: None,
+        checked: false,
+        action: Action::OpenNewProject,
+    });
     for row in &sessions {
         let key = row.path.to_string_lossy().into_owned();
         let default_title = crate::view::one_line(&row.title);
@@ -303,6 +314,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
             s.sidebar_open = !s.sidebar_open;
             if !s.sidebar_open {
                 s.session_menu = None;
+                s.new_session_menu = false;
             }
             s.prefs.sidebar_open = Some(s.sidebar_open);
             crate::save_ui_prefs(s);
@@ -323,6 +335,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
         Action::SetEffort(effort) => crate::view::select_effort(s, effort),
         Action::SetAppearance(choice) => set_appearance(s, choice),
         Action::OpenWorkspace(workspace) => s.open_workspace(&workspace),
+        Action::OpenNewProject => crate::open_new_project(s, tx),
         Action::OpenSession { key, path } => {
             if s.multi_session && s.is_session_open(&key) {
                 crate::switch_to_open_session(s, &key);
