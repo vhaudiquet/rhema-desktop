@@ -46,6 +46,11 @@ pub struct ComposerDraft {
 #[derive(Debug, Clone)]
 pub struct SettingsUi {
     pub section: SettingsSection,
+    /// The rail's search field. It filters the settings sections by
+    /// name, group, and keyword.
+    pub search: rune::TextEdit,
+    /// Whether the header is asking to restore the desktop defaults.
+    pub reset_confirm: bool,
     /// The add-provider form, when open.
     pub add: Option<AddProvider>,
     /// The MCP server form, when open.
@@ -94,6 +99,8 @@ impl Default for SettingsUi {
     fn default() -> Self {
         Self {
             section: SettingsSection::Environments,
+            search: rune::TextEdit::default(),
+            reset_confirm: false,
             add: None,
             mcp_add: None,
             sandbox_add: None,
@@ -114,7 +121,7 @@ impl Default for SettingsUi {
             size_field: NumberFieldState::default(),
             add_filter: rune::TextEdit::default(),
             pos: [0.0, 0.0],
-            size: [880.0, 600.0],
+            size: [1100.0, 700.0],
         }
     }
 }

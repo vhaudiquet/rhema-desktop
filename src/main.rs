@@ -1656,8 +1656,31 @@ fn now_ms() -> u64 {
 
 /// Global keys: esc cancels a running turn, Ctrl+N a new conversation,
 /// Ctrl+, opens settings, Ctrl+B the sidebar, Ctrl+K the command palette.
-fn on_key(s: &mut App, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let settings_subfolders = s.settings.add.is_some()
+        || s.settings.mcp_add.is_some()
+        || s.settings.sandbox_add.is_some()
+        || s.settings.websearch_add.is_some()
+        || s.settings.decision_add.is_some()
+        || s.settings.environment_add.is_some()
+        || s.settings.profile_add.is_some();
     match ev.key {
+        // `/` and Cmd+/ move keyboard focus to the settings search field
+        // while no overlay form or text field is taking the keys.
+        Key::Text(ref text)
+            if text == "/"
+                && s.settings_open
+                && !s.palette.open
+                && !settings_subfolders
+                && !tx.text_focused() =>
+        {
+            tx.focus("settings-search", true);
+            true
+        }
+        Key::Command('/') if s.settings_open && !s.palette.open && !settings_subfolders => {
+            tx.focus("settings-search", true);
+            true
+        }
         Key::Escape if s.palette.open => {
             s.palette.close();
             true

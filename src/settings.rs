@@ -7,11 +7,11 @@
 
 use rhema_provider::{InteractiveLogin, LoginSink, LoginUpdate};
 use rune::tok::{radius, space, type_};
-use rune::{Color, El, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonMetrics, ButtonVariant, Dialog, DialogMetrics, Divider, FieldMetrics, IconButton,
-    IconButtonMetrics, IconButtonVariant, Kit, NumberField, SegmentedControl, SegmentedMetrics,
-    TextField, TextInput,
+    Button, ButtonMetrics, ButtonVariant, ControlSize, Dialog, DialogMetrics, Divider,
+    FieldMetrics, IconButton, IconButtonMetrics, IconButtonVariant, Kit, NumberField,
+    SegmentedControl, SegmentedMetrics, Switch, TextField, TextInput,
 };
 
 use crate::icons;
@@ -34,23 +34,37 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .h_full()
         .gap(0.0)
-        .child(rail(s, t))
-        .child(pane(s, t, k));
+        .child(rail(s, t, k))
+        .child(
+            col()
+                .key("settings-main")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .fill(t.ground)
+                .child(settings_header(s, t, k))
+                .child(pane(s, t, k)),
+        );
     Dialog::new("settings", settings_title(s))
         .open(true)
         .movable(s.settings.pos, |s: &mut App, at| {
             s.settings.pos = at;
         })
         .resizable(s.settings.size, |s: &mut App, size| {
-            let clamped = [size[0].clamp(640.0, 1280.0), size[1].clamp(420.0, 900.0)];
+            let clamped = [size[0].clamp(720.0, 1280.0), size[1].clamp(480.0, 900.0)];
             s.settings.size = clamped;
             clamped
         })
         .width(s.settings.size[0])
         .height(s.settings.size[1])
+        .header(false)
         .body_padded(false)
         .body_scrollable(false)
-        .on_close(|s: &mut App| s.settings_open = false)
+        .on_close(|s: &mut App| {
+            s.settings_open = false;
+            s.settings.reset_confirm = false;
+        })
         .child(body)
         .build(k, layer);
     // The add dialogs stack over the sheet when open.
@@ -78,6 +92,8 @@ fn settings_title(s: &App) -> &'static str {
 fn settings_kit(k: &Kit, t: &Theme) -> Kit {
     let mut k = k.clone();
     let mut dialog = k.metrics.dialog.unwrap_or_else(|| DialogMetrics::kit(&k));
+    dialog.radius = radius::LG;
+    dialog.fill = Some(t.ground);
     dialog.border_width = 1.0;
     dialog.border_color = Some(t.border_strong);
     k.metrics.dialog = Some(dialog);
@@ -104,43 +120,121 @@ fn settings_kit(k: &Kit, t: &Theme) -> Kit {
     k
 }
 
-const ROW_TITLE: TextStyle = TextStyle::new(14.0, 600.0);
-const ROW_DETAIL: TextStyle = TextStyle::new(12.0, 400.0);
-const CARD_TITLE: TextStyle = TextStyle::new(16.0, 600.0);
+const ROW_TITLE: TextStyle = TextStyle::new(14.0, 600.0).lh(20.0);
+const ROW_DETAIL: TextStyle = TextStyle::new(12.5, 400.0).lh(18.0);
+const CARD_TITLE: TextStyle = TextStyle::new(16.0, 600.0).lh(22.0);
+const SECTION_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
+const BREADCRUMB: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
+const BREADCRUMB_ACTIVE: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
+const NAV_LABEL: TextStyle = TextStyle::new(13.0, 500.0).lh(18.0);
+const NAV_GROUP: TextStyle = TextStyle::new(11.5, 500.0).lh(16.0);
+const RAIL_W: f32 = 224.0;
 
-/// The sheet's section rail, the TUI settings page's sidebar.
-fn rail(s: &App, t: &Theme) -> El {
+/// The sheet's section rail: search on top, then the grouped settings
+/// pages with the active row filled like a selected sidebar item.
+fn rail(s: &App, t: &Theme, k: &Kit) -> El {
+    let query = s.settings.search.text.trim().to_lowercase();
     let mut groups: Vec<(SettingsGroup, Vec<SettingsSection>)> = Vec::new();
+    let mut shown = 0usize;
     for section in SettingsSection::ALL {
+        if !query.is_empty() && !section_matches(*section, &query) {
+            continue;
+        }
+        shown += 1;
         match groups.last_mut() {
             Some((last, sections)) if *last == section.group() => sections.push(*section),
             _ => groups.push((section.group(), vec![*section])),
         }
     }
-    let mut rail = col()
-        .key("settings-rail")
-        .w(160.0)
-        .h_full()
-        .py(space::S2)
-        .px(space::S2)
-        .gap(space::S3)
-        .fill(Color::TRANSPARENT)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.border_strong)
-        .scroll(rune::ScrollSpec::default());
+    let mut list = col().w_full().gap(16.0).px(space::S2).pb(space::S3);
     for (heading, sections) in groups {
-        let mut group = col().w_full().gap(4.0).child(
-            text(heading.label())
-                .font(type_::SECTION)
-                .color(t.text3)
-                .px(space::S2)
-                .pb(space::S1),
-        );
+        let mut group = col()
+            .key(format!("rail-group-{}", heading.label()))
+            .w_full()
+            .gap(2.0)
+            .child(
+                text(heading.label())
+                    .font(NAV_GROUP)
+                    .color(t.text3)
+                    .px(space::S2)
+                    .pb(4.0),
+            );
         for section in sections {
             group = group.child(rail_row(s, t, section));
         }
-        rail = rail.child(group);
+        list = list.child(group);
     }
-    rail
+    if shown == 0 {
+        list = list.child(
+            text("No settings match.")
+                .key("rail-empty")
+                .font(ROW_DETAIL)
+                .color(t.text3)
+                .px(space::S2)
+                .wrap(),
+        );
+    }
+    col()
+        .key("settings-rail")
+        .w(RAIL_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(t.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], t.border)
+        .child(rail_search(s, t, k))
+        .child(
+            col()
+                .key("settings-rail-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec::default())
+                .child(list),
+        )
+}
+
+/// The rail's filter field. With nothing typed it shows the `/` key hint;
+/// once filtered, a clear button takes its place.
+fn rail_search(s: &App, t: &Theme, k: &Kit) -> El {
+    let mut input = TextInput::new(&s.settings.search)
+        .label("Search settings")
+        .placeholder("Search")
+        .leading_icon(&icons::SEARCH)
+        .leading_icon_size(14.0)
+        .height(32.0)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.settings.search);
+    if s.settings.search.text.is_empty() {
+        input = input.trailing(
+            el().key("settings-search-key")
+                .size(20.0, 20.0)
+                .center()
+                .radius(radius::SM)
+                .fill(t.sunken)
+                .border(1.0, t.border)
+                .a11y_hidden()
+                .child(text("/").font(crate::view::mono_ui()).color(t.text3)),
+        );
+    } else {
+        input = input.trailing(
+            el().key("settings-search-clear")
+                .role("button")
+                .label("Clear settings search")
+                .help("Clear settings search")
+                .size(24.0, 24.0)
+                .center()
+                .radius(radius::SM)
+                .hover(t.row_hover)
+                .on_press(|s: &mut App| s.settings.search.replace_text(""))
+                .child(icon(&icons::X, 14.0).color(t.text3)),
+        );
+    }
+    col()
+        .w_full()
+        .px(space::S2)
+        .pt(space::S3)
+        .pb(space::S3)
+        .child(input.build(k).key("settings-search"))
 }
 
 fn section_icon(section: SettingsSection) -> &'static rune::Icon {
@@ -158,6 +252,34 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::Appearance => &icons::SUN,
         SettingsSection::About => &icons::INFO,
     }
+}
+
+fn section_keywords(section: SettingsSection) -> &'static str {
+    match section {
+        SettingsSection::Environments => "ssh remote host server machine connection",
+        SettingsSection::Providers => "provider api key login account",
+        SettingsSection::Models => "model catalog default",
+        SettingsSection::Profiles => "profile account",
+        SettingsSection::Sandbox => "sandbox backend bubblewrap bwrap docker lxd shell",
+        SettingsSection::Skills => "skills folders directory",
+        SettingsSection::Subagents => "subagents jobs parallel workers",
+        SettingsSection::Mcp => "mcp server tools",
+        SettingsSection::WebSearch => "web search providers chain",
+        SettingsSection::Decision => "decision models judge",
+        SettingsSection::Appearance => "theme dark light font typography text size",
+        SettingsSection::About => "about version",
+    }
+}
+
+fn section_matches(section: SettingsSection, query: &str) -> bool {
+    let haystack = format!(
+        "{} {} {}",
+        section.label(),
+        section.group().label(),
+        section_keywords(section)
+    )
+    .to_lowercase();
+    haystack.contains(query)
 }
 
 pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
@@ -187,6 +309,7 @@ pub(crate) fn send_mcp(s: &mut App, command: crate::mcp::Command) {
 pub(crate) fn open_section(s: &mut App, section: SettingsSection) {
     s.settings_open = true;
     s.settings.section = section;
+    s.settings.reset_confirm = false;
     if section == SettingsSection::Mcp {
         send_mcp(s, crate::mcp::Command::List);
     }
@@ -220,33 +343,171 @@ fn rail_row(s: &App, t: &Theme, section: SettingsSection) -> El {
         .role("button")
         .label(section.label())
         .w_full()
-        .h(28.0)
+        .h(34.0)
         .px(space::S2)
         .gap(space::S2)
         .center_y()
-        .radius(radius::SM)
+        .radius(radius::MD)
         .fill(if active {
             t.selection
         } else {
             Color::TRANSPARENT
         })
-        .hover(t.elevated)
+        .hover(if active {
+            t.selection_hover
+        } else {
+            t.row_hover
+        })
         .on_press(move |s: &mut App| open_section(s, section))
-        .child(el().w(2.0).h(16.0).radius(1.0).fill(if active {
-            t.accent
-        } else {
-            Color::TRANSPARENT
-        }))
-        .child(icon(section_icon(section), 15.0).color(if active {
-            t.accent_text
-        } else {
-            t.text3
-        }))
-        .child(text(section.label()).font(type_::LABEL).color(if active {
-            t.accent_text
-        } else {
-            t.text2
-        }))
+        .child(icon(section_icon(section), 16.0).color(if active { t.text } else { t.text3 }))
+        .child(
+            text(section.label())
+                .font(NAV_LABEL)
+                .color(if active { t.text } else { t.text2 })
+                .truncate(),
+        )
+}
+
+/// The main column's top bar: the settings breadcrumb on the left, the
+/// desktop-defaults action and close button on the right. The breadcrumb
+/// half is the drag handle for the movable sheet.
+fn settings_header(s: &App, t: &Theme, k: &Kit) -> El {
+    let current = settings_title(s);
+    let drag = row()
+        .key("settings-header-drag")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .gap(space::S2)
+        .center_y()
+        .on_drag(drag_settings)
+        .child(text("Settings").font(BREADCRUMB).color(t.text3))
+        .child(
+            text("/")
+                .font(BREADCRUMB)
+                .color(t.border_strong)
+                .a11y_hidden(),
+        )
+        .child(
+            text(current)
+                .font(BREADCRUMB_ACTIVE)
+                .color(t.text)
+                .truncate(),
+        );
+    let mut actions = row().gap(space::S2).center_y();
+    if s.settings.reset_confirm {
+        actions = actions
+            .child(
+                text("Reset desktop preferences?")
+                    .key("reset-question")
+                    .font(type_::LABEL)
+                    .color(t.text2),
+            )
+            .child(
+                Button::new("Restore")
+                    .variant(ButtonVariant::Danger)
+                    .on_press(restore_desktop_defaults)
+                    .build(k)
+                    .key("reset-confirm"),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut App| s.settings.reset_confirm = false)
+                    .build(k)
+                    .key("reset-cancel"),
+            );
+    } else {
+        actions = actions.child(
+            Button::new("Restore defaults")
+                .variant(ButtonVariant::Ghost)
+                .icon(&icons::REFRESH_CW)
+                .help("Reset theme, typography, favorites, saved model picks, and session organization. Environments and providers stay.")
+                .on_press(|s: &mut App| s.settings.reset_confirm = true)
+                .build(k)
+                .key("restore-defaults"),
+        );
+    }
+    actions = actions.child(
+        IconButton::new(&icons::X)
+            .variant(IconButtonVariant::Ghost)
+            .label("Close settings")
+            .help("Close settings")
+            .on_press(|s: &mut App| {
+                s.settings_open = false;
+                s.settings.reset_confirm = false;
+            })
+            .build(k)
+            .key("close-settings"),
+    );
+    row()
+        .key("settings-header")
+        .w_full()
+        .h(56.0)
+        .px(space::S6)
+        .gap(space::S2)
+        .center_y()
+        .fill(t.ground)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .child(drag)
+        .child(actions)
+}
+
+fn drag_settings(s: &mut App, d: &mut Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => d.set_data_xy(s.settings.pos),
+        Phase::Move => {
+            let [ox, oy] = d.data_xy();
+            let mut next = [ox + d.dx, oy + d.dy];
+            if let (Some(layer), Some(panel)) = (
+                rune::memo::layout("settings-layer"),
+                rune::memo::layout("settings-dialog"),
+            ) {
+                let margin = 16.0;
+                let lo_x = layer[0] + margin - panel[0];
+                let hi_x = layer[0] + layer[2] - margin - (panel[0] + panel[2]);
+                let lo_y = layer[1] + margin - panel[1];
+                let hi_y = layer[1] + layer[3] - margin - (panel[1] + panel[3]);
+                if lo_x <= hi_x {
+                    next[0] = next[0].clamp(lo_x, hi_x);
+                }
+                if lo_y <= hi_y {
+                    next[1] = next[1].clamp(lo_y, hi_y);
+                }
+            }
+            tx.instant();
+            s.settings.pos = next;
+        }
+        Phase::Up if d.cancelled() => {
+            tx.instant();
+            s.settings.pos = d.data_xy();
+        }
+        _ => {}
+    }
+}
+
+/// Restores the desktop's local preferences and keeps the environments,
+/// provider connections, and secrets untouched.
+fn restore_desktop_defaults(s: &mut App) {
+    let mut prefs = s.prefs.clone();
+    prefs.appearance = None;
+    prefs.sidebar_open = None;
+    prefs.collapsed_workspaces.clear();
+    prefs.show_older_workspaces.clear();
+    prefs.content_font = None;
+    prefs.content_size = None;
+    prefs.environment_models.clear();
+    prefs.favorite_models.clear();
+    prefs.session_titles.clear();
+    prefs.archived_sessions.clear();
+    s.prefs = prefs;
+    s.settings.reset_confirm = false;
+    s.settings.font_picker = false;
+    s.settings.size_field =
+        rune_kit::NumberFieldState::new(Some(f64::from(crate::view::CONTENT_SIZE_DEFAULT)));
+    crate::save_ui_prefs(s);
+    s.appearance = s.prefs.appearance.unwrap_or(Appearance::Dark);
+    s.sidebar_open = s.prefs.sidebar_open.unwrap_or(true);
 }
 
 /// The active section's page. Every page keeps its hint and actions in
@@ -276,7 +537,13 @@ fn pane(s: &App, t: &Theme, k: &Kit) -> El {
 
 /// A page's fixed top band: the hint on the left, actions on the right.
 fn page_bar(hint: &str, actions: Vec<El>, t: &Theme) -> El {
-    let mut bar = row().key("page-bar").w_full().items_start().gap(space::S3);
+    let mut bar = row()
+        .key("page-bar")
+        .w_full()
+        .max_w(860.0)
+        .self_center()
+        .items_start()
+        .gap(space::S3);
     if hint.is_empty() {
         bar = bar.child(el().grow(1.0).min_w(0.0).min_h(32.0));
     } else {
@@ -307,13 +574,14 @@ fn fixed_top() -> El {
     col()
         .w_full()
         .px(space::S6)
-        .pt(space::S6)
-        .pb(space::S3)
-        .gap(space::S3)
+        .pt(space::S3)
+        .pb(space::S2)
+        .gap(space::S2)
 }
 
 fn scroll_body() -> El {
     col()
+        .key("settings-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -325,6 +593,18 @@ fn scroll_body() -> El {
 
 fn empty_note(message: &str, t: &Theme) -> El {
     text(message).font(type_::BODY).color(t.text3).wrap()
+}
+
+/// A page section: a heading above its card, matching the grouped
+/// settings layout.
+fn section(t: &Theme, title: &str, children: Vec<El>) -> El {
+    col()
+        .w_full()
+        .max_w(860.0)
+        .self_center()
+        .gap(space::S2)
+        .child(text(title.to_owned()).font(SECTION_TITLE).color(t.text))
+        .children(children)
 }
 
 /// One bordered surface holding a list of rows, with hairlines between
@@ -339,10 +619,10 @@ fn grouped(t: &Theme, rows: Vec<El>) -> El {
     }
     col()
         .w_full()
-        .radius(radius::MD)
-        .fill(t.elevated)
-        .border(1.0, t.border_strong)
-        .clip_rounded(radius::MD)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .clip_rounded(radius::LG)
         .child(inner)
 }
 
@@ -387,14 +667,18 @@ fn profiles_pane(s: &App, t: &Theme, k: &Kit) -> El {
         } else {
             "This broker predates environment-scoped profile settings. Update the remote rhema-desktop broker to manage profiles here."
         };
-        body = body.child(empty_note(message, t));
+        body = body.child(section(t, "Profiles", vec![empty_note(message, t)]));
     } else {
         let rows = s.profiles.clone().unwrap_or_default();
         let active = s.active_profile_name().to_owned();
         if rows.is_empty() {
-            body = body.child(empty_note(
-                "No profiles in this config. Use Add profile to create one.",
+            body = body.child(section(
                 t,
+                "Profiles",
+                vec![empty_note(
+                    "No profiles in this config. Use Add profile to create one.",
+                    t,
+                )],
             ));
         } else {
             let list = rows
@@ -402,7 +686,7 @@ fn profiles_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .enumerate()
                 .map(|(index, profile)| profile_row(s, t, k, profile, index, &active))
                 .collect::<Vec<El>>();
-            body = body.child(grouped(t, list));
+            body = body.child(section(t, "Profiles", vec![grouped(t, list)]));
         }
     }
     col()
@@ -462,7 +746,8 @@ fn profile_row(
     row()
         .key(format!("profile-{index}"))
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .hover(t.row_hover)
@@ -626,7 +911,7 @@ fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
         } else {
             "This broker predates environment-scoped provider settings. Update the remote rhema-desktop broker to manage providers here."
         };
-        body = body.child(empty_note(message, t));
+        body = body.child(section(t, "Providers", vec![empty_note(message, t)]));
     } else {
         let rows = if local {
             s.cfg.instance_rows()
@@ -634,9 +919,13 @@ fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
             s.provider_rows.clone().unwrap_or_default()
         };
         if rows.is_empty() {
-            body = body.child(empty_note(
-                "No provider is connected yet. Use Add provider to connect one.",
+            body = body.child(section(
                 t,
+                "Providers",
+                vec![empty_note(
+                    "No provider is connected yet. Use Add provider to connect one.",
+                    t,
+                )],
             ));
         } else {
             let list = rows
@@ -644,7 +933,7 @@ fn providers_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .enumerate()
                 .map(|(index, instance)| instance_row(s, t, k, instance, index))
                 .collect::<Vec<El>>();
-            body = body.child(grouped(t, list));
+            body = body.child(section(t, "Providers", vec![grouped(t, list)]));
         }
     }
     col()
@@ -667,7 +956,8 @@ fn instance_row(
     let mut row = row()
         .key(format!("instance-{index}"))
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .hover(t.row_hover)
@@ -1512,7 +1802,7 @@ fn environments_pane(s: &App, t: &Theme, k: &Kit) -> El {
             Some(environment.clone()),
         ));
     }
-    let body = scroll_body().child(grouped(t, rows));
+    let body = scroll_body().child(section(t, "Environments", vec![grouped(t, rows)]));
     col()
         .key("environments-pane")
         .w_full()
@@ -1611,7 +1901,8 @@ fn environment_row(
     row()
         .key(key)
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .hover(t.row_hover)
@@ -1941,24 +2232,25 @@ fn models_pane(s: &App, t: &Theme, k: &Kit) -> El {
             }
             shown += 1;
             let selected = s.default_model.as_deref() == Some(model.qualified().as_str());
-            list.push(model_row(
-                s,
-                t,
-                model,
-                index,
-                selected,
-                ModelPick::Default,
-            ));
+            list.push(model_row(s, t, model, index, selected, ModelPick::Default));
         }
         if shown == 0 {
-            body = body.child(empty_note("No model matches the filter.", t));
+            body = body.child(section(
+                t,
+                "Models",
+                vec![empty_note("No model matches the filter.", t)],
+            ));
         } else {
-            body = body.child(grouped(t, list));
+            body = body.child(section(t, "Models", vec![grouped(t, list)]));
         }
     } else if s.backend.is_none() {
-        body = body.child(empty_note(
-            "Log in to a provider first; its catalog lists here.",
+        body = body.child(section(
             t,
+            "Models",
+            vec![empty_note(
+                "Log in to a provider first; its catalog lists here.",
+                t,
+            )],
         ));
     }
     col()
@@ -2226,7 +2518,7 @@ fn model_row(
     row()
         .key(format!("model-{index}"))
         .w_full()
-        .px(space::S3)
+        .px(16.0)
         .py(space::S2)
         .gap(space::S2)
         .center_y()
@@ -2262,7 +2554,11 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
     }
     let mut fixed = fixed_top().child(page_bar("", actions, t));
     if !supported {
-        let body = scroll_body().child(empty_note("This agent does not expose MCP settings.", t));
+        let body = scroll_body().child(section(
+            t,
+            "MCP servers",
+            vec![empty_note("This agent does not expose MCP settings.", t)],
+        ));
         return col()
             .key("mcp-pane")
             .w_full()
@@ -2287,9 +2583,13 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
             body = body.child(text(notice.clone()).font(type_::LABEL).color(t.warn).wrap());
         }
         if snapshot.servers.is_empty() {
-            body = body.child(empty_note(
-                "No MCP servers are configured. Use Add MCP server to connect one.",
+            body = body.child(section(
                 t,
+                "MCP servers",
+                vec![empty_note(
+                    "No MCP servers are configured. Use Add MCP server to connect one.",
+                    t,
+                )],
             ));
         } else {
             let mut list = Vec::new();
@@ -2327,19 +2627,24 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 let mut trailing = Vec::new();
                 if !globally_muted {
                     trailing.push(
-                        Button::new(if muted { "Enable" } else { "Mute" })
-                            .variant(ButtonVariant::Ghost)
-                            .on_press(move |s: &mut App| {
+                        Switch::new(!muted)
+                            .control_size(ControlSize::Small)
+                            .flat()
+                            .label(format!("Enable {name}"))
+                            .hide_label()
+                            .on_toggle(move |s: &mut App| {
                                 send_mcp(
                                     s,
                                     crate::mcp::Command::SetDisabled {
                                         name: toggle_name.clone(),
-                                        disabled: !muted,
+                                        disabled: muted,
                                     },
                                 );
                             })
                             .build(k),
                     );
+                } else {
+                    trailing.push(text("Muted globally").font(type_::LABEL).color(t.text3));
                 }
                 if confirming {
                     trailing.push(
@@ -2371,7 +2676,8 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
                     col()
                         .key(format!("mcp-server-{name}"))
                         .w_full()
-                        .padding(space::S3)
+                        .px(16.0)
+                        .py(space::S3)
                         .gap(space::S2)
                         .hover(t.row_hover)
                         .child(
@@ -2381,11 +2687,6 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
                                 .gap(space::S2)
                                 .child(text(name.clone()).font(ROW_TITLE).color(t.text).truncate())
                                 .child(el().grow(1.0).min_w(0.0))
-                                .child(
-                                    text(if muted { "Muted" } else { "Enabled" })
-                                        .font(type_::LABEL)
-                                        .color(if muted { t.text3 } else { t.ok }),
-                                )
                                 .child(action_slot(trailing)),
                         )
                         .child(
@@ -2406,7 +2707,7 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
                         ),
                 );
             }
-            body = body.child(grouped(t, list));
+            body = body.child(section(t, "MCP servers", vec![grouped(t, list)]));
         }
     }
     col()
@@ -2728,12 +3029,10 @@ fn sandbox_pane(s: &App, t: &Theme, k: &Kit) -> El {
         return capability_pane("sandbox-pane", fixed, body);
     };
     let page = &snapshot.sandbox;
-    body = body.child(
-        text("Sandbox backends are experimental.")
-            .font(type_::LABEL)
-            .color(t.warn)
-            .wrap(),
-    );
+    let warning = text("Sandbox backends are experimental.")
+        .font(type_::LABEL)
+        .color(t.warn)
+        .wrap();
     let mut rows = Vec::new();
     let local_active = page.active.is_none() && page.kind == "local";
     rows.push(sandbox_row(
@@ -2792,7 +3091,11 @@ fn sandbox_pane(s: &App, t: &Theme, k: &Kit) -> El {
             Some(&instance.name),
         ));
     }
-    body = body.child(grouped(t, rows));
+    body = body.child(section(
+        t,
+        "Sandbox backends",
+        vec![warning, grouped(t, rows)],
+    ));
     capability_pane("sandbox-pane", fixed, body)
 }
 
@@ -2866,7 +3169,8 @@ fn sandbox_row(
     row()
         .key(format!("sandbox-{index}-{name}"))
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .hover(t.row_hover)
@@ -3178,7 +3482,8 @@ fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let path_row = |label: &'static str, path: &str| {
         row()
             .w_full()
-            .padding(space::S3)
+            .px(16.0)
+            .py(space::S3)
             .gap(space::S3)
             .center_y()
             .child(
@@ -3197,15 +3502,23 @@ fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
                     .min_w(0.0),
             )
     };
-    body = body.child(grouped(
+    body = body.child(section(
         t,
-        vec![
-            path_row("Global", page.global_dir.as_deref().unwrap_or("None")),
-            path_row("Workspace", &page.workspace_dir),
-        ],
+        "Skill folders",
+        vec![grouped(
+            t,
+            vec![
+                path_row("Global", page.global_dir.as_deref().unwrap_or("None")),
+                path_row("Workspace", &page.workspace_dir),
+            ],
+        )],
     ));
     if page.skills.is_empty() {
-        body = body.child(empty_note("No skills discovered.", t));
+        body = body.child(section(
+            t,
+            "Installed skills",
+            vec![empty_note("No skills discovered.", t)],
+        ));
         return capability_pane("skills-pane", fixed, body);
     }
     let rows = page
@@ -3214,22 +3527,20 @@ fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .enumerate()
         .map(|(index, skill)| {
             let name = skill.name.clone();
-            let mut trailing = vec![
-                text(if skill.enabled { "On" } else { "Off" })
-                    .font(type_::LABEL)
-                    .color(if skill.enabled { t.ok } else { t.text3 }),
-            ];
-            trailing.push(
-                Button::new(if skill.enabled { "Turn off" } else { "Turn on" })
-                    .variant(ButtonVariant::Outline)
-                    .on_press(move |s: &mut App| {
+            let trailing = vec![
+                Switch::new(skill.enabled)
+                    .control_size(ControlSize::Small)
+                    .flat()
+                    .label(format!("Enable {}", skill.name))
+                    .hide_label()
+                    .on_toggle(move |s: &mut App| {
                         send_capability(
                             s,
                             crate::capabilities::Command::ToggleSkill { name: name.clone() },
                         );
                     })
                     .build(k),
-            );
+            ];
             let mut text_col = col()
                 .grow(1.0)
                 .min_w(0.0)
@@ -3263,7 +3574,8 @@ fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
             row()
                 .key(format!("skill-{index}"))
                 .w_full()
-                .padding(space::S3)
+                .px(16.0)
+                .py(space::S3)
                 .gap(space::S3)
                 .center_y()
                 .hover(t.row_hover)
@@ -3271,7 +3583,7 @@ fn skills_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(action_slot(trailing))
         })
         .collect::<Vec<El>>();
-    body = body.child(grouped(t, rows));
+    body = body.child(section(t, "Installed skills", vec![grouped(t, rows)]));
     capability_pane("skills-pane", fixed, body)
 }
 
@@ -3293,7 +3605,8 @@ fn subagents_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let cap_row = row()
         .key("subagents-cap")
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .child(
@@ -3354,7 +3667,8 @@ fn subagents_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let model_row = row()
         .key("subagents-model")
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .child(
@@ -3380,7 +3694,11 @@ fn subagents_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .build(k),
         ]));
-    body = body.child(grouped(t, vec![cap_row, model_row]));
+    body = body.child(section(
+        t,
+        "Subagents",
+        vec![grouped(t, vec![cap_row, model_row])],
+    ));
     capability_pane("subagents-pane", fixed, body)
 }
 
@@ -3408,7 +3726,8 @@ fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
     let session_row = row()
         .key("subagent-model-session")
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .hover(t.row_hover)
@@ -3442,7 +3761,11 @@ fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .build(k)
         }]));
-    body = body.child(grouped(t, vec![session_row]));
+    body = body.child(section(
+        t,
+        "Default subagent model",
+        vec![grouped(t, vec![session_row])],
+    ));
     match &s.catalog {
         CatalogState::Idle | CatalogState::Fetching => {
             body = body.child(text("Loading models…").font(type_::LABEL).color(t.text3));
@@ -3462,7 +3785,11 @@ fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .collect();
             if visible.is_empty() {
-                body = body.child(empty_note("No model matches.", t));
+                body = body.child(section(
+                    t,
+                    "Models",
+                    vec![empty_note("No model matches.", t)],
+                ));
             } else {
                 let list = visible
                     .into_iter()
@@ -3472,7 +3799,8 @@ fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
                         row()
                             .key(format!("subagent-model-{index}"))
                             .w_full()
-                            .padding(space::S3)
+                            .px(16.0)
+                            .py(space::S3)
                             .gap(space::S3)
                             .center_y()
                             .hover(t.row_hover)
@@ -3512,7 +3840,7 @@ fn subagent_model_picker(s: &App, t: &Theme, k: &Kit) -> El {
                             }]))
                     })
                     .collect::<Vec<El>>();
-                body = body.child(grouped(t, list));
+                body = body.child(section(t, "Models", vec![grouped(t, list)]));
             }
         }
     }
@@ -3548,7 +3876,8 @@ fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let toggle_row = row()
         .key("websearch-toggle")
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .child(
@@ -3564,12 +3893,12 @@ fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 ),
         )
         .child(action_slot(vec![
-            text(if page.enabled { "On" } else { "Off" })
-                .font(type_::LABEL)
-                .color(if page.enabled { t.ok } else { t.text3 }),
-            Button::new(if toggle { "Turn on" } else { "Turn off" })
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut App| {
+            Switch::new(page.enabled)
+                .control_size(ControlSize::Small)
+                .flat()
+                .label("Enable web search")
+                .hide_label()
+                .on_toggle(move |s: &mut App| {
                     send_capability(
                         s,
                         crate::capabilities::Command::SetWebsearchEnabled { enabled: toggle },
@@ -3577,11 +3906,15 @@ fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .build(k),
         ]));
-    body = body.child(grouped(t, vec![toggle_row]));
+    body = body.child(section(t, "Web search", vec![grouped(t, vec![toggle_row])]));
     if page.instances.is_empty() {
-        body = body.child(empty_note(
-            "No providers in this profile. Use Add provider to connect one.",
+        body = body.child(section(
             t,
+            "Provider chain",
+            vec![empty_note(
+                "No providers in this profile. Use Add provider to connect one.",
+                t,
+            )],
         ));
         return capability_pane("websearch-pane", fixed, body);
     }
@@ -3686,7 +4019,8 @@ fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
             row()
                 .key(format!("websearch-{index}"))
                 .w_full()
-                .padding(space::S3)
+                .px(16.0)
+                .py(space::S3)
                 .gap(space::S3)
                 .center_y()
                 .hover(t.row_hover)
@@ -3720,7 +4054,7 @@ fn websearch_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(action_slot(trailing))
         })
         .collect::<Vec<El>>();
-    body = body.child(grouped(t, rows));
+    body = body.child(section(t, "Provider chain", vec![grouped(t, rows)]));
     capability_pane("websearch-pane", fixed, body)
 }
 
@@ -3947,7 +4281,8 @@ fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
     let toggle_row = row()
         .key("decision-toggle")
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .child(
@@ -3963,12 +4298,12 @@ fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 ),
         )
         .child(action_slot(vec![
-            text(if page.enabled { "On" } else { "Off" })
-                .font(type_::LABEL)
-                .color(if page.enabled { t.ok } else { t.text3 }),
-            Button::new(if toggle { "Turn on" } else { "Turn off" })
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut App| {
+            Switch::new(page.enabled)
+                .control_size(ControlSize::Small)
+                .flat()
+                .label("Enable decision models")
+                .hide_label()
+                .on_toggle(move |s: &mut App| {
                     send_capability(
                         s,
                         crate::capabilities::Command::SetDecisionEnabled { enabled: toggle },
@@ -3976,11 +4311,19 @@ fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 })
                 .build(k),
         ]));
-    body = body.child(grouped(t, vec![toggle_row]));
+    body = body.child(section(
+        t,
+        "Decision models",
+        vec![grouped(t, vec![toggle_row])],
+    ));
     if page.instances.is_empty() {
-        body = body.child(empty_note(
-            "No decision models in this profile. Use Add model to connect one.",
+        body = body.child(section(
             t,
+            "Decision providers",
+            vec![empty_note(
+                "No decision models in this profile. Use Add model to connect one.",
+                t,
+            )],
         ));
         return capability_pane("decision-pane", fixed, body);
     }
@@ -4046,7 +4389,8 @@ fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
             row()
                 .key(format!("decision-{index}"))
                 .w_full()
-                .padding(space::S3)
+                .px(16.0)
+                .py(space::S3)
                 .gap(space::S3)
                 .center_y()
                 .hover(t.row_hover)
@@ -4066,7 +4410,7 @@ fn decision_pane(s: &App, t: &Theme, k: &Kit) -> El {
                 .child(action_slot(trailing))
         })
         .collect::<Vec<El>>();
-    body = body.child(grouped(t, rows));
+    body = body.child(section(t, "Decision providers", vec![grouped(t, rows)]));
     capability_pane("decision-pane", fixed, body)
 }
 
@@ -4298,7 +4642,11 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
             ],
             t,
         ));
-        let body = scroll_body().child(font_picker(s, t, k));
+        let body = scroll_body().pt(space::S6).child(section(
+            t,
+            "Installed fonts",
+            vec![font_picker(s, t, k)],
+        ));
         return col()
             .key("appearance-pane")
             .w_full()
@@ -4333,7 +4681,8 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
     .build(k);
     let theme_row = row()
         .w_full()
-        .padding(space::S3)
+        .px(16.0)
+        .py(space::S3)
         .gap(space::S3)
         .center_y()
         .child(text("Theme").font(type_::BODY).color(t.text))
@@ -4341,8 +4690,8 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .child(theme_control);
     let body = scroll_body()
         .pt(space::S6)
-        .child(grouped(t, vec![theme_row]))
-        .child(typography_card(s, t, k));
+        .child(section(t, "Appearance", vec![grouped(t, vec![theme_row])]))
+        .child(section(t, "Message text", vec![typography_card(s, t, k)]));
     col()
         .key("appearance-pane")
         .w_full()
@@ -4393,11 +4742,11 @@ fn typography_card(s: &App, t: &Theme, k: &Kit) -> El {
     col()
         .key("typography-card")
         .w_full()
-        .padding(space::S3)
+        .padding(16.0)
         .gap(space::S3)
-        .radius(radius::MD)
-        .fill(t.elevated)
-        .border(1.0, t.border_strong)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.border)
         // The face row: the label, the current family drawn in its own
         // face, and the picker's entry point.
         .child(
@@ -4618,11 +4967,11 @@ fn about_pane(s: &App, t: &Theme) -> El {
     let brand = col()
         .key("about-brand")
         .w_full()
-        .padding(space::S3)
+        .padding(16.0)
         .gap(space::S3)
-        .radius(radius::MD)
-        .fill(t.elevated)
-        .border(1.0, t.border_strong)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.border)
         .child(
             row()
                 .w_full()
@@ -4643,23 +4992,22 @@ fn about_pane(s: &App, t: &Theme) -> El {
     let description = col()
         .key("about-description")
         .w_full()
-        .padding(space::S3)
+        .padding(16.0)
         .gap(4.0)
-        .radius(radius::MD)
-        .fill(t.elevated)
-        .border(1.0, t.border_strong)
+        .radius(radius::LG)
+        .fill(t.surface)
+        .border(1.0, t.border)
         .child(
             text("The same sessions, config, and secret store as rhema-code: a conversation saved here resumes in the terminal and the other way around.")
                 .font(type_::BODY)
                 .color(t.text2)
                 .wrap(),
         );
-    col()
-        .key("about-pane")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(scroll_body().pt(space::S6).child(brand).child(description))
+    col().key("about-pane").w_full().h_full().min_h(0.0).child(
+        scroll_body()
+            .pt(space::S6)
+            .child(section(t, "About", vec![brand, description])),
+    )
 }
 
 /// The provider rail beside the model list: a favorites switch, then one
@@ -4881,6 +5229,15 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod capabilities_tests {
     use super::*;
+
+    #[test]
+    fn settings_search_matches_names_groups_and_keywords() {
+        assert!(section_matches(SettingsSection::Skills, "skills"));
+        assert!(section_matches(SettingsSection::Skills, "capabilities"));
+        assert!(section_matches(SettingsSection::Appearance, "font"));
+        assert!(section_matches(SettingsSection::WebSearch, "provider"));
+        assert!(!section_matches(SettingsSection::Skills, "web search"));
+    }
 
     #[test]
     fn capability_choices_match_the_backend_catalog() {
