@@ -1937,8 +1937,14 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .placeholder(placeholder, t.text3)
         .color(t.text)
         .on_edit(|s: &mut App| &mut s.composer)
-        .on_input_change(|s: &mut App, _tx: &mut Tx| crate::persist_drafts(s))
-        .on_submit(|s: &mut App, _tx: &mut Tx| submit(s))
+        .on_input_change(|s: &mut App, _tx: &mut Tx| {
+            crate::persist_drafts(s);
+            crate::slash::edited(s);
+        })
+        // The completion list owns these keys while it has rows; the
+        // rest reaches the text field as usual.
+        .on_key_preview(crate::slash::key)
+        .on_submit(|s: &mut App, tx: &mut Tx| submit(s, tx))
         // A pasted image attaches instead of landing in the text;
         // plain text still pastes as usual (false falls through).
         .on_input_paste(
@@ -1989,11 +1995,11 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         } else {
             t.accent.alpha(0.85)
         })
-        .on_press(move |s: &mut App| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             if cancelling {
                 cancel(s);
             } else {
-                submit(s);
+                submit(s, tx);
             }
         })
         .child(
@@ -2025,6 +2031,8 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 .radius(radius::MD)
                 .fill(t.surface)
                 .border(1.0, border)
+                // The slash completion list opens upward out of the input.
+                .children(crate::slash::popup(s, t, k))
                 .children((!s.pending.is_empty()).then(|| {
                     row().key("pending-strip").w_full().gap(space::S2).children(
                         s.pending
@@ -2156,8 +2164,18 @@ fn attach_bytes(s: &mut App, name: &str, bytes: &[u8]) {
     crate::persist_drafts(s);
 }
 
-fn submit(s: &mut App) {
-    let prompt = s.composer.text.trim().to_owned();
+fn submit(s: &mut App, tx: &mut Tx) {
+    // A highlighted completion row takes Enter first, the way the
+    // terminal's palette does: its completed text is what runs.
+    let prompt = crate::slash::highlighted_completion(s)
+        .unwrap_or_else(|| s.composer.text.trim().to_owned());
+    if crate::slash::is_slash_input(&prompt) && crate::slash::dispatch(s, &prompt, tx) {
+        // The command ran in the window (or was declined in-band); the
+        // input goes the way an accepted prompt's does.
+        s.composer = rune::TextEdit::default();
+        crate::persist_drafts(s);
+        return;
+    }
     submit_text(s, prompt);
 }
 

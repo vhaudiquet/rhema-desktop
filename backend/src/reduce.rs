@@ -178,6 +178,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         profile_name,
         provider_allowances,
         restore_model: _,
+        commands,
         active_session,
         open_sessions,
     } = snapshot;
@@ -215,6 +216,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         context_window,
         checkpoint,
         backend,
+        commands,
     };
     s.sessions = sessions;
     s.open_sessions = open_sessions;
@@ -672,6 +674,9 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             v.saved_ms = now;
             v.write_ms = now;
         }
+        UiEvent::AgentCommands(commands) => {
+            v.commands = commands;
+        }
         UiEvent::ModelChanged(qualified) => {
             let qualified = qualified.strip_prefix('/').unwrap_or(&qualified).to_owned();
             if let Some(backend) = v.backend.as_mut() {
@@ -1083,6 +1088,9 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         UiEvent::ThinkingChanged(thinking) => {
             s.active.thinking = thinking;
         }
+        UiEvent::AgentCommands(commands) => {
+            s.active.commands = commands;
+        }
         UiEvent::LiveActivity(activity) => {
             s.active.activity = activity;
         }
@@ -1234,6 +1242,59 @@ mod tests {
             workspace: root.join("old-workspace"),
         };
         BackendState::new(cfg, Default::default())
+    }
+
+    #[test]
+    fn advertised_commands_land_on_the_session_they_belong_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let row = crate::state::AgentCommand {
+            name: "model".to_owned(),
+            description: "Switch the model".to_owned(),
+            input: None,
+        };
+        // A scoped event reaches the open session it names, shown or not.
+        apply_event(
+            &mut state,
+            UiEvent::SessionEvent {
+                session: "s1".to_owned(),
+                event: Box::new(UiEvent::AgentCommands(vec![row.clone()])),
+            },
+        );
+        assert_eq!(state.open_sessions["s1"].commands, vec![row.clone()]);
+        // The active session's arm replaces its list wholesale.
+        apply_event(&mut state, UiEvent::AgentCommands(vec![row.clone()]));
+        assert_eq!(state.active.commands, vec![row]);
+    }
+
+    #[test]
+    fn the_snapshot_carries_the_active_session_s_commands() {
+        fn make_snapshot_state(root: &std::path::Path) -> BackendState {
+            let home = rhema_config::Home::under_home(root);
+            let cfg = crate::config::Cfg {
+                home,
+                doc: Default::default(),
+                profile_name: String::new(),
+                workspace: root.join("old-workspace"),
+            };
+            BackendState::new(cfg, Default::default())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        state.active.commands.push(crate::state::AgentCommand {
+            name: "thinking".to_owned(),
+            description: "Switch the reasoning effort".to_owned(),
+            input: None,
+        });
+        let snapshot = crate::state::BackendSnapshot::from_state(&state);
+        assert_eq!(snapshot.commands.len(), 1);
+        assert_eq!(snapshot.commands[0].name, "thinking");
+
+        let mut fresh = make_snapshot_state(dir.path());
+        assert!(fresh.active.commands.is_empty());
+        apply_backend_snapshot(&mut fresh, snapshot);
+        assert_eq!(fresh.active.commands.len(), 1);
     }
 
     #[test]

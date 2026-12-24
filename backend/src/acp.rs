@@ -1054,6 +1054,7 @@ async fn handshake(
         .await
         .map_err(|err| format!("session/new: {err}"))?;
     let id = id_string(&session.session_id);
+    let commands = agent_commands(&session.available_commands);
     let (model, thinking) = {
         let mut core = shared.core();
         let (model, thinking, current) = {
@@ -1096,6 +1097,9 @@ async fn handshake(
             workspace: Some(workspace),
         },
     );
+    if !commands.is_empty() {
+        shared.emit_session(&id, UiEvent::AgentCommands(commands));
+    }
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
     shared.emit(UiEvent::McpSupport(extensions.mcp));
@@ -1821,6 +1825,7 @@ async fn start_session_for_prompt(
         }
     };
     let id = id_string(&session.session_id);
+    let commands = agent_commands(&session.available_commands);
     {
         let mut core = shared.core();
         core.replay = None;
@@ -1957,6 +1962,9 @@ async fn start_session_for_prompt(
         }
     };
     shared.emit_session(&id, event);
+    if !commands.is_empty() {
+        shared.emit_session(&id, UiEvent::AgentCommands(commands));
+    }
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
     let _ = shared.cmds.send(Cmd::List);
@@ -1971,6 +1979,8 @@ struct ResumedSession {
     running: bool,
     automatic: bool,
     resume_text: Option<String>,
+    /// The slash commands the response advertises for the session.
+    commands: Vec<crate::state::AgentCommand>,
 }
 
 /// Performs the resume request and installs its response in the shared core.
@@ -2029,6 +2039,7 @@ async fn resume_session_request(
             return Err(err.to_string());
         }
     };
+    let commands = agent_commands(&response.available_commands);
     shared.set_workspace(workspace.clone());
     let (rows, cost, running, automatic, _accepted) = {
         let mut core = shared.core();
@@ -2072,6 +2083,7 @@ async fn resume_session_request(
         None
     };
     Ok(ResumedSession {
+        commands,
         id,
         rows,
         cost,
@@ -2099,6 +2111,9 @@ fn emit_resumed_session(shared: &Shared, resumed: ResumedSession, mcp_supported:
             workspace: Some(shared.workspace()),
         },
     );
+    if !resumed.commands.is_empty() {
+        shared.emit_session(&resumed.id, UiEvent::AgentCommands(resumed.commands));
+    }
     shared.refresh_busy();
     if resumed.running {
         // SessionLoaded clears the old spinner. Reopen the current turn only
@@ -2491,6 +2506,30 @@ pub(crate) fn bare_model(value: &str) -> Option<String> {
     Some(model_parts(value).1)
 }
 
+/// Maps the ACP `available_commands` a session response carries into the
+/// desktop's rows. `Command` entries become rows with their text-input
+/// hint; skill and unknown kinds stay off the list, as the protocol
+/// reserves them.
+fn agent_commands(
+    commands: &[agent_client_protocol::v2::schema::AvailableCommand],
+) -> Vec<crate::state::AgentCommand> {
+    use agent_client_protocol::v2::schema::{AvailableCommand, AvailableCommandInput};
+    commands
+        .iter()
+        .filter_map(|entry| match entry {
+            AvailableCommand::Command(command) => Some(crate::state::AgentCommand {
+                name: command.name.clone(),
+                description: command.description.clone(),
+                input: match &command.input {
+                    Some(AvailableCommandInput::Text(text)) => Some(text.hint.clone()),
+                    _ => None,
+                },
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Splits an ACP model value at its first slash. Later slashes belong to
 /// the model id, as they do for OpenRouter's `vendor/model` ids.
 pub(crate) fn model_parts(value: &str) -> (Option<String>, String) {
@@ -2818,8 +2857,13 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
         // The replay's rows wait for the resume response, which
         // carries the selects the SessionLoaded needs.
         SessionUpdate::ReplayComplete(_) => {}
-        // Plan rows, command lists, modes: nothing the desktop
-        // renders yet.
+        // A session's advertised commands arrived or changed: refresh
+        // the composer's slash list.
+        SessionUpdate::AvailableCommandsUpdate(update) => {
+            let commands = agent_commands(&update.available_commands);
+            shared.emit_session(session, UiEvent::AgentCommands(commands));
+        }
+        // Plan rows, modes: nothing the desktop renders yet.
         _ => {}
     }
 }
@@ -3303,6 +3347,28 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// serves are the ones the real adapter's wire tests pin.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn available_commands_map_to_desktop_rows() {
+        use agent_client_protocol::v2::schema::{
+            AvailableCommand, AvailableCommandInput, Command, TextCommandInput,
+        };
+        let wire = vec![
+            AvailableCommand::Command(
+                Command::new("model", "Switch the model this session runs on").input(
+                    AvailableCommandInput::Text(TextCommandInput::new("instance/model")),
+                ),
+            ),
+            AvailableCommand::Command(Command::new("thinking", "Switch the reasoning effort")),
+        ];
+        let rows = agent_commands(&wire);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "model");
+        assert_eq!(rows[0].description, "Switch the model this session runs on");
+        assert_eq!(rows[0].input.as_deref(), Some("instance/model"));
+        assert_eq!(rows[1].name, "thinking");
+        assert_eq!(rows[1].input, None);
+    }
+
     use super::*;
     use std::collections::VecDeque;
 
@@ -5695,6 +5761,7 @@ mod tests {
             UiEvent::SessionTitleChanged { .. } => "SessionTitleChanged",
             UiEvent::SessionEvent { event, .. } => event_kind(event),
             UiEvent::StepStart { .. } => "StepStart",
+            UiEvent::AgentCommands(_) => "AgentCommands",
         }
     }
 }

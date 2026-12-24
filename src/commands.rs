@@ -337,7 +337,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
 
 /// Opens the model picker on favorites, or the Providers page when no
 /// agent is connected yet.
-fn switch_model(s: &mut App) {
+pub(crate) fn switch_model(s: &mut App) {
     s.effort_picker = false;
     if s.backend.is_some() {
         s.picker.open_favorites();

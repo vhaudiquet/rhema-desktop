@@ -10,6 +10,7 @@ mod images;
 mod intents;
 mod palette;
 mod settings;
+mod slash;
 mod state;
 mod view;
 
@@ -739,6 +740,7 @@ fn initial_state(
         workspace_picker: state::WorkspacePicker::default(),
         environment_picker: false,
         palette: state::CommandPalette::default(),
+        slash: state::SlashMenu::default(),
         pending: Vec::new(),
         drafts,
         saved_drafts_on_disk,

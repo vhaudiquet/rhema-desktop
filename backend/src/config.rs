@@ -7,7 +7,7 @@ use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rhema_config::Home;
+pub use rhema_config::Home;
 use rhema_config::Profile;
 use rhema_config::ProviderInstance;
 use rhema_config::SettingsDocument;

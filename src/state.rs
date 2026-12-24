@@ -736,6 +736,17 @@ pub struct WorkspacePicker {
     pub open: bool,
 }
 
+/// The composer's slash-command completion state: the highlighted row
+/// and whether Escape dismissed the list for the current input. The
+/// rows themselves derive from the composer text every frame.
+#[derive(Debug, Clone, Default)]
+pub struct SlashMenu {
+    /// The highlighted row.
+    pub active: usize,
+    /// Set by Escape; typing or a new input clears it.
+    pub dismissed: bool,
+}
+
 /// The command palette's state: whether it is open, its filter field, and
 /// the highlighted row.
 #[derive(Debug, Clone, Default)]
@@ -823,6 +834,8 @@ pub struct App {
     /// Whether the title bar's environment dropdown is open.
     pub environment_picker: bool,
     pub palette: CommandPalette,
+    /// The composer's slash-command completion.
+    pub slash: SlashMenu,
     pub window_title: Option<String>,
     pub focused_once: bool,
     pub test_prompt: Option<String>,

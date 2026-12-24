@@ -2121,6 +2121,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             profile_name: None,
             provider_allowances: Default::default(),
             restore_model: true,
+            commands: Vec::new(),
             active_session: None,
             open_sessions: Default::default(),
         }

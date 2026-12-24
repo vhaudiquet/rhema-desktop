@@ -318,6 +318,23 @@ pub enum TurnOutcome {
     Interrupted,
 }
 
+/// One slash command the live agent advertises for a session, in the
+/// shape ACP's `available_commands` carries: a name without the slash,
+/// a description, and the free-text hint an argument takes. The desktop
+/// lists these beside its own commands and sends the text as the prompt;
+/// the agent routes it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentCommand {
+    /// The name as the agent routes it, without the slash (`model`).
+    pub name: String,
+    /// What the command does, shown beside the name.
+    pub description: String,
+    /// The free-text input hint ("instance/model"), when the command
+    /// takes an argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
 /// One open session's view. The active session's view is stored on
 /// [`BackendState::active`]; other open sessions stay in
 /// [`BackendState::open_sessions`] and keep reducing their events while
@@ -358,6 +375,10 @@ pub struct SessionView {
     /// The session's backend facts, restored when the viewer switches to it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendInfo>,
+    /// The slash commands the agent advertises for this session. Older
+    /// brokers and baseline ACP agents leave it empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<AgentCommand>,
 }
 
 impl Default for SessionView {
@@ -381,6 +402,7 @@ impl Default for SessionView {
             context_window: None,
             checkpoint: None,
             backend: None,
+            commands: Vec::new(),
         }
     }
 }
@@ -699,6 +721,7 @@ impl BackendSnapshot {
             profile_name: Some(state.cfg.profile_name.clone()),
             provider_allowances: state.provider_allowances.clone(),
             restore_model: true,
+            commands: state.commands.clone(),
             active_session: state.active_session.clone(),
             open_sessions: state.open_sessions.clone(),
         }
@@ -759,6 +782,9 @@ pub struct BackendSnapshot {
     pub running: bool,
     pub awaiting_turn: bool,
     pub queued: Vec<QueuedPrompt>,
+    /// The active view's advertised slash commands. Older brokers omit it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<AgentCommand>,
     /// The active view's displayed last-write time. Older brokers omit it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub active_saved_ms: u64,
@@ -1185,6 +1211,8 @@ pub enum UiEvent {
         session: String,
         title: String,
     },
+    /// The session's advertised slash commands arrived or changed.
+    AgentCommands(Vec<AgentCommand>),
 }
 
 type FrameCallback = Arc<dyn Fn() + Send + Sync>;

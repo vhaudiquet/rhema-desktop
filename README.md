@@ -48,6 +48,25 @@ rendered) instead of a terminal grid.
   settings pages, projects, and saved sessions. Type to filter, Up and Down
   move the highlight, Enter runs the command, and Escape or the same
   shortcut closes it.
+- **Slash commands**: typing `/` in the composer opens the completion
+  list above the input, fed by the desktop's own command table and by
+  the commands the live agent advertises over ACP
+  (`available_commands`). Up and Down choose, Tab or a click
+  completes, Enter runs the highlighted row, Escape dismisses; typing
+  filters and re-opens. Desktop rows open the surfaces the terminal's
+  commands do: `/model` the default-model page (an argument switches
+  and persists), `/switch` the session picker (an argument switches
+  this conversation), `/thinking` the effort dropdown or a direct
+  switch, `/profile`, `/sandbox`, `/search on|off`, `/decide on|off`,
+  `/login`, `/settings`, `/skills`, `/subagents`, `/mcp`, `/retry`
+  (re-sends the failed turn), `/clear` and `/new` (fresh
+  conversation), `/resume` and `/r` (the session sidebar), and
+  `/exit` and `/quit`. A name only the agent advertises completes and
+  goes out as the prompt for the agent to route: `rhema acp` routes
+  `/thinking` and `/model` in its sessions today, and anything else it
+  advertises later shows up here without a desktop change. An unknown
+  name declines in-band, as the terminal's does.
+
 - **Profiles** live in the shared config's `profiles` map. The Profiles
   settings page lists each profile with its provider, model, key state,
   and the active one. Switch rebuilds the backend on the selected
