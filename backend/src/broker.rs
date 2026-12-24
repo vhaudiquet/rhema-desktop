@@ -453,7 +453,12 @@ fn remote_command(command: &Cmd) -> bool {
 /// Other commands already produce a worker event that carries their state.
 fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
     match command {
-        Cmd::Submit { prompt, images, .. } => {
+        Cmd::Submit {
+            prompt,
+            images,
+            prompt_id,
+            ..
+        } => {
             let sent = images
                 .iter()
                 .map(|image| {
@@ -466,6 +471,7 @@ fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
                 prompt: prompt.clone(),
                 sent,
                 defer: turn_pending,
+                id: *prompt_id,
             })
         }
         Cmd::Cancel => Some(UiEvent::PromptsCancelled),
@@ -771,6 +777,7 @@ mod tests {
             prompt: "look".into(),
             images: vec![image],
             session: None,
+            prompt_id: 0,
             generation: Some(42),
         });
         let mut bytes = Vec::new();
@@ -805,6 +812,7 @@ mod tests {
                 prompt: "look".into(),
                 images: vec![image],
                 session: None,
+                prompt_id: 0,
                 generation: None,
             },
         )
@@ -813,6 +821,7 @@ mod tests {
             prompt,
             sent,
             defer,
+            ..
         } = event
         else {
             panic!("expected a prompt event");

@@ -39,6 +39,10 @@ pub enum Row {
 pub struct QueuedPrompt {
     pub prompt: String,
     pub sent: Vec<SentImage>,
+    /// The desktop submission this queued bubble belongs to. Older peers
+    /// omit it; matching then falls back to the prompt text.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub id: u64,
 }
 
 /// One tool call's display row.
@@ -354,6 +358,9 @@ pub struct SessionView {
     pub activity: LiveActivity,
     pub running: bool,
     pub awaiting_turn: bool,
+    /// The submission id the awaited first bubble belongs to.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub awaiting_prompt_id: u64,
     pub queued: Vec<QueuedPrompt>,
     /// The desktop's local cancel flag. Not part of broker snapshots.
     #[serde(skip)]
@@ -392,6 +399,7 @@ impl Default for SessionView {
             activity: LiveActivity::default(),
             running: false,
             awaiting_turn: false,
+            awaiting_prompt_id: 0,
             queued: Vec::new(),
             cancel: None,
             saved_ms: 0,
@@ -706,6 +714,7 @@ impl BackendSnapshot {
             activity: state.activity.clone(),
             running: state.running,
             awaiting_turn: state.awaiting_turn,
+            awaiting_prompt_id: state.awaiting_prompt_id,
             queued: state.queued.clone(),
             active_saved_ms: state.saved_ms,
             active_write_ms: state.write_ms,
@@ -781,6 +790,9 @@ pub struct BackendSnapshot {
     pub activity: LiveActivity,
     pub running: bool,
     pub awaiting_turn: bool,
+    /// The submission id the awaited first bubble belongs to.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub awaiting_prompt_id: u64,
     pub queued: Vec<QueuedPrompt>,
     /// The active view's advertised slash commands. Older brokers omit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -833,6 +845,32 @@ fn default_restore_model() -> bool {
 
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+/// Allocates a process-wide submission id. The random per-process seed
+/// keeps ids from two attached windows (or two brokers) from colliding.
+pub fn next_prompt_id() -> u64 {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static SEED: OnceLock<u64> = OnceLock::new();
+    let seed = *SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    });
+    let tick = NEXT.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .unwrap_or(0);
+    let id = seed
+        .rotate_left((tick & 63) as u32)
+        .wrapping_add(now.wrapping_shl(20))
+        .wrapping_add(tick)
+        ^ 1;
+    if id == 0 { 1 } else { id }
 }
 
 impl BackendState {
@@ -935,6 +973,10 @@ pub enum Cmd {
         /// it, and the connection falls back to its selected session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        /// Desktop-generated submission id, echoed on PromptSubmitted and
+        /// PromptFailed so identical prompts stay distinguishable.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        prompt_id: u64,
         /// The published desktop generation. This fence never crosses the
         /// broker wire; remote brokers deserialize it as None.
         #[serde(skip)]
@@ -1017,6 +1059,9 @@ pub enum UiEvent {
         prompt: String,
         sent: Vec<SentImage>,
         defer: bool,
+        /// The desktop submission id, when the sender generated one.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        id: u64,
     },
     /// A broker accepted Cancel. The originating window already cleared its
     /// parked prompts; the broker and other attached windows do it here.
@@ -1040,6 +1085,9 @@ pub enum UiEvent {
     PromptFailed {
         prompt: String,
         error: String,
+        /// The refused submission id, when known.
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        id: u64,
     },
     StepStart {
         iteration: u32,
@@ -1063,20 +1111,39 @@ pub enum UiEvent {
     ToolCallArgsDelta {
         id: String,
         delta: String,
+        /// True when `delta` is the complete raw input replacement.
+        #[serde(default)]
+        replace: bool,
     },
     ToolOutputDelta {
         id: String,
         chunk: String,
+        /// True when `chunk` replaces the row's current output.
+        #[serde(default)]
+        replace: bool,
     },
     ToolStatusNote {
         id: String,
         note: String,
     },
+    /// A raw output patch changed the exit code without closing the call.
+    ToolExit {
+        id: String,
+        code: Option<i32>,
+    },
     ToolResult {
         id: String,
         content: String,
+        /// False when the completion omitted `content` and the streamed
+        /// output should stay intact. Older brokers default to true.
+        #[serde(default = "default_restore_model")]
+        content_present: bool,
         is_error: bool,
         code: Option<i32>,
+        /// False when the completion omitted `raw_output` and the current
+        /// exit code should stay intact. Older brokers default to true.
+        #[serde(default = "default_restore_model")]
+        exit_present: bool,
     },
     Usage(Usage),
     RetryWait {
@@ -1207,9 +1274,11 @@ pub enum UiEvent {
     /// The saved-session list.
     Sessions(Vec<SessionRow>),
     /// One session's title changed (generated title arrived, rename).
+    /// None clears an agent-supplied title back to the neutral fallback.
     SessionTitleChanged {
         session: String,
-        title: String,
+        #[serde(default)]
+        title: Option<String>,
     },
     /// The session's advertised slash commands arrived or changed.
     AgentCommands(Vec<AgentCommand>),

@@ -46,6 +46,7 @@ fn begin_turn(s: &mut SessionView, automatic: bool) {
     s.outcome = None;
     if !automatic {
         reveal_user_bubble(&mut s.rows, &mut s.awaiting_turn, &mut s.queued);
+        s.awaiting_prompt_id = 0;
     }
     if s.live.is_some() {
         s.running = true;
@@ -88,6 +89,7 @@ fn steer_turn(s: &mut SessionView) {
         &mut s.awaiting_turn,
         &mut s.queued,
     ) {
+        s.awaiting_prompt_id = 0;
         s.running = true;
     }
 }
@@ -130,6 +132,7 @@ fn finish_turn(s: &mut SessionView, ok: bool, error: Option<String>, cost: f64, 
     }
     if !automatic {
         s.awaiting_turn = false;
+        s.awaiting_prompt_id = 0;
     }
     s.cost = cost;
     s.outcome = Some(if let Some(err) = error {
@@ -163,6 +166,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         activity,
         running,
         awaiting_turn,
+        awaiting_prompt_id,
         queued,
         active_saved_ms,
         active_write_ms,
@@ -206,6 +210,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
         activity,
         running,
         awaiting_turn,
+        awaiting_prompt_id,
         queued,
         cancel: None,
         saved_ms: active_saved_ms,
@@ -239,17 +244,30 @@ pub fn record_submission(
     sent: Vec<state::SentImage>,
     defer: bool,
 ) {
+    let id = state::next_prompt_id();
+    record_submission_with_id(s, prompt, sent, defer, id);
+}
+
+pub fn record_submission_with_id(
+    s: &mut BackendState,
+    prompt: String,
+    sent: Vec<state::SentImage>,
+    defer: bool,
+    id: u64,
+) {
     let now = now_ms();
     s.active.saved_ms = now;
     s.active.write_ms = now;
     let active = &mut s.active;
-    submit_transcript(
+    submit_transcript_with_id(
         &mut active.rows,
         &mut active.awaiting_turn,
+        &mut active.awaiting_prompt_id,
         &mut active.queued,
         prompt,
         sent,
         defer,
+        id,
     );
 }
 
@@ -261,7 +279,31 @@ pub fn submit_transcript(
     sent: Vec<state::SentImage>,
     defer: bool,
 ) {
-    let next = state::QueuedPrompt { prompt, sent };
+    let mut awaiting_id = 0;
+    submit_transcript_with_id(
+        rows,
+        awaiting_turn,
+        &mut awaiting_id,
+        queued,
+        prompt,
+        sent,
+        defer,
+        0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn submit_transcript_with_id(
+    rows: &mut Vec<Row>,
+    awaiting_turn: &mut bool,
+    awaiting_prompt_id: &mut u64,
+    queued: &mut Vec<state::QueuedPrompt>,
+    prompt: String,
+    sent: Vec<state::SentImage>,
+    defer: bool,
+    id: u64,
+) {
+    let next = state::QueuedPrompt { prompt, sent, id };
     if defer {
         queued.push(next);
     } else {
@@ -270,6 +312,7 @@ pub fn submit_transcript(
             images: next.sent,
         });
         *awaiting_turn = true;
+        *awaiting_prompt_id = id;
     }
 }
 
@@ -341,7 +384,8 @@ fn apply_scoped_event(s: &mut BackendState, session: &str, event: UiEvent, prese
         let from_draft =
             s.active_session.is_none() && !s.loading_session && s.loading_session_target.is_none();
         let draft_awaiting = from_draft && s.active.awaiting_turn;
-        let draft_queued = if from_draft {
+        let draft_awaiting_id = s.active.awaiting_prompt_id;
+        let mut draft_queued = if from_draft {
             std::mem::take(&mut s.active.queued)
         } else {
             Vec::new()
@@ -351,6 +395,19 @@ fn apply_scoped_event(s: &mut BackendState, session: &str, event: UiEvent, prese
         if from_draft {
             if draft_awaiting {
                 s.active.awaiting_turn = true;
+                s.active.awaiting_prompt_id = draft_awaiting_id;
+            } else if let Some(first) = draft_queued.first() {
+                // The load's rows can already contain the next queued
+                // prompt when the first draft prompt failed before this
+                // session was created: consume that queue entry so it is
+                // not drawn twice.
+                let loaded_prompt = s.active.rows.iter().find_map(|row| match row {
+                    Row::User { text, .. } => Some(text.as_str()),
+                    _ => None,
+                });
+                if loaded_prompt == Some(first.prompt.as_str()) {
+                    draft_queued.remove(0);
+                }
             }
             if !draft_queued.is_empty() {
                 s.active.queued = draft_queued;
@@ -431,14 +488,17 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             prompt,
             sent,
             defer,
+            id,
         } => {
-            submit_transcript(
+            submit_transcript_with_id(
                 &mut v.rows,
                 &mut v.awaiting_turn,
+                &mut v.awaiting_prompt_id,
                 &mut v.queued,
                 prompt,
                 sent,
                 defer,
+                id,
             );
             let now = now_ms();
             v.saved_ms = now;
@@ -462,21 +522,38 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 &mut v.awaiting_turn,
                 text,
             );
+            v.awaiting_prompt_id = 0;
         }
-        UiEvent::PromptFailed { prompt, error } => {
+        UiEvent::PromptFailed { prompt, error, id } => {
             // A refusal for the awaited first prompt must not pop a later
-            // queued prompt that happens to carry the same text. Awaiting is
-            // older than every queued entry, so match it first.
-            if v.awaiting_turn
-                && matches!(v.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
-            {
+            // queued prompt that happens to carry the same text. Matching by
+            // submission id also distinguishes identical in-flight prompts.
+            let matches_awaiting = v.awaiting_turn
+                && if id != 0 {
+                    v.awaiting_prompt_id == id
+                } else {
+                    matches!(v.rows.last(), Some(Row::User { text, .. }) if text == &prompt)
+                };
+            let mut matched = false;
+            if matches_awaiting {
                 v.awaiting_turn = false;
-                v.rows.pop();
-            } else if let Some(index) = v.queued.iter().position(|queued| queued.prompt == prompt) {
+                v.awaiting_prompt_id = 0;
+                matched = true;
+                if matches!(v.rows.last(), Some(Row::User { text, .. }) if text == &prompt) {
+                    v.rows.pop();
+                }
+            } else if let Some(index) = if id != 0 {
+                v.queued.iter().position(|queued| queued.id == id)
+            } else {
+                v.queued.iter().position(|queued| queued.prompt == prompt)
+            } {
                 v.queued.remove(index);
+                matched = true;
             }
-            v.rows.push(Row::TurnError(error));
-            v.outcome = Some(TurnOutcome::Failed);
+            if matched {
+                v.rows.push(Row::TurnError(error));
+                v.outcome = Some(TurnOutcome::Failed);
+            }
         }
         UiEvent::StepStart { iteration: _ } => {
             if let Some(live) = v.live.as_mut() {
@@ -545,8 +622,10 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 if !name.trim().is_empty() {
                     tool.name = name;
                 }
-                if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-                    tool.title = Some(title);
+                match title {
+                    Some(title) if title.trim().is_empty() => tool.title = None,
+                    Some(title) => tool.title = Some(title),
+                    None => {}
                 }
             } else {
                 // A first-seen update may start after the pending call
@@ -568,9 +647,13 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 }));
             }
         }
-        UiEvent::ToolCallArgsDelta { id, delta } => {
+        UiEvent::ToolCallArgsDelta { id, delta, replace } => {
             if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
-                tool.args.push_str(&delta);
+                if replace {
+                    tool.args = delta;
+                } else {
+                    tool.args.push_str(&delta);
+                }
             } else {
                 v.rows.push(Row::Tool(ToolRow {
                     id,
@@ -584,9 +667,13 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 }));
             }
         }
-        UiEvent::ToolOutputDelta { id, chunk } => {
+        UiEvent::ToolOutputDelta { id, chunk, replace } => {
             if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
-                tool.output.push_str(&chunk);
+                if replace {
+                    tool.output = chunk;
+                } else {
+                    tool.output.push_str(&chunk);
+                }
                 // The running tail stays bounded.
                 if tool.output.lines().count() > 60 {
                     let keep: Vec<&str> = tool
@@ -610,16 +697,38 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             }
         }
         UiEvent::ToolStatusNote { id: _, note: _ } => {}
+        UiEvent::ToolExit { id, code } => {
+            if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
+                tool.exit = code;
+            } else {
+                v.rows.push(Row::Tool(ToolRow {
+                    id,
+                    name: "tool".to_owned(),
+                    title: None,
+                    args: String::new(),
+                    output: String::new(),
+                    exit: code,
+                    error: false,
+                    running: true,
+                }));
+            }
+        }
         UiEvent::ToolResult {
             id,
             content,
+            content_present,
             is_error,
             code,
+            exit_present,
         } => {
             if let Some(tool) = state::tool_row_mut(&mut v.rows, &id) {
-                tool.output = content;
+                if content_present {
+                    tool.output = content;
+                }
                 tool.error = is_error;
-                tool.exit = code;
+                if exit_present {
+                    tool.exit = code;
+                }
                 tool.running = false;
             } else {
                 // A tool that completed before its pending update was
@@ -629,8 +738,12 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                     name: "tool".to_owned(),
                     title: None,
                     args: String::new(),
-                    output: content,
-                    exit: code,
+                    output: if content_present {
+                        content
+                    } else {
+                        String::new()
+                    },
+                    exit: if exit_present { code } else { None },
                     error: is_error,
                     running: false,
                 }));
@@ -728,6 +841,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
             v.outcome = None;
             v.running = false;
             v.awaiting_turn = false;
+            v.awaiting_prompt_id = 0;
             v.queued.clear();
             v.cancel = None;
             v.cost = cost;
@@ -746,6 +860,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
         UiEvent::BackendFailed(err) => {
             v.running = false;
             v.awaiting_turn = false;
+            v.awaiting_prompt_id = 0;
             v.queued.clear();
             v.cancel = None;
             if let Some(live) = v.live.take() {
@@ -826,6 +941,12 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             }
         }
         UiEvent::Notice(text, kind) => {
+            // A failed manual resume reports through Notice; it must not
+            // leave the sidebar spinner latched.
+            if s.loading_session {
+                s.loading_session = false;
+                s.loading_session_target = None;
+            }
             s.notices.push(Notice {
                 text: text.clone(),
                 kind: kind.clone(),
@@ -1002,6 +1123,9 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             }
         }
         UiEvent::SessionTitleChanged { session, title } => {
+            let title = title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or_else(|| "Saved session".to_owned());
             for row in &mut s.sessions {
                 if row.path.to_string_lossy() == session {
                     row.title = title.clone();
@@ -1062,6 +1186,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
             prompt,
             sent,
             defer,
+            id,
         } => {
             apply_view_event(
                 &mut s.active,
@@ -1069,6 +1194,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                     prompt,
                     sent,
                     defer,
+                    id,
                 },
             );
         }
@@ -1097,8 +1223,8 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         UiEvent::Automatic(text) => {
             apply_view_event(&mut s.active, UiEvent::Automatic(text));
         }
-        UiEvent::PromptFailed { prompt, error } => {
-            apply_view_event(&mut s.active, UiEvent::PromptFailed { prompt, error });
+        UiEvent::PromptFailed { prompt, error, id } => {
+            apply_view_event(&mut s.active, UiEvent::PromptFailed { prompt, error, id });
         }
         UiEvent::StepStart { iteration } => {
             apply_view_event(&mut s.active, UiEvent::StepStart { iteration });
@@ -1115,28 +1241,41 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         UiEvent::ToolCallName { id, name, title } => {
             apply_view_event(&mut s.active, UiEvent::ToolCallName { id, name, title });
         }
-        UiEvent::ToolCallArgsDelta { id, delta } => {
-            apply_view_event(&mut s.active, UiEvent::ToolCallArgsDelta { id, delta });
+        UiEvent::ToolCallArgsDelta { id, delta, replace } => {
+            apply_view_event(
+                &mut s.active,
+                UiEvent::ToolCallArgsDelta { id, delta, replace },
+            );
         }
-        UiEvent::ToolOutputDelta { id, chunk } => {
-            apply_view_event(&mut s.active, UiEvent::ToolOutputDelta { id, chunk });
+        UiEvent::ToolOutputDelta { id, chunk, replace } => {
+            apply_view_event(
+                &mut s.active,
+                UiEvent::ToolOutputDelta { id, chunk, replace },
+            );
         }
         UiEvent::ToolStatusNote { id, note } => {
             apply_view_event(&mut s.active, UiEvent::ToolStatusNote { id, note });
         }
+        UiEvent::ToolExit { id, code } => {
+            apply_view_event(&mut s.active, UiEvent::ToolExit { id, code });
+        }
         UiEvent::ToolResult {
             id,
             content,
+            content_present,
             is_error,
             code,
+            exit_present,
         } => {
             apply_view_event(
                 &mut s.active,
                 UiEvent::ToolResult {
                     id,
                     content,
+                    content_present,
                     is_error,
                     code,
+                    exit_present,
                 },
             );
         }
@@ -1399,18 +1538,17 @@ mod tests {
         });
         state.active.thinking = rhema_core::request::ThinkingEffort::High;
         let mut cfg = state.cfg.clone();
-        cfg.doc.settings.set_for_profile(Some(&cfg.profile_name), |profile| {
-            profile.provider = Some("opencode".to_owned());
-            profile.instance = Some("OpenCode Go".to_owned());
-            profile.model = Some("kimi-k3".to_owned());
-        });
+        cfg.doc
+            .settings
+            .set_for_profile(Some(&cfg.profile_name), |profile| {
+                profile.provider = Some("opencode".to_owned());
+                profile.instance = Some("OpenCode Go".to_owned());
+                profile.model = Some("kimi-k3".to_owned());
+            });
 
         apply_event(&mut state, UiEvent::Booted(Box::new(cfg)));
 
-        assert_eq!(
-            state.default_model.as_deref(),
-            Some("opencode-go/kimi-k3")
-        );
+        assert_eq!(state.default_model.as_deref(), Some("opencode-go/kimi-k3"));
         assert_eq!(
             state.active.thinking,
             rhema_core::request::ThinkingEffort::High
@@ -1433,10 +1571,10 @@ mod tests {
             reasoning_levels: Vec::new(),
         });
         state.default_model = Some("one/default".into());
-        state.prefs.environment_models.insert(
-            crate::config::model_scope(None),
-            "one/default".to_owned(),
-        );
+        state
+            .prefs
+            .environment_models
+            .insert(crate::config::model_scope(None), "one/default".to_owned());
         assert_eq!(state.saved_default_switch(), None);
 
         apply_event(&mut state, UiEvent::ModelChanged("one/new".into()));
@@ -1452,10 +1590,7 @@ mod tests {
         assert_eq!(state.saved_default_switch(), None);
 
         state.default_model = Some("one/older".into());
-        assert_eq!(
-            state.saved_default_switch().as_deref(),
-            Some("one/default")
-        );
+        assert_eq!(state.saved_default_switch().as_deref(), Some("one/default"));
     }
 
     #[test]
@@ -1479,6 +1614,7 @@ mod tests {
         state.queued.push(state::QueuedPrompt {
             prompt: "parked".into(),
             sent: Vec::new(),
+            id: 0,
         });
         state.notices.push(Notice {
             text: "old notice".into(),
@@ -1519,6 +1655,7 @@ mod tests {
                 Box::new(UiEvent::PromptFailed {
                     prompt: "old prompt".into(),
                     error: "the environment changed".into(),
+                    id: 0,
                 }),
             ),
         );
@@ -1923,6 +2060,7 @@ mod tests {
             UiEvent::PromptFailed {
                 prompt: "same".into(),
                 error: "refused".into(),
+                id: 0,
             },
         );
         assert!(!state.awaiting_turn);
@@ -2030,8 +2168,10 @@ mod tests {
             UiEvent::ToolResult {
                 id: "late".into(),
                 content: "ok".into(),
+                content_present: true,
                 is_error: false,
                 code: Some(0),
+                exit_present: true,
             },
         );
         assert!(matches!(

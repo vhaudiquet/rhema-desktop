@@ -1147,20 +1147,23 @@ fn session_row(
     if !editing {
         let press_key = key.clone();
         let press_path = path.clone();
-        let menu_key = key.clone();
-        let menu_title = title.clone();
-        let menu_default_title = default_title.clone();
-        row = row
-            .on_press(move |s: &mut App| {
-                if s.multi_session && s.is_session_open(&press_key) {
-                    crate::switch_to_open_session(s, &press_key);
-                } else if !s.loading_session {
-                    s.loading_session = true;
-                    s.loading_session_target = Some(press_key.clone());
-                    let _ = s.cmds.send(crate::state::Cmd::Resume(press_path.clone()));
-                }
-            })
-            .on_secondary_press(
+        let temp_draft = crate::state::is_temp_draft_key(&press_key);
+        row = row.on_press(move |s: &mut App| {
+            if temp_draft {
+                crate::switch_to_draft(s, &press_key);
+            } else if s.multi_session && s.is_session_open(&press_key) {
+                crate::switch_to_open_session(s, &press_key);
+            } else if !s.loading_session {
+                s.loading_session = true;
+                s.loading_session_target = Some(press_key.clone());
+                let _ = s.cmds.send(crate::state::Cmd::Resume(press_path.clone()));
+            }
+        });
+        if !temp_draft {
+            let menu_key = key.clone();
+            let menu_title = title.clone();
+            let menu_default_title = default_title.clone();
+            row = row.on_secondary_press(
                 move |s: &mut App, press: rune::PointerPress, _tx: &mut Tx| {
                     s.session_menu = Some(crate::state::SessionMenu {
                         key: menu_key.clone(),
@@ -1170,6 +1173,7 @@ fn session_row(
                     });
                 },
             );
+        }
     }
     let mut content = col().grow(1.0).min_w(0.0).gap(2.0);
     content = if editing {
@@ -2214,12 +2218,14 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
         })
         .collect();
     let defer = s.turn_pending();
-    crate::record_submission(s, prompt.clone(), sent, defer);
+    let prompt_id = crate::state::next_prompt_id();
+    crate::record_submission(s, prompt.clone(), sent, defer, prompt_id);
     if s.cmds
         .send(crate::state::Cmd::Submit {
             prompt,
             images,
             session: Some(s.active_session.clone().unwrap_or_default()),
+            prompt_id,
             generation: Some(s.backend_generation),
         })
         .is_err()

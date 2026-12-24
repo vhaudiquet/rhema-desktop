@@ -115,10 +115,7 @@ impl Cfg {
             .as_deref()
             .filter(|instance| !instance.trim().is_empty())
         {
-            return Some(format!(
-                "{}/{model}",
-                normalize_instance_name(instance)
-            ));
+            return Some(format!("{}/{model}", normalize_instance_name(instance)));
         }
         let kind = profile
             .provider_name()
@@ -481,6 +478,10 @@ pub struct SavedDraft {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SavedDraftImage>,
+    /// The project a temporary new-conversation draft belongs to. Saved
+    /// session drafts leave it empty and use their session's workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// One pending composer attachment as saved on disk.
@@ -577,12 +578,16 @@ pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
     if before.sidebar_open != after.sidebar_open {
         disk.sidebar_open = after.sidebar_open;
     }
-    if before.collapsed_workspaces != after.collapsed_workspaces {
-        disk.collapsed_workspaces = after.collapsed_workspaces.clone();
-    }
-    if before.show_older_workspaces != after.show_older_workspaces {
-        disk.show_older_workspaces = after.show_older_workspaces.clone();
-    }
+    merge_string_list(
+        &before.collapsed_workspaces,
+        &after.collapsed_workspaces,
+        &mut disk.collapsed_workspaces,
+    );
+    merge_string_list(
+        &before.show_older_workspaces,
+        &after.show_older_workspaces,
+        &mut disk.show_older_workspaces,
+    );
     if before.window_size != after.window_size {
         disk.window_size = after.window_size;
     }
@@ -598,9 +603,11 @@ pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
     if before.chatgpt_host_id != after.chatgpt_host_id {
         disk.chatgpt_host_id = after.chatgpt_host_id.clone();
     }
-    if before.favorite_models != after.favorite_models {
-        disk.favorite_models = after.favorite_models.clone();
-    }
+    merge_string_list(
+        &before.favorite_models,
+        &after.favorite_models,
+        &mut disk.favorite_models,
+    );
     merge_environments(before, after, &mut disk);
     merge_string_map(
         &before.environment_models,
@@ -612,9 +619,11 @@ pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
         &after.session_titles,
         &mut disk.session_titles,
     );
-    if before.archived_sessions != after.archived_sessions {
-        disk.archived_sessions = after.archived_sessions.clone();
-    }
+    merge_string_list(
+        &before.archived_sessions,
+        &after.archived_sessions,
+        &mut disk.archived_sessions,
+    );
     write_json_file(&prefs_file(home), &disk);
     disk
 }
@@ -634,20 +643,92 @@ fn merge_environments(before: &Prefs, after: &Prefs, disk: &mut Prefs) {
         .map(|environment| (environment.name.as_str(), environment))
         .collect();
     for (name, environment) in &current {
-        if previous.get(name) != Some(environment) {
-            if let Some(slot) = disk
-                .environments
-                .iter_mut()
-                .find(|stored| stored.name == *name)
-            {
-                *slot = (*environment).clone();
+        if previous.get(name) == Some(environment) {
+            continue;
+        }
+        if let Some(slot) = disk
+            .environments
+            .iter_mut()
+            .find(|stored| stored.name == *name)
+        {
+            if let Some(before) = previous.get(name).copied() {
+                merge_environment_fields(slot, before, environment);
             } else {
-                disk.environments.push((*environment).clone());
+                *slot = (*environment).clone();
             }
+        } else {
+            disk.environments.push((*environment).clone());
         }
     }
     for name in previous.keys().filter(|name| !current.contains_key(*name)) {
-        disk.environments.retain(|stored| stored.name != *name);
+        let before = previous[name];
+        // Deleting a record also removes any metadata the worker learned
+        // meanwhile, but never another window's newer UI-field edit.
+        let edited_elsewhere = disk
+            .environments
+            .iter()
+            .find(|stored| stored.name == *name)
+            .is_some_and(|stored| !environment_ui_equal(stored, before));
+        if !edited_elsewhere {
+            disk.environments.retain(|stored| stored.name != *name);
+        }
+    }
+}
+
+/// Whether the fields a settings form owns match; learned session/socket
+/// metadata is ignored so worker metadata updates do not block deletion.
+fn environment_ui_equal(
+    stored: &crate::remote::RemoteEnvironment,
+    before: &crate::remote::RemoteEnvironment,
+) -> bool {
+    stored.name == before.name
+        && stored.icon == before.icon
+        && stored.host == before.host
+        && stored.port == before.port
+        && stored.identity_file == before.identity_file
+}
+
+/// Applies only the fields this window changed. Learned session/socket
+/// metadata therefore survives a settings edit made from a stale window.
+fn merge_environment_fields(
+    disk: &mut crate::remote::RemoteEnvironment,
+    before: &crate::remote::RemoteEnvironment,
+    after: &crate::remote::RemoteEnvironment,
+) {
+    if before.name != after.name {
+        disk.name = after.name.clone();
+    }
+    if before.icon != after.icon {
+        disk.icon = after.icon.clone();
+    }
+    if before.host != after.host {
+        disk.host = after.host.clone();
+    }
+    if before.port != after.port {
+        disk.port = after.port;
+    }
+    if before.identity_file != after.identity_file {
+        disk.identity_file = after.identity_file.clone();
+    }
+    if before.session_id != after.session_id {
+        disk.session_id = after.session_id.clone();
+    }
+    if before.socket_path != after.socket_path {
+        disk.socket_path = after.socket_path.clone();
+    }
+}
+
+/// Applies only membership changes this window made to an unordered list.
+fn merge_string_list(before: &[String], after: &[String], disk: &mut Vec<String>) {
+    for added in after {
+        if !before.contains(added) && !disk.contains(added) {
+            disk.push(added.clone());
+        }
+    }
+    for removed in before {
+        if !after.contains(removed) {
+            disk.retain(|entry| entry != removed);
+        }
     }
 }
 
@@ -662,7 +743,7 @@ fn merge_string_map(
         }
     }
     for key in before.keys() {
-        if !after.contains_key(key) {
+        if !after.contains_key(key) && disk.get(key) == before.get(key) {
             disk.remove(key);
         }
     }
@@ -853,6 +934,7 @@ mod prefs_tests {
             SavedDraft {
                 text: "one".into(),
                 images: Vec::new(),
+                workspace: None,
             },
         );
         let mut two = empty.clone();
@@ -861,6 +943,7 @@ mod prefs_tests {
             SavedDraft {
                 text: "two".into(),
                 images: Vec::new(),
+                workspace: None,
             },
         );
         merge_drafts(&home, &empty, &one);
@@ -940,6 +1023,7 @@ mod prefs_tests {
                     media: rhema_core::message::ImageMediaType::Png,
                     b64: "aGVsbG8=".to_owned(),
                 }],
+                workspace: None,
             },
         )]);
 
@@ -985,10 +1069,7 @@ mod profile_tests {
             .settings
             .profiles
             .insert(rhema_config::DEFAULT_PROFILE.to_owned(), profile);
-        assert_eq!(
-            cfg.default_model().as_deref(),
-            Some("opencode-go/kimi-k3")
-        );
+        assert_eq!(cfg.default_model().as_deref(), Some("opencode-go/kimi-k3"));
         let env_only = Profile {
             provider: Some("anthropic".to_owned()),
             model: Some("claude-sonnet".to_owned()),

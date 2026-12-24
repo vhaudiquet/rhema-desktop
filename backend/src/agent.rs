@@ -27,6 +27,9 @@ pub struct Worker {
     /// The prefs as this worker last wrote them, the base for merging a
     /// delta into another window's newer file.
     prefs_saved: config::Prefs,
+    /// The last desktop snapshot applied, so repeated unchanged entries do
+    /// not clobber newer values this worker or another window wrote.
+    prefs_from_ui: config::Prefs,
     cmds: std::sync::mpsc::Receiver<Cmd>,
     events: Sender<UiEvent>,
     waker: crate::state::Waker,
@@ -80,10 +83,10 @@ pub fn start(
     let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<Cmd>();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<UiEvent>();
     let local_workspace = cfg.workspace.clone();
-    // The first save writes the worker's snapshot as a baseline; later saves
-    // merge only fields that changed since the previous save so another
-    // window's concurrent preferences survive.
-    let prefs_saved = config::Prefs::default();
+    // Later saves merge only fields that changed since the previous save,
+    // so another window's concurrent preferences survive.
+    let prefs_saved = prefs.clone();
+    let prefs_from_ui = prefs.clone();
     let worker = Worker {
         cmds: cmd_rx,
         events: event_tx.clone(),
@@ -97,6 +100,7 @@ pub fn start(
         broker_socket_path: None,
         prefs_dirty: false,
         prefs_saved,
+        prefs_from_ui,
         cfg,
     };
     let handle = std::thread::Builder::new()
@@ -129,6 +133,38 @@ fn merge_environments(
             environment
         })
         .collect()
+}
+
+/// Applies only entries this desktop snapshot added, changed, or removed.
+fn diff_string_map(
+    before: &std::collections::BTreeMap<String, String>,
+    incoming: &std::collections::BTreeMap<String, String>,
+    current: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut merged = current.clone();
+    for (key, value) in incoming {
+        if before.get(key) != Some(value) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    for key in before.keys() {
+        if !incoming.contains_key(key) && merged.get(key) == before.get(key) {
+            merged.remove(key);
+        }
+    }
+    merged
+}
+
+/// Applies only membership changes this desktop snapshot made.
+fn diff_string_list(before: &[String], incoming: &[String], current: &[String]) -> Vec<String> {
+    let mut merged = current.to_vec();
+    for added in incoming {
+        if !before.contains(added) && !merged.contains(added) {
+            merged.push(added.clone());
+        }
+    }
+    merged.retain(|entry| !before.contains(entry) || incoming.contains(entry));
+    merged
 }
 
 /// The validated result of replacing one saved environment.
@@ -231,10 +267,13 @@ impl Connection {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        prompt_id: u64,
     ) {
         match self {
-            Self::Acp(connection) => connection.submit_in(session, prompt, images),
-            Self::Remote(connection) => connection.submit(session, prompt, images),
+            Self::Acp(connection) => {
+                connection.submit_in_with_id(session, prompt, images, prompt_id)
+            }
+            Self::Remote(connection) => connection.submit(session, prompt, images, prompt_id),
         }
     }
 
@@ -415,6 +454,7 @@ impl Worker {
         // commands received by a headless broker.
         if let Cmd::Submit {
             prompt,
+            prompt_id,
             generation: Some(generation),
             ..
         } = &cmd
@@ -428,6 +468,7 @@ impl Worker {
                 Box::new(UiEvent::PromptFailed {
                     prompt: prompt.clone(),
                     error: "the environment changed before this prompt could be sent".to_owned(),
+                    id: *prompt_id,
                 }),
             ));
             wake(&self.waker);
@@ -578,8 +619,9 @@ impl Worker {
                 session,
                 prompt,
                 images,
+                prompt_id,
                 ..
-            } => acp.submit(session, prompt, images),
+            } => acp.submit(session, prompt, images, prompt_id),
             Cmd::Cancel => acp.cancel(),
             Cmd::SelectSession(session) => acp.select_session(session),
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),
@@ -702,6 +744,26 @@ impl Worker {
         })
     }
 
+    /// Retries a fresh agent only when the agent explicitly says the saved
+    /// session id is missing. Other failures keep reporting as before.
+    fn start_candidate_or_fresh(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        target: Option<String>,
+        resume_on_start: Option<String>,
+        draft_seed: Option<crate::acp::DraftSeed>,
+    ) -> std::result::Result<AcpCandidate, anyhow::Error> {
+        match self.start_candidate(handle, target.clone(), resume_on_start.clone(), draft_seed) {
+            Err(err)
+                if resume_on_start.is_some()
+                    && format!("{err:#}").contains(crate::acp::RESUME_MISSING) =>
+            {
+                self.start_candidate(handle, target, None, None)
+            }
+            other => other,
+        }
+    }
+
     /// Commits a handshaken candidate. The generation and environment events
     /// precede activation, so buffered handshake events cannot overtake them.
     fn publish_candidate(
@@ -773,7 +835,7 @@ impl Worker {
     ) -> std::result::Result<(), anyhow::Error> {
         let target = self.prefs.active_environment.clone();
         let resume = self.resume_on_start.take();
-        let candidate = self.start_candidate(handle, target, resume, None)?;
+        let candidate = self.start_candidate_or_fresh(handle, target, resume, None)?;
         self.publish_candidate(candidate, true, false, handle);
         Ok(())
     }
@@ -792,7 +854,7 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        match self.start_candidate(handle, target.clone(), None, None) {
+        match self.start_candidate_or_fresh(handle, target.clone(), None, None) {
             Ok(candidate) => {
                 // The old connection remained live during the candidate
                 // handshake. Capture its latest id once more before replacing it.
@@ -872,36 +934,50 @@ impl Worker {
     /// potentially stale settings clone. Model entries merge by scope so a
     /// stale window cannot erase another environment's saved choice.
     fn prefs_changed(&mut self, incoming: config::Prefs) {
-        let changed = self.prefs.appearance != incoming.appearance
-            || self.prefs.sidebar_open != incoming.sidebar_open
-            || self.prefs.collapsed_workspaces != incoming.collapsed_workspaces
-            || self.prefs.show_older_workspaces != incoming.show_older_workspaces
-            || self.prefs.window_size != incoming.window_size
-            || self.prefs.content_font != incoming.content_font
-            || self.prefs.content_size != incoming.content_size
-            || self.prefs.environment_models != incoming.environment_models
-            || self.prefs.chatgpt_host_id != incoming.chatgpt_host_id
-            || self.prefs.favorite_models != incoming.favorite_models
-            || self.prefs.session_titles != incoming.session_titles
-            || self.prefs.archived_sessions != incoming.archived_sessions;
+        let before_ui = std::mem::take(&mut self.prefs_from_ui);
+        let prefs_before = self.prefs.clone();
         self.prefs.appearance = incoming.appearance;
         self.prefs.sidebar_open = incoming.sidebar_open;
-        self.prefs.collapsed_workspaces = incoming.collapsed_workspaces;
-        self.prefs.show_older_workspaces = incoming.show_older_workspaces;
+        self.prefs.collapsed_workspaces = diff_string_list(
+            &before_ui.collapsed_workspaces,
+            &incoming.collapsed_workspaces,
+            &self.prefs.collapsed_workspaces,
+        );
+        self.prefs.show_older_workspaces = diff_string_list(
+            &before_ui.show_older_workspaces,
+            &incoming.show_older_workspaces,
+            &self.prefs.show_older_workspaces,
+        );
         self.prefs.window_size = incoming.window_size;
-        self.prefs.content_font = incoming.content_font;
+        self.prefs.content_font = incoming.content_font.clone();
         self.prefs.content_size = incoming.content_size;
-        self.prefs.favorite_models = incoming.favorite_models;
-        self.prefs.session_titles = incoming.session_titles;
-        self.prefs.archived_sessions = incoming.archived_sessions;
+        self.prefs.favorite_models = diff_string_list(
+            &before_ui.favorite_models,
+            &incoming.favorite_models,
+            &self.prefs.favorite_models,
+        );
+        self.prefs.session_titles = diff_string_map(
+            &before_ui.session_titles,
+            &incoming.session_titles,
+            &self.prefs.session_titles,
+        );
+        self.prefs.archived_sessions = diff_string_list(
+            &before_ui.archived_sessions,
+            &incoming.archived_sessions,
+            &self.prefs.archived_sessions,
+        );
         self.prefs.chatgpt_host_id = incoming
             .chatgpt_host_id
+            .clone()
             .or(self.prefs.chatgpt_host_id.take());
-        for (scope, model) in incoming.environment_models {
-            self.prefs.environment_models.insert(scope, model);
-        }
+        self.prefs.environment_models = diff_string_map(
+            &before_ui.environment_models,
+            &incoming.environment_models,
+            &self.prefs.environment_models,
+        );
         config::retain_model_scopes(&mut self.prefs);
-        if changed {
+        self.prefs_from_ui = incoming;
+        if self.prefs != prefs_before {
             self.prefs_dirty = true;
             self.save_prefs();
         }
@@ -1372,19 +1448,7 @@ impl Worker {
             Some(connection) => (connection.session_id(), None),
             None => (None, None),
         };
-        let candidate = match self.start_candidate(rt.handle(), None, resume.clone(), draft_seed) {
-            Ok(candidate) => Ok(candidate),
-            // Retry a fresh session only when the agent explicitly says
-            // the saved id is missing. Remaining busy, losing the network,
-            // or failing the handshake must keep the current conversation.
-            Err(err)
-                if resume.is_some() && format!("{err:#}").contains(crate::acp::RESUME_MISSING) =>
-            {
-                self.start_candidate(rt.handle(), None, None, None)
-                    .map_err(|_| err)
-            }
-            Err(err) => Err(err),
-        };
+        let candidate = self.start_candidate_or_fresh(rt.handle(), None, resume, draft_seed);
         match candidate {
             Ok(candidate) => self.publish_candidate(candidate, false, false, rt.handle()),
             Err(err) => {

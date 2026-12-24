@@ -1006,6 +1006,17 @@ impl RemoteShared {
                     core.selected = Some(path.to_string_lossy().into_owned());
                 }
             }
+            UiEvent::SessionLoadedBackground { .. } => {
+                // A background first-prompt session is still the draft's
+                // session: transfer its pending accounting without pulling
+                // the window's selected session over.
+                let transferred = std::mem::take(&mut core.pending_new);
+                let entry = core.session(&id);
+                entry.accepted = transferred;
+                entry.turn_open = false;
+                entry.automatic = false;
+                entry.steered = 0;
+            }
             UiEvent::SessionDraft { .. } => {
                 core.selected = None;
             }
@@ -1213,6 +1224,7 @@ impl RemoteConnection {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        prompt_id: u64,
     ) {
         let id = match session.as_deref() {
             Some("") => String::new(),
@@ -1240,6 +1252,7 @@ impl RemoteConnection {
             prompt,
             images,
             session: Some(id.clone()),
+            prompt_id,
             generation: None,
         }) {
             let mut core = self
@@ -2106,6 +2119,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             activity: LiveActivity::default(),
             running: false,
             awaiting_turn: false,
+            awaiting_prompt_id: 0,
             queued: Vec::new(),
             active_saved_ms: 0,
             active_write_ms: 0,
@@ -2218,12 +2232,14 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             prompt: "first".into(),
             sent: Vec::new(),
             defer: false,
+            id: 0,
         });
         shared.observe(&UiEvent::TurnStart);
         shared.observe(&UiEvent::PromptSubmitted {
             prompt: "parked".into(),
             sent: Vec::new(),
             defer: true,
+            id: 0,
         });
         assert_eq!(
             shared
@@ -2389,6 +2405,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
                     prompt: "x".repeat(16 * 1024 * 1024),
                     images: Vec::new(),
                     session: None,
+                    prompt_id: 0,
                     generation: None,
                 });
                 sent_tx.send(sent).unwrap();
@@ -2432,6 +2449,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             prompt: "hello".into(),
             images: Vec::new(),
             session: None,
+            prompt_id: 0,
             generation: None,
         }));
         let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();

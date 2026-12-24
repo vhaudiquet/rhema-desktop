@@ -296,6 +296,7 @@ fn main() {
             s.queued.push(state::QueuedPrompt {
                 prompt: "Now run the parser tests and show me the result.".into(),
                 sent: Vec::new(),
+                id: 1,
             });
         }),
         ("live-activity", |s: &mut App| {
@@ -645,11 +646,19 @@ fn draft_from_saved(saved: config::SavedDraft) -> state::ComposerDraft {
             preview: rune::Pixels::new(),
         })
         .collect();
-    state::ComposerDraft { composer, pending }
+    state::ComposerDraft {
+        composer,
+        pending,
+        workspace: saved.workspace,
+    }
 }
 
 /// Serializes composer text and pending attachments for disk.
-fn saved_from_parts(text: &str, pending: &[state::PendingImage]) -> config::SavedDraft {
+fn saved_from_parts(
+    text: &str,
+    pending: &[state::PendingImage],
+    workspace: Option<std::path::PathBuf>,
+) -> config::SavedDraft {
     config::SavedDraft {
         text: text.to_owned(),
         images: pending
@@ -660,6 +669,7 @@ fn saved_from_parts(text: &str, pending: &[state::PendingImage]) -> config::Save
                 b64: image.b64.clone(),
             })
             .collect(),
+        workspace,
     }
 }
 
@@ -671,17 +681,23 @@ fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraf
         if has_draft_content(&draft.composer.text, &draft.pending) {
             drafts.insert(
                 id.clone(),
-                saved_from_parts(&draft.composer.text, &draft.pending),
+                saved_from_parts(
+                    &draft.composer.text,
+                    &draft.pending,
+                    draft.workspace.clone(),
+                ),
             );
         }
     }
-    if let Some(id) = s.active_session.as_deref()
-        && has_draft_content(&s.composer.text, &s.pending)
-    {
-        drafts.insert(
-            id.to_owned(),
-            saved_from_parts(&s.composer.text, &s.pending),
-        );
+    if has_draft_content(&s.composer.text, &s.pending) {
+        let key = s.active_session.clone().or_else(|| s.active_draft.clone());
+        if let Some(id) = key {
+            let workspace = state::is_temp_draft_key(&id).then(|| s.cfg.workspace.clone());
+            drafts.insert(
+                id,
+                saved_from_parts(&s.composer.text, &s.pending, workspace),
+            );
+        }
     }
     drafts
 }
@@ -691,8 +707,8 @@ fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraf
 /// merge into the shared file, keeping another window's drafts.
 pub(crate) fn persist_drafts(s: &mut App) {
     let current = saved_drafts(s);
-    let merged = config::merge_drafts(&s.cfg.home, &s.saved_drafts_on_disk, &current);
-    s.saved_drafts_on_disk = merged;
+    let _merged = config::merge_drafts(&s.cfg.home, &s.saved_drafts_on_disk, &current);
+    s.saved_drafts_on_disk = current;
 }
 
 fn initial_state(
@@ -743,6 +759,7 @@ fn initial_state(
         slash: state::SlashMenu::default(),
         pending: Vec::new(),
         drafts,
+        active_draft: Some(state::new_draft_key()),
         saved_drafts_on_disk,
         images: None,
         previews: std::collections::HashMap::new(),
@@ -1316,6 +1333,20 @@ pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf
         s.pending.clear();
         crate::persist_drafts(s);
     }
+    if s.active_session.is_none() {
+        // Already on a draft: keep its text under its own temporary key and
+        // start a fresh draft without waiting for the backend round trip.
+        let before = s.view_key();
+        stash_draft(s, before.as_deref());
+        let key = state::new_draft_key();
+        s.active_draft = Some(key.clone());
+        restore_draft(s, Some(&key));
+        persist_drafts(s);
+    } else {
+        // apply_event sees the selected session become None and stashes the
+        // old composer under the session id while restoring this new draft.
+        s.active_draft = Some(state::new_draft_key());
+    }
     apply_event(
         s,
         UiEvent::SessionDraft {
@@ -1330,14 +1361,56 @@ pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf
     }
 }
 
+/// Switches to one of this window's local temporary new-conversation
+/// drafts, preserving the current composer under its own key.
+pub(crate) fn switch_to_draft(s: &mut App, key: &str) {
+    if s.active_session.is_none() && s.active_draft.as_deref() == Some(key) {
+        return;
+    }
+    let workspace = s
+        .drafts
+        .get(key)
+        .and_then(|draft| draft.workspace.clone())
+        .unwrap_or_else(|| s.cfg.workspace.clone());
+    if s.active_session.is_none() {
+        let before = s.view_key();
+        stash_draft(s, before.as_deref());
+        s.active_draft = Some(key.to_owned());
+        restore_draft(s, Some(key));
+        persist_drafts(s);
+    } else {
+        s.active_draft = Some(key.to_owned());
+    }
+    apply_event(
+        s,
+        UiEvent::SessionDraft {
+            workspace: workspace.clone(),
+        },
+    );
+    if s.cmds.send(Cmd::NewSessionIn(workspace)).is_err() {
+        s.notices.push(state::Notice {
+            text: "The agent connection is closed.".to_owned(),
+            kind: state::NoticeKind::Error,
+        });
+    }
+    crate::view::hydrate_pending_previews(s);
+}
+
 /// Records the transcript side of an accepted prompt in the shared state.
 pub(crate) fn record_submission(
     s: &mut App,
     prompt: String,
     sent: Vec<state::SentImage>,
     defer: bool,
+    id: u64,
 ) {
-    rhema_desktop_backend::reduce::record_submission(&mut s.backend_state, prompt, sent, defer);
+    rhema_desktop_backend::reduce::record_submission_with_id(
+        &mut s.backend_state,
+        prompt,
+        sent,
+        defer,
+        id,
+    );
 }
 
 /// The event inside any session or generation envelope.
@@ -1371,11 +1444,18 @@ fn stash_draft(s: &mut App, id: Option<&str>) {
         s.drafts.remove(id);
         return;
     }
+    let workspace = state::is_temp_draft_key(id).then(|| {
+        s.drafts
+            .get(id)
+            .and_then(|draft| draft.workspace.clone())
+            .unwrap_or_else(|| s.cfg.workspace.clone())
+    });
     s.drafts.insert(
         id.to_owned(),
         state::ComposerDraft {
             composer: std::mem::take(&mut s.composer),
             pending: std::mem::take(&mut s.pending),
+            workspace,
         },
     );
 }
@@ -1389,14 +1469,15 @@ fn restore_draft(s: &mut App, id: Option<&str>) {
 
 /// Switches to another already-open session without a worker round trip.
 pub(crate) fn switch_to_open_session(s: &mut App, key: &str) -> bool {
-    let before = s.active_session.clone();
+    let before = s.view_key();
     if !s.switch_session(key) {
         return false;
     }
     s.loading_session = false;
     s.loading_session_target = None;
+    s.active_draft = None;
     stash_draft(s, before.as_deref());
-    let after = s.active_session.clone();
+    let after = s.view_key();
     restore_draft(s, after.as_deref());
     persist_drafts(s);
     let _ = s.cmds.send(Cmd::SelectSession(after.clone()));
@@ -1413,6 +1494,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
     let mut hydrate = false;
     let mut refresh_mcp = false;
     let before_session = s.active_session.clone();
+    let before_view = s.view_key();
     let inner = event_payload(&event);
     let connection_restored = matches!(
         inner,
@@ -1506,8 +1588,18 @@ fn apply_event(s: &mut App, event: UiEvent) {
     );
     let after_session = s.active_session.clone();
     if before_session != after_session {
-        stash_draft(s, before_session.as_deref());
-        restore_draft(s, after_session.as_deref());
+        if after_session.is_some() {
+            s.active_draft = None;
+        } else if s.active_draft.is_none() {
+            s.active_draft = Some(state::new_draft_key());
+        }
+    }
+    let after_view = s.view_key();
+    if before_view != after_view {
+        stash_draft(s, before_view.as_deref());
+        restore_draft(s, after_view.as_deref());
+        persist_drafts(s);
+    } else if before_session != after_session {
         persist_drafts(s);
     }
     if connection_restored {
@@ -1626,6 +1718,7 @@ mod tests {
                 media: rhema_core::message::ImageMediaType::Png,
                 b64: "aGVsbG8=".to_owned(),
             }],
+            workspace: None,
         };
         let draft = draft_from_saved(saved.clone());
 
@@ -1633,7 +1726,7 @@ mod tests {
         assert_eq!(draft.pending.len(), 1);
         assert_eq!(draft.pending[0].name, "shot.png");
         assert_eq!(
-            saved_from_parts(&draft.composer.text, &draft.pending),
+            saved_from_parts(&draft.composer.text, &draft.pending, None),
             saved
         );
     }
@@ -1678,6 +1771,7 @@ mod tests {
         let mut queued = vec![state::QueuedPrompt {
             prompt: "second".to_owned(),
             sent: Vec::new(),
+            id: 0,
         }];
 
         reveal_user_bubble(&mut rows, &mut awaiting, &mut queued);
@@ -1715,10 +1809,12 @@ mod tests {
             state::QueuedPrompt {
                 prompt: "steer".to_owned(),
                 sent: Vec::new(),
+                id: 0,
             },
             state::QueuedPrompt {
                 prompt: "parked".to_owned(),
                 sent: Vec::new(),
+                id: 0,
             },
         ];
 

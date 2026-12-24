@@ -93,6 +93,7 @@ enum Cmd {
         session: String,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        prompt_id: u64,
     },
     Cancel(String),
     Resume(String),
@@ -213,6 +214,9 @@ struct Core {
     catalog_applied_id: u64,
     /// Prompts submitted from a draft that still has no agent session.
     draft_accepted: usize,
+    /// The session created for the current draft; empty-id follow-up
+    /// prompts may target it, but not a session the user switched to.
+    draft_session: Option<String>,
     /// The default model for new sessions, set from Settings → Models.
     /// Existing sessions keep their own models.
     default_model: Option<String>,
@@ -528,6 +532,7 @@ impl Acp {
             core.selection_epoch = core.selection_epoch.wrapping_add(1);
         }
         core.selected = session;
+        core.draft_session = None;
         core.pending_effort = None;
         if core.selected.is_some() {
             core.draft_model = None;
@@ -539,7 +544,16 @@ impl Acp {
     /// Idle. The UI renders its bubble below the live answer until its
     /// own Running update arrives.
     pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
-        self.submit_in(None, prompt, images);
+        self.submit_with_id(prompt, images, crate::state::next_prompt_id());
+    }
+
+    pub fn submit_with_id(
+        &self,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+        prompt_id: u64,
+    ) {
+        self.submit_in_with_id(None, prompt, images, prompt_id);
     }
 
     /// Sends a prompt to a named session, or the selected one when the
@@ -549,6 +563,16 @@ impl Acp {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+    ) {
+        self.submit_in_with_id(session, prompt, images, crate::state::next_prompt_id());
+    }
+
+    pub fn submit_in_with_id(
+        &self,
+        session: Option<String>,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+        prompt_id: u64,
     ) {
         let id = session.or_else(|| self.session_id()).unwrap_or_default();
         if id.is_empty() {
@@ -565,6 +589,7 @@ impl Acp {
                     session: String::new(),
                     prompt,
                     images,
+                    prompt_id,
                 })
                 .is_err()
             {
@@ -592,6 +617,7 @@ impl Acp {
                 session: id.clone(),
                 prompt,
                 images,
+                prompt_id,
             })
             .is_err()
         {
@@ -636,6 +662,7 @@ impl Acp {
         {
             let mut core = self.shared.core();
             core.selection_epoch = core.selection_epoch.wrapping_add(1);
+            core.draft_session = None;
             core.pending_effort = None;
             core.draft_model = None;
         }
@@ -670,6 +697,7 @@ impl Acp {
             core.pending_effort = Some(effort);
         }
         core.selected = None;
+        core.draft_session = None;
         core.current_workspace = Some(workspace);
         core.draft_model = None;
         core.selection_epoch = core.selection_epoch.wrapping_add(1);
@@ -1119,10 +1147,7 @@ async fn run_loop(
     // Without the steering marker, a second request for the same
     // session cannot be sent until its turn's Idle. Other sessions have
     // their own queues and keep running.
-    let mut parked: std::collections::HashMap<
-        String,
-        std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
-    > = std::collections::HashMap::new();
+    let mut parked: ParkedPrompts = std::collections::HashMap::new();
     let mut prompt_active: std::collections::HashSet<String> = std::collections::HashSet::new();
     // A non-steering prompt request stays open until its response lands;
     // the next parked prompt waits for both the response and the turn's
@@ -1183,27 +1208,55 @@ async fn run_loop(
                     break;
                 };
                 match cmd {
-                    Cmd::Submit { session, prompt, images } => {
+                    Cmd::Submit {
+                        session,
+                        prompt,
+                        images,
+                        prompt_id,
+                    } => {
                         let session = if session.is_empty() {
-                            let existing = {
+                            let draft = {
                                 let core = shared.core();
-                                core.selected
-                                    .clone()
-                                    .filter(|id| core.sessions.contains_key(id))
+                                if core.selected.is_none() {
+                                    Ok(None)
+                                } else if core.draft_session.is_some()
+                                    && core.draft_session == core.selected
+                                {
+                                    Ok(core.selected.clone())
+                                } else {
+                                    Err(())
+                                }
                             };
-                            if let Some(id) = existing {
-                                let mut core = shared.core();
-                                core.draft_accepted = core.draft_accepted.saturating_sub(1);
-                                let entry = core.session_mut(&id);
-                                entry.accepted = entry.accepted.saturating_add(1);
-                                entry.write_ms = crate::reduce::now_ms();
-                                drop(core);
-                                shared.refresh_busy();
-                                id
-                            } else {
-                                match start_session_for_prompt(cx, shared, &prompt, &images).await {
-                                    Some(id) => id,
-                                    None => continue,
+                            match draft {
+                                Ok(Some(id)) => {
+                                    let mut core = shared.core();
+                                    core.draft_accepted = core.draft_accepted.saturating_sub(1);
+                                    let entry = core.session_mut(&id);
+                                    entry.accepted = entry.accepted.saturating_add(1);
+                                    entry.write_ms = crate::reduce::now_ms();
+                                    drop(core);
+                                    shared.refresh_busy();
+                                    id
+                                }
+                                Ok(None) => {
+                                    match start_session_for_prompt(
+                                        cx, shared, &prompt, &images, prompt_id,
+                                    )
+                                    .await
+                                    {
+                                        Some(id) => id,
+                                        None => continue,
+                                    }
+                                }
+                                Err(()) => {
+                                    prompt_failed(
+                                        shared,
+                                        "",
+                                        prompt,
+                                        "no draft conversation is open".to_owned(),
+                                        prompt_id,
+                                    );
+                                    continue;
                                 }
                             }
                         } else {
@@ -1222,7 +1275,7 @@ async fn run_loop(
                             parked
                                 .entry(session)
                                 .or_default()
-                                .push_back((prompt, images));
+                                .push_back((prompt, images, prompt_id));
                         } else {
                             if !steering_supported {
                                 prompt_active.insert(session.clone());
@@ -1234,6 +1287,7 @@ async fn run_loop(
                                 session,
                                 prompt,
                                 images,
+                                prompt_id,
                                 &prompt_done_tx,
                             );
                         }
@@ -1253,15 +1307,11 @@ async fn run_loop(
                         }
                     }
                     Cmd::Cancel(session) => {
-                        let target = if session.is_empty() {
-                            shared.core().selected.clone().unwrap_or_default()
-                        } else {
-                            session
-                        };
-                        if !target.is_empty() {
-                            parked.remove(&target);
-                            if shared.core().sessions.contains_key(&target) {
-                                let _ = cx.send_notification(CancelSessionNotification::new(target));
+                        if !session.is_empty() {
+                            parked.remove(&session);
+                            if shared.core().sessions.contains_key(&session) {
+                                let _ =
+                                    cx.send_notification(CancelSessionNotification::new(session));
                             }
                         }
                     }
@@ -1320,6 +1370,7 @@ fn spawn_prompt(
     session: String,
     prompt: String,
     images: Vec<rhema_core::message::Image>,
+    prompt_id: u64,
     done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
     // Publish the prompt request before returning to the command loop.
@@ -1328,8 +1379,10 @@ fn spawn_prompt(
     // a spawned task that has not started yet.
     let prepared = if session.is_empty() || !shared.core().sessions.contains_key(&session) {
         Err("no session is open".to_owned())
-    } else if !images.is_empty() && !shared.core().images_supported {
-        Err("the agent does not accept image prompts".to_owned())
+    } else if !images.is_empty()
+        && let Err(error) = images_allowed_for_session(&shared.core(), &session)
+    {
+        Err(error.to_owned())
     } else {
         let mut blocks = Vec::new();
         if !prompt.is_empty() {
@@ -1348,7 +1401,7 @@ fn spawn_prompt(
     let response = match prepared {
         Ok(response) => response,
         Err(error) => {
-            prompt_failed(shared, &session, prompt, error);
+            prompt_failed(shared, &session, prompt, error, prompt_id);
             let _ = done.send((session, false));
             return;
         }
@@ -1364,6 +1417,7 @@ fn spawn_prompt(
                     &session,
                     prompt,
                     format!("the agent refused the prompt: {err}"),
+                    prompt_id,
                 );
                 false
             }
@@ -1372,6 +1426,11 @@ fn spawn_prompt(
     });
 }
 
+/// One prompt parked while its session's previous turn is open:
+/// text, inline images, and the desktop submission id.
+type ParkedPrompt = (String, Vec<rhema_core::message::Image>, u64);
+type ParkedPrompts = std::collections::HashMap<String, std::collections::VecDeque<ParkedPrompt>>;
+
 /// Starts the next parked prompt for a non-steering session when both the
 /// previous turn and its prompt response are finished. A failed prompt
 /// releases the queue via its completion outcome.
@@ -1379,10 +1438,7 @@ fn start_parked_prompt(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Arc<Shared>,
     session: &str,
-    parked: &mut std::collections::HashMap<
-        String,
-        std::collections::VecDeque<(String, Vec<rhema_core::message::Image>)>,
-    >,
+    parked: &mut ParkedPrompts,
     prompt_active: &mut std::collections::HashSet<String>,
     prompt_request_open: &mut std::collections::HashSet<String>,
     done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
@@ -1393,12 +1449,20 @@ fn start_parked_prompt(
     let next = parked
         .get_mut(session)
         .and_then(std::collections::VecDeque::pop_front);
-    let Some((prompt, images)) = next else {
+    let Some((prompt, images, prompt_id)) = next else {
         return;
     };
     prompt_active.insert(session.to_owned());
     prompt_request_open.insert(session.to_owned());
-    spawn_prompt(cx, shared, session.to_owned(), prompt, images, done);
+    spawn_prompt(
+        cx,
+        shared,
+        session.to_owned(),
+        prompt,
+        images,
+        prompt_id,
+        done,
+    );
 }
 
 /// The live-work extension carried by `session/status`. Versioned so a
@@ -1576,10 +1640,7 @@ async fn catalog_request(
         .sessions
         .get(&session_id)
         .and_then(|entry| entry.model.clone());
-    let preferred = shared
-        .core()
-        .draft_model_choice()
-        .map(str::to_owned);
+    let preferred = shared.core().draft_model_choice().map(str::to_owned);
     let request = crate::catalog::Request {
         session_id: session_id.clone(),
     };
@@ -1751,17 +1812,24 @@ async fn mcp_request(
 }
 
 /// Releases one acceptance and removes its bubble after a refusal.
-fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String) {
+fn prompt_failed(shared: &Shared, session: &str, prompt: String, error: String, prompt_id: u64) {
     {
         let mut core = shared.core();
         if session.is_empty() {
             core.draft_accepted = core.draft_accepted.saturating_sub(1);
+            if core.selected.is_none() {
+                core.draft_session = None;
+            }
         } else if let Some(entry) = core.sessions.get_mut(session) {
             entry.accepted = entry.accepted.saturating_sub(1);
         }
     }
     shared.refresh_busy();
-    let event = UiEvent::PromptFailed { prompt, error };
+    let event = UiEvent::PromptFailed {
+        prompt,
+        error,
+        id: prompt_id,
+    };
     if session.is_empty() {
         shared.emit(event);
     } else {
@@ -1777,6 +1845,7 @@ async fn draft_session(shared: &Shared, workspace: Option<PathBuf>) {
     let model = {
         let mut core = shared.core();
         core.selected = None;
+        core.draft_session = None;
         core.current_workspace = Some(workspace.clone());
         core.draft_model = None;
         core.draft_model_choice().map(str::to_owned)
@@ -1796,6 +1865,7 @@ async fn start_session_for_prompt(
     shared: &Shared,
     prompt: &str,
     images: &[rhema_core::message::Image],
+    prompt_id: u64,
 ) -> Option<String> {
     if !images.is_empty() && !shared.core().images_supported {
         prompt_failed(
@@ -1803,6 +1873,7 @@ async fn start_session_for_prompt(
             "",
             prompt.to_owned(),
             "the agent does not accept image prompts".to_owned(),
+            prompt_id,
         );
         return None;
     }
@@ -1820,6 +1891,7 @@ async fn start_session_for_prompt(
                 "",
                 prompt.to_owned(),
                 format!("session/new failed: {err}"),
+                prompt_id,
             );
             return None;
         }
@@ -1908,6 +1980,17 @@ async fn start_session_for_prompt(
             core.session_mut(&id).options = options;
         }
     }
+    if !images.is_empty() {
+        let allowed = {
+            let core = shared.core();
+            images_allowed_for_session(&core, &id)
+        };
+        if let Err(error) = allowed {
+            shared.core().sessions.remove(&id);
+            prompt_failed(shared, "", prompt.to_owned(), error.to_owned(), prompt_id);
+            return None;
+        }
+    }
     let (model, thinking, cost, still_selected) = {
         let mut core = shared.core();
         core.draft_accepted = core.draft_accepted.saturating_sub(1);
@@ -1916,6 +1999,7 @@ async fn start_session_for_prompt(
             core.pending_effort = None;
             core.draft_model = None;
             core.selected = Some(id.clone());
+            core.draft_session = Some(id.clone());
             core.current_workspace = Some(workspace.clone());
         }
         let entry = core.session_mut(&id);
@@ -2397,6 +2481,28 @@ async fn switch_effort(
     }
 }
 
+/// Whether the ACP agent and the session's selected model both accept
+/// image blocks. Unknown model metadata stays permissive, matching the
+/// UI's treatment of an unspecified capability.
+fn images_allowed_for_session(core: &Core, session: &str) -> Result<(), &'static str> {
+    if !core.images_supported {
+        return Err("the agent does not accept image prompts");
+    }
+    let Some(entry) = core.sessions.get(session) else {
+        return Ok(());
+    };
+    if let Some(current) = entry.model.as_deref()
+        && let Some(select) = select_of(&entry.options, "model")
+        && let Some(option) = select_options(&select)
+            .into_iter()
+            .find(|option| option.value.0.as_ref() == current)
+        && model_card(option).2.supports_vision == Some(false)
+    {
+        return Err("the selected model does not accept image prompts");
+    }
+    Ok(())
+}
+
 /// The backend chip's facts, off the session's selects.
 fn emit_backend(shared: &Shared, session: &str) {
     let info = {
@@ -2793,13 +2899,22 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
         SessionUpdate::SessionInfoUpdate(update) => {
             // The generated title arrives before (or without) a refreshed
             // list; push it now so an open sidebar row does not miss it.
-            if let MaybeUndefined::Value(title) = update.title
-                && !title.trim().is_empty()
-            {
-                shared.emit(UiEvent::SessionTitleChanged {
-                    session: session.to_owned(),
-                    title,
-                });
+            // Explicit null clears the agent title; undefined leaves it.
+            match update.title {
+                MaybeUndefined::Undefined => {}
+                MaybeUndefined::Null => {
+                    shared.emit(UiEvent::SessionTitleChanged {
+                        session: session.to_owned(),
+                        title: None,
+                    });
+                }
+                MaybeUndefined::Value(title) => {
+                    let title = title.trim();
+                    shared.emit(UiEvent::SessionTitleChanged {
+                        session: session.to_owned(),
+                        title: (!title.is_empty()).then(|| title.to_owned()),
+                    });
+                }
             }
             // The activity stamp moved: the sidebar re-reads.
             let _ = shared.cmds.send(Cmd::List);
@@ -3013,25 +3128,160 @@ fn replay_user_message(shared: &Shared, message: agent_client_protocol::v2::sche
 /// row, in-progress content streams into it, the completed update
 /// closes it with the full output, the error mark, and the raw
 /// arguments the row's title renders from.
+#[derive(Debug, Clone)]
+enum FieldPatch<T> {
+    Omitted,
+    Clear,
+    Value(T),
+}
+
+fn patch<T>(value: MaybeUndefined<T>) -> FieldPatch<T> {
+    match value {
+        MaybeUndefined::Undefined => FieldPatch::Omitted,
+        MaybeUndefined::Null => FieldPatch::Clear,
+        MaybeUndefined::Value(value) => FieldPatch::Value(value),
+    }
+}
+
+impl<T> FieldPatch<T> {
+    fn map<U>(self, f: impl FnOnce(T) -> U) -> FieldPatch<U> {
+        match self {
+            FieldPatch::Omitted => FieldPatch::Omitted,
+            FieldPatch::Clear => FieldPatch::Clear,
+            FieldPatch::Value(value) => FieldPatch::Value(f(value)),
+        }
+    }
+}
+
+fn emit_tool_meta(
+    shared: &Shared,
+    session: &str,
+    id: &str,
+    name: &FieldPatch<String>,
+    title: &FieldPatch<String>,
+) {
+    let name = match name {
+        FieldPatch::Omitted => None,
+        FieldPatch::Clear => Some("tool".to_owned()),
+        FieldPatch::Value(name) if !name.trim().is_empty() => Some(name.clone()),
+        FieldPatch::Value(_) => None,
+    };
+    let title = match title {
+        FieldPatch::Omitted => None,
+        FieldPatch::Clear => Some(String::new()),
+        FieldPatch::Value(title) => Some(title.clone()),
+    };
+    if name.is_some() || title.is_some() {
+        shared.emit_session(
+            session,
+            UiEvent::ToolCallName {
+                id: id.to_owned(),
+                name: name.unwrap_or_default(),
+                title,
+            },
+        );
+    }
+}
+
+fn meta_needs_followup(name: &FieldPatch<String>, title: &FieldPatch<String>) -> bool {
+    matches!(name, FieldPatch::Clear)
+        || matches!(title, FieldPatch::Clear)
+        || matches!(title, FieldPatch::Value(title) if title.trim().is_empty())
+}
+
+fn emit_tool_args(
+    shared: &Shared,
+    session: &str,
+    id: &str,
+    raw_input: &FieldPatch<serde_json::Value>,
+) {
+    match raw_input {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => shared.emit_session(
+            session,
+            UiEvent::ToolCallArgsDelta {
+                id: id.to_owned(),
+                delta: String::new(),
+                replace: true,
+            },
+        ),
+        FieldPatch::Value(value) => shared.emit_session(
+            session,
+            UiEvent::ToolCallArgsDelta {
+                id: id.to_owned(),
+                delta: value.to_string(),
+                replace: true,
+            },
+        ),
+    }
+}
+
+fn emit_tool_output(shared: &Shared, session: &str, id: &str, content: &FieldPatch<Vec<String>>) {
+    match content {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => shared.emit_session(
+            session,
+            UiEvent::ToolOutputDelta {
+                id: id.to_owned(),
+                chunk: String::new(),
+                replace: true,
+            },
+        ),
+        FieldPatch::Value(chunks) => shared.emit_session(
+            session,
+            UiEvent::ToolOutputDelta {
+                id: id.to_owned(),
+                chunk: chunks.join("\n"),
+                replace: true,
+            },
+        ),
+    }
+}
+
+fn emit_tool_exit(
+    shared: &Shared,
+    session: &str,
+    id: &str,
+    raw_output: &FieldPatch<serde_json::Value>,
+) {
+    match raw_output {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => shared.emit_session(
+            session,
+            UiEvent::ToolExit {
+                id: id.to_owned(),
+                code: None,
+            },
+        ),
+        FieldPatch::Value(value) => shared.emit_session(
+            session,
+            UiEvent::ToolExit {
+                id: id.to_owned(),
+                code: exit_code(Some(value)),
+            },
+        ),
+    }
+}
+
+/// One tool call update, live or replayed. ACP fields are patches: omitted
+/// keeps the previous value, explicit null clears it, and a value replaces it.
 fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
     let id = update.tool_call_id.0.as_ref().to_owned();
-    // ACP status has patch semantics: omitted leaves an existing call's
-    // status unchanged (pending for a new call), null resets to pending.
     let status = match &update.status {
         MaybeUndefined::Undefined => None,
         MaybeUndefined::Null => Some(ToolCallStatus::Pending),
         MaybeUndefined::Value(status) => Some(status.clone()),
     };
-    let name = into_value(update.name.clone());
-    let content: Vec<String> = match into_value(update.content.clone()) {
-        Some(blocks) => blocks.iter().filter_map(text_content).collect(),
-        None => Vec::new(),
-    };
-    let raw_input = into_value(update.raw_input.clone());
-    let raw_output = into_value(update.raw_output.clone());
-    let title = into_value(update.title.clone());
-    let has_display = name.as_ref().is_some_and(|name| !name.trim().is_empty())
-        || title.as_ref().is_some_and(|title| !title.trim().is_empty());
+    let name = patch(update.name.clone());
+    let title = patch(update.title.clone());
+    let content = patch(update.content.clone()).map(|blocks| {
+        blocks
+            .iter()
+            .filter_map(text_content)
+            .collect::<Vec<String>>()
+    });
+    let raw_input = patch(update.raw_input.clone());
+    let raw_output = patch(update.raw_output.clone());
     let completed = status
         .as_ref()
         .is_some_and(|status| matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed));
@@ -3043,40 +3293,36 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
         );
         return;
     }
+    let start_name = match &name {
+        FieldPatch::Value(name) if !name.trim().is_empty() => name.clone(),
+        _ => "tool".to_owned(),
+    };
+    let start_title = match &title {
+        FieldPatch::Value(title) if !title.trim().is_empty() => Some(title.clone()),
+        _ => None,
+    };
     match status {
-        // Omitted status is a patch, not a discarded update: a new call
-        // defaults to pending, an existing one keeps its state. Name/title
-        // patches and streamed content must still reach the row.
         None => {
-            if has_display {
-                shared.emit_session(
-                    session,
-                    UiEvent::ToolCallName {
-                        id: id.clone(),
-                        name: name.unwrap_or_default(),
-                        title,
-                    },
-                );
-            }
-            for chunk in content {
-                shared.emit_session(
-                    session,
-                    UiEvent::ToolOutputDelta {
-                        id: id.clone(),
-                        chunk,
-                    },
-                );
-            }
+            emit_tool_meta(shared, session, &id, &name, &title);
+            emit_tool_args(shared, session, &id, &raw_input);
+            emit_tool_output(shared, session, &id, &content);
+            emit_tool_exit(shared, session, &id, &raw_output);
         }
         Some(ToolCallStatus::Pending) => {
             shared.emit_session(
                 session,
                 UiEvent::ToolCallStart {
-                    id,
-                    name: name.unwrap_or_else(|| "tool".to_owned()),
-                    title,
+                    id: id.clone(),
+                    name: start_name,
+                    title: start_title,
                 },
             );
+            if meta_needs_followup(&name, &title) {
+                emit_tool_meta(shared, session, &id, &name, &title);
+            }
+            emit_tool_args(shared, session, &id, &raw_input);
+            emit_tool_output(shared, session, &id, &content);
+            emit_tool_exit(shared, session, &id, &raw_output);
         }
         Some(ToolCallStatus::InProgress) => {
             // Upsert the running row first: a first-seen in-progress
@@ -3085,69 +3331,59 @@ fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate) {
                 session,
                 UiEvent::ToolCallStart {
                     id: id.clone(),
-                    name: name.unwrap_or_else(|| "tool".to_owned()),
-                    title,
+                    name: start_name,
+                    title: start_title,
                 },
             );
-            for chunk in content {
-                shared.emit_session(
-                    session,
-                    UiEvent::ToolOutputDelta {
-                        id: id.clone(),
-                        chunk,
-                    },
-                );
+            if meta_needs_followup(&name, &title) {
+                emit_tool_meta(shared, session, &id, &name, &title);
             }
+            emit_tool_args(shared, session, &id, &raw_input);
+            emit_tool_output(shared, session, &id, &content);
+            emit_tool_exit(shared, session, &id, &raw_output);
         }
         _ if completed => {
-            // Names and titles land before the result closes the row.
-            if has_display {
-                shared.emit_session(
-                    session,
-                    UiEvent::ToolCallName {
-                        id: id.clone(),
-                        name: name.unwrap_or_default(),
-                        title,
-                    },
-                );
-            }
-            // The row's arguments land once, complete, before the
-            // result closes it.
-            if let Some(args) = raw_input.as_ref() {
-                shared.emit_session(
-                    session,
-                    UiEvent::ToolCallArgsDelta {
-                        id: id.clone(),
-                        delta: args.to_string(),
-                    },
-                );
-            }
+            emit_tool_meta(shared, session, &id, &name, &title);
+            emit_tool_args(shared, session, &id, &raw_input);
+            emit_tool_exit(shared, session, &id, &raw_output);
+            let (result_content, content_present) = match &content {
+                FieldPatch::Omitted => (String::new(), false),
+                FieldPatch::Clear => (String::new(), true),
+                FieldPatch::Value(chunks) => (chunks.join("\n"), true),
+            };
+            let (code, exit_present) = match &raw_output {
+                FieldPatch::Omitted => (None, false),
+                FieldPatch::Clear => (None, true),
+                FieldPatch::Value(value) => (exit_code(Some(value)), true),
+            };
             shared.emit_session(
                 session,
                 UiEvent::ToolResult {
                     id,
-                    content: content.join("\n"),
+                    content: result_content,
+                    content_present,
                     is_error,
-                    code: exit_code(raw_output.as_ref()),
+                    code,
+                    exit_present,
                 },
             );
         }
         _ => {}
     }
 }
+
 /// Fills the replay buffer's tool row: a pending call opens it (the
-/// replay announces calls before their results), later updates close
-/// it.
+/// replay announces calls before their results), later updates patch it.
 #[allow(clippy::too_many_arguments)]
 fn replay_tool(
     shared: &Shared,
     id: &str,
-    name: Option<String>,
-    title: Option<String>,
+    name: FieldPatch<String>,
+    title: FieldPatch<String>,
     status: Option<ToolCallStatus>,
-    content: Vec<String>,
-    raw_input: Option<serde_json::Value>,
-    raw_output: Option<serde_json::Value>,
+    content: FieldPatch<Vec<String>>,
+    raw_input: FieldPatch<serde_json::Value>,
+    raw_output: FieldPatch<serde_json::Value>,
 ) {
     let mut core = shared.core();
     let Core {
@@ -3171,11 +3407,14 @@ fn replay_tool(
             let index = rows.len();
             rows.push(Row::Tool(ToolRow {
                 id: id.to_owned(),
-                name: name
-                    .clone()
-                    .filter(|name| !name.trim().is_empty())
-                    .unwrap_or_else(|| "tool".to_owned()),
-                title: title.clone().filter(|title| !title.trim().is_empty()),
+                name: match &name {
+                    FieldPatch::Value(name) if !name.trim().is_empty() => name.clone(),
+                    _ => "tool".to_owned(),
+                },
+                title: match &title {
+                    FieldPatch::Value(title) if !title.trim().is_empty() => Some(title.clone()),
+                    _ => None,
+                },
                 args: String::new(),
                 output: String::new(),
                 exit: None,
@@ -3189,26 +3428,35 @@ fn replay_tool(
             row
         }
     };
-    if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-        row.name = name;
+    match &name {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => row.name = "tool".to_owned(),
+        FieldPatch::Value(name) if !name.trim().is_empty() => row.name = name.clone(),
+        FieldPatch::Value(_) => {}
     }
-    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-        row.title = Some(title);
+    match &title {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => row.title = None,
+        FieldPatch::Value(title) if title.trim().is_empty() => row.title = None,
+        FieldPatch::Value(title) => row.title = Some(title.clone()),
     }
-    if let Some(args) = &raw_input {
-        row.args = args.to_string();
+    match &raw_input {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => row.args.clear(),
+        FieldPatch::Value(value) => row.args = value.to_string(),
     }
-    match status {
-        Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
-            row.output = content.join("\n");
-            row.error = matches!(status, Some(ToolCallStatus::Failed));
-            row.exit = exit_code(raw_output.as_ref());
-        }
-        Some(ToolCallStatus::InProgress) => {
-            row.output.push_str(&content.join("\n"));
-        }
-        Some(ToolCallStatus::Pending) | None => {}
-        _ => {}
+    match &raw_output {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => row.exit = None,
+        FieldPatch::Value(value) => row.exit = exit_code(Some(value)),
+    }
+    match content {
+        FieldPatch::Omitted => {}
+        FieldPatch::Clear => row.output.clear(),
+        FieldPatch::Value(chunks) => row.output = chunks.join("\n"),
+    }
+    if let Some(ToolCallStatus::Completed | ToolCallStatus::Failed) = status {
+        row.error = matches!(status, Some(ToolCallStatus::Failed));
     }
 }
 
@@ -5428,8 +5676,7 @@ mod tests {
                     .title("cat a-file")
                     .status(ToolCallStatus::Pending)
                     .raw_input(serde_json::json!({"command": "cat a-file"})),
-            )))
-            .into(),
+            ))),
         ));
         let response = permission(&shared, &request);
         assert_eq!(selected_option(response.outcome), "option-0");
@@ -5728,6 +5975,7 @@ mod tests {
             UiEvent::ToolOutputDelta { .. } => "ToolOutputDelta",
             UiEvent::ToolStatusNote { .. } => "ToolStatusNote",
             UiEvent::ToolResult { .. } => "ToolResult",
+            UiEvent::ToolExit { .. } => "ToolExit",
             UiEvent::Usage(_) => "Usage",
             UiEvent::RetryWait { .. } => "RetryWait",
             UiEvent::StepEnd { .. } => "StepEnd",

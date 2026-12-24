@@ -37,6 +37,9 @@ impl PendingImage {
 pub struct ComposerDraft {
     pub composer: TextEdit,
     pub pending: Vec<PendingImage>,
+    /// The project a temporary draft belongs to; session drafts use their
+    /// session's workspace and leave this empty.
+    pub workspace: Option<std::path::PathBuf>,
 }
 
 /// The settings sheet's UI state.
@@ -811,6 +814,16 @@ pub struct SessionMenu {
     pub point: rune::PointerPress,
 }
 
+/// Whether a draft key is a local temporary new-conversation draft.
+pub fn is_temp_draft_key(key: &str) -> bool {
+    key.starts_with("draft:")
+}
+
+/// Allocates a fresh temporary draft key.
+pub fn new_draft_key() -> String {
+    format!("draft:{:x}", rhema_desktop_backend::state::next_prompt_id())
+}
+
 /// The whole window state. Shared fields are reached through `Deref`;
 /// chrome and edit controls remain local to this window.
 pub struct App {
@@ -840,8 +853,12 @@ pub struct App {
     pub focused_once: bool,
     pub test_prompt: Option<String>,
     pub pending: Vec<PendingImage>,
-    /// Unsent composer text and attachments, keyed by session id.
+    /// Unsent composer text and attachments, keyed by session id. Temporary
+    /// new-conversation drafts use `draft:` keys and vanish when emptied.
     pub drafts: HashMap<String, ComposerDraft>,
+    /// The local `draft:` key backing a new-conversation view while no
+    /// backend session is selected.
+    pub active_draft: Option<String>,
     /// The draft map this window last wrote to disk, so a save merges
     /// only this window's changes into another window's drafts.
     pub saved_drafts_on_disk:
@@ -895,6 +912,107 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// The draft key or session id this window currently shows.
+    pub fn view_key(&self) -> Option<String> {
+        self.active_session
+            .clone()
+            .or_else(|| self.active_draft.clone())
+    }
+
+    /// The sidebar rows for this window: backend sessions plus this
+    /// window's temporary new-conversation drafts. A draft has no agent
+    /// session and disappears when its composer is empty.
+    pub fn sidebar_sessions(&self) -> Vec<SessionRow> {
+        let mut rows = self.backend_state.sidebar_sessions();
+        let has_row = |rows: &[SessionRow], key: &str| {
+            rows.iter().any(|row| row.path.to_string_lossy() == key)
+        };
+        let has_content = |composer: &TextEdit, pending: &[PendingImage]| {
+            !composer.text.trim().is_empty() || !pending.is_empty()
+        };
+        let title = |text: &str| {
+            text.lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "New conversation".to_owned())
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|time| time.as_millis() as u64)
+            .unwrap_or(0);
+        let mut extra = Vec::new();
+        if self.active_session.is_none()
+            && let Some(key) = self.active_draft.as_deref()
+            && has_content(&self.composer, &self.pending)
+            && !has_row(&rows, key)
+        {
+            extra.push(SessionRow {
+                path: std::path::PathBuf::from(key),
+                title: title(&self.composer.text),
+                saved_ms: now,
+                active: true,
+                workspace: Some(self.cfg.workspace.clone()),
+            });
+        }
+        let mut draft_keys: Vec<&String> = self
+            .drafts
+            .iter()
+            .filter(|(key, draft)| {
+                is_temp_draft_key(key) && has_content(&draft.composer, &draft.pending)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        draft_keys.sort();
+        for key in draft_keys {
+            if has_row(&rows, key)
+                || extra
+                    .iter()
+                    .any(|row: &SessionRow| row.path == std::path::Path::new(key))
+            {
+                continue;
+            }
+            let draft = &self.drafts[key];
+            extra.push(SessionRow {
+                path: std::path::PathBuf::from(key),
+                title: title(&draft.composer.text),
+                saved_ms: now,
+                active: self.active_session.is_none()
+                    && self.active_draft.as_deref() == Some(key.as_str()),
+                workspace: Some(
+                    draft
+                        .workspace
+                        .clone()
+                        .unwrap_or_else(|| self.cfg.workspace.clone()),
+                ),
+            });
+        }
+        rows.extend(extra);
+        rows
+    }
+
+    /// Whether `id` is open in this window. Temporary new-conversation
+    /// drafts count while their local composer holds content.
+    pub fn is_session_open(&self, id: &str) -> bool {
+        if is_temp_draft_key(id) {
+            return self.active_draft.as_deref() == Some(id) || self.drafts.contains_key(id);
+        }
+        self.backend_state.is_session_open(id)
+    }
+
+    /// Whether session `id` has an unsent composer prompt or attachment.
+    /// This includes the active temporary draft, which has no backend id.
+    pub fn session_has_draft(&self, id: &str) -> bool {
+        let active = self.active_session.as_deref() == Some(id)
+            || (self.active_session.is_none() && self.active_draft.as_deref() == Some(id));
+        if active {
+            return !self.composer.text.trim().is_empty() || !self.pending.is_empty();
+        }
+        self.drafts.get(id).is_some_and(|draft| {
+            !draft.composer.text.trim().is_empty() || !draft.pending.is_empty()
+        })
+    }
+
     /// Reconnects the active environment now, or rebuilds the local backend.
     /// Resets the automatic retry ladder so the user gets a fresh attempt.
     pub fn refresh_connection(&mut self) {
@@ -1021,16 +1139,6 @@ impl App {
     /// Closes the inline rename field without saving the edit.
     pub fn cancel_session_rename(&mut self) {
         self.renaming_session = None;
-    }
-
-    /// Whether session `id` has an unsent composer prompt or attachment.
-    pub fn session_has_draft(&self, id: &str) -> bool {
-        if self.active_session.as_deref() == Some(id) {
-            return !self.composer.text.trim().is_empty() || !self.pending.is_empty();
-        }
-        self.drafts.get(id).is_some_and(|draft| {
-            !draft.composer.text.trim().is_empty() || !draft.pending.is_empty()
-        })
     }
 
     /// Opens `image` in the full-window preview, fitted.
