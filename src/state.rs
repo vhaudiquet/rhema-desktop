@@ -896,6 +896,13 @@ pub struct App {
     /// The last host network reachability reported by the window, used to
     /// refresh a dropped remote attachment when the network returns.
     pub network_online: Option<bool>,
+    /// A message from opening a new project, shown as a toast.
+    pub project_error: Option<String>,
+    /// The result of the standalone macOS folder picker running on its own
+    /// thread, checked once per poll.
+    #[cfg(target_os = "macos")]
+    pub project_picker:
+        Option<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
 }
 
 /// Delays before the three automatic reconnect attempts after the active

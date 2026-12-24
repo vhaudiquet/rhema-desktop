@@ -80,6 +80,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     workspace_popover(s, &t, &k, &mut overlays);
     image_preview(s, cx, &k, &mut overlays);
     crate::commands::palette(s, &t, &k, &mut overlays);
+    if let Some(message) = &s.project_error {
+        let toast = rune_kit::Toast::new("project-error", "Cannot open project")
+            .description(message.clone())
+            .icon(&k, &icons::INFO)
+            .on_close(|s: &mut App| s.project_error = None)
+            .build(&k);
+        overlays.push(rune_kit::ToastRegion::new().toast(toast).build(&k));
+    }
     root(shell, overlays)
 }
 

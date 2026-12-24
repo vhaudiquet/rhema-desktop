@@ -806,6 +806,9 @@ fn initial_state(
         reconnect_attempt: 0,
         reconnect_due: None,
         network_online: None,
+        project_error: None,
+        #[cfg(target_os = "macos")]
+        project_picker: None,
     }
 }
 
@@ -1256,6 +1259,28 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
 /// Drains the worker's event feed before every frame's input routes.
 fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    #[cfg(target_os = "macos")]
+    if let Some(receiver) = s.project_picker.take() {
+        match receiver.try_recv() {
+            Ok(Ok(Some(folder))) => {
+                let folder = folder.canonicalize().unwrap_or(folder);
+                crate::open_new_session(s, Some(folder));
+                changed = true;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(message)) => {
+                s.project_error = Some(message);
+                changed = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                s.project_picker = Some(receiver);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                s.project_error = Some("The folder picker closed unexpectedly.".to_owned());
+                changed = true;
+            }
+        }
+    }
     if s.markdown_images.poll() {
         changed = true;
     }
@@ -1351,7 +1376,9 @@ fn new_session_block(s: &App) -> Option<&'static str> {
 
 /// Lets the user pick a folder for a fresh conversation in another project.
 pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
+    s.project_error = None;
     if let Some(text) = new_session_block(s) {
+        s.project_error = Some(text.to_owned());
         s.notices.push(state::Notice {
             text: text.to_owned(),
             kind: state::NoticeKind::Info,
@@ -1359,28 +1386,64 @@ pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
         return;
     }
     if s.active_environment().is_some() {
+        let text = "Open a new project is only available on this machine.".to_owned();
+        s.project_error = Some(text.clone());
         s.notices.push(state::Notice {
-            text: "Open a new project is only available on this machine.".to_owned(),
+            text,
             kind: state::NoticeKind::Info,
         });
         return;
     }
-    let options = rune::FileDialogOptions {
-        title: "Open a new project".into(),
-        directory: Some(s.cfg.workspace.clone()),
-        ..Default::default()
-    };
-    tx.open_folder(options, |s: &mut App, result, _tx| match result {
-        Ok(Some(folder)) => {
-            let folder = folder.canonicalize().unwrap_or(folder);
-            open_new_session(s, Some(folder));
+    #[cfg(target_os = "macos")]
+    {
+        // Rune's async folder dialog presents as a window sheet, which can fail
+        // to show in this app. Run rfd's synchronous panel on its own thread:
+        // rfd dispatches the NSOpenPanel's modal loop to the main queue and
+        // returns the choice here, without blocking the window's event loop.
+        let _ = tx;
+        if s.project_picker.is_some() {
+            return;
         }
-        Ok(None) => {}
-        Err(err) => s.notices.push(state::Notice {
-            text: format!("cannot open the folder picker: {err}"),
-            kind: state::NoticeKind::Error,
-        }),
-    });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let start = s.cfg.workspace.clone();
+        let waker = s.waker.clone();
+        std::thread::spawn(move || {
+            let picked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rfd::FileDialog::new()
+                    .set_title("Open a new project")
+                    .set_directory(&start)
+                    .pick_folder()
+            }))
+            .map_err(|_| "The folder picker could not open.".to_owned());
+            let _ = sender.send(picked);
+            crate::state::wake(&waker);
+        });
+        s.project_picker = Some(receiver);
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let options = rune::FileDialogOptions {
+            title: "Open a new project".into(),
+            directory: Some(s.cfg.workspace.clone()),
+            ..Default::default()
+        };
+        tx.open_folder(options, |s: &mut App, result, _tx| match result {
+            Ok(Some(folder)) => {
+                let folder = folder.canonicalize().unwrap_or(folder);
+                open_new_session(s, Some(folder));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let text = format!("cannot open the folder picker: {err}");
+                s.project_error = Some(text.clone());
+                s.notices.push(state::Notice {
+                    text,
+                    kind: state::NoticeKind::Error,
+                });
+            }
+        });
+    }
 }
 
 /// Switches to a new conversation draft in the current project or the
