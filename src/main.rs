@@ -1368,7 +1368,6 @@ pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
     let options = rune::FileDialogOptions {
         title: "Open a new project".into(),
         directory: Some(s.cfg.workspace.clone()),
-        confirm_label: Some("Open project".into()),
         ..Default::default()
     };
     tx.open_folder(options, |s: &mut App, result, _tx| match result {
