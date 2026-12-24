@@ -17,6 +17,11 @@ pub(crate) const TITLEBAR_H: f32 = 44.0;
 const SIDEBAR_W: f32 = 264.0;
 const HAIR: f32 = 1.0;
 const STATUS_H: f32 = 30.0;
+/// The widest the conversation text and composer grow before the main
+/// pane centres them.
+const MESSAGE_COLUMN_W: f32 = 720.0;
+const MESSAGE_PAD_X: f32 = 20.0;
+const MESSAGE_FRAME_W: f32 = MESSAGE_COLUMN_W + 2.0 * MESSAGE_PAD_X;
 
 /// The frame the app renders.
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
@@ -1380,9 +1385,11 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
     let mut content = col()
         .key("transcript-content")
         .w_full()
+        .max_w(MESSAGE_FRAME_W)
+        .self_center()
         .min_w(0.0)
         .selection_group(true)
-        .px(20.0)
+        .px(MESSAGE_PAD_X)
         .pt(space::S3)
         .pb(space::S3);
     if s.rows.is_empty() && s.live.is_none() && !s.turn_pending() && s.activity.is_empty() {
@@ -1891,7 +1898,9 @@ fn live_activity(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let mut rows = col()
         .key("live-activity-content")
         .w_full()
-        .px(20.0)
+        .max_w(MESSAGE_FRAME_W)
+        .self_center()
+        .px(MESSAGE_PAD_X)
         .pt(space::S2)
         .gap(4.0);
     for subagent in &s.activity.subagents {
@@ -2121,13 +2130,15 @@ fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     col()
         .key("composer")
         .w_full()
-        .px(16.0)
+        .px(MESSAGE_PAD_X)
         .pt(space::S3)
         .pb(space::S2)
         .child(
             col()
                 .key("composer-box")
                 .w_full()
+                .max_w(MESSAGE_COLUMN_W)
+                .self_center()
                 .pl(space::S2)
                 .pr(6.0)
                 .py(6.0)
