@@ -937,6 +937,7 @@ impl Worker {
         let before_ui = std::mem::take(&mut self.prefs_from_ui);
         let prefs_before = self.prefs.clone();
         self.prefs.appearance = incoming.appearance;
+        self.prefs.colors = incoming.colors.clone();
         self.prefs.sidebar_open = incoming.sidebar_open;
         self.prefs.collapsed_workspaces = diff_string_list(
             &before_ui.collapsed_workspaces,

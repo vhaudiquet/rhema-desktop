@@ -135,6 +135,20 @@ fn main() {
             s.settings.section = crate::state::SettingsSection::Appearance;
             s.settings.font_picker = true;
         }),
+        ("colors", |s: &mut App| {
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Appearance;
+            s.settings.colors_picker = true;
+        }),
+        ("colors-light", |s: &mut App| {
+            s.appearance = palette::Appearance::Light;
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Appearance;
+            s.settings.colors_picker = true;
+        }),
+        ("dracula", |s: &mut App| {
+            s.colors = palette::Palette::Dracula;
+        }),
         ("settings-about", |s: &mut App| {
             s.settings_open = true;
             s.settings.section = crate::state::SettingsSection::About;
@@ -777,6 +791,7 @@ fn initial_state(
 ) -> App {
     let sidebar_open = prefs.sidebar_open.unwrap_or(true);
     let appearance = prefs.appearance.unwrap_or(palette::Appearance::Dark);
+    let colors = palette::initial_palette(prefs.colors.as_deref(), &cfg.doc.rest);
     let content_size = prefs.content_size.unwrap_or(view::CONTENT_SIZE_DEFAULT);
     let saved_drafts_on_disk = config::load_drafts(&cfg.home);
     let drafts = saved_drafts_on_disk
@@ -800,6 +815,7 @@ fn initial_state(
         sidebar_open,
         sidebar_active_only: false,
         appearance,
+        colors,
         composer: rune::TextEdit::default(),
         settings_open: false,
         settings: state::SettingsUi {
@@ -2122,6 +2138,18 @@ pub(crate) fn save_ui_prefs(s: &mut App) {
     s.prefs = merged.clone();
     s.prefs_base = merged.clone();
     let _ = s.cmds.send(Cmd::PrefsChanged(Box::new(merged)));
+}
+
+/// Switches the color palette and saves the choice beside the config.
+pub(crate) fn set_colors(s: &mut App, colors: palette::Palette) {
+    if s.colors == colors {
+        return;
+    }
+    s.colors = colors;
+    let mut prefs = s.prefs.clone();
+    prefs.colors = Some(colors.stored_name().to_owned());
+    s.prefs = prefs;
+    save_ui_prefs(s);
 }
 
 fn now_ms() -> u64 {

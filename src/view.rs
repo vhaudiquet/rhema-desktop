@@ -13,7 +13,7 @@ use rune_kit::{
 };
 
 use crate::icons;
-use crate::palette::{self, Appearance, Theme};
+use crate::palette::{self, Palette, Theme};
 use crate::state::{App, CatalogState, LiveJob, LiveSubagent, Row, SettingsSection};
 
 pub(crate) const TITLEBAR_H: f32 = 44.0;
@@ -257,10 +257,18 @@ fn image_preview(s: &App, cx: &mut Cx<App>, k: &rune_kit::Kit, layer: &mut Vec<E
 }
 
 fn theme_of(s: &App) -> Theme {
-    match s.appearance {
-        Appearance::Dark => palette::dark(),
-        Appearance::Light => palette::light(),
-    }
+    let (m3_source, custom) = if matches!(s.colors, Palette::M3You | Palette::Custom) {
+        palette::config_inputs(&s.cfg.doc.rest)
+    } else {
+        (None, None)
+    };
+    s.colors.theme(
+        s.appearance,
+        palette::PaletteInputs {
+            m3_source,
+            custom: custom.as_ref(),
+        },
+    )
 }
 
 // --- Title bar -----------------------------------------------------------

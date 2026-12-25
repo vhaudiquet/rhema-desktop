@@ -401,6 +401,11 @@ pub fn profile_can_serve(
 pub struct Prefs {
     #[serde(default)]
     pub appearance: Option<Appearance>,
+    /// The color palette, stored as its config spelling (`rhema`,
+    /// `dracula`, ...). `None` follows the shared config's `colors` key
+    /// or the default palette.
+    #[serde(default)]
+    pub colors: Option<String>,
     #[serde(default)]
     pub sidebar_open: Option<bool>,
     /// Workspace keys whose session groups are collapsed in the sidebar.
@@ -574,6 +579,9 @@ pub fn merge_prefs(home: &Home, before: &Prefs, after: &Prefs) -> Prefs {
     let mut disk = load_prefs(home);
     if before.appearance != after.appearance {
         disk.appearance = after.appearance;
+    }
+    if before.colors != after.colors {
+        disk.colors = after.colors.clone();
     }
     if before.sidebar_open != after.sidebar_open {
         disk.sidebar_open = after.sidebar_open;
@@ -921,11 +929,13 @@ mod prefs_tests {
         first.favorite_models.push("openai/gpt".into());
         let mut second = base.clone();
         second.content_font = Some("Inter".into());
+        second.colors = Some("nord".into());
         let after_first = merge_prefs(&home, &base, &first);
         assert_eq!(after_first.favorite_models, vec!["openai/gpt".to_owned()]);
         let merged = merge_prefs(&home, &base, &second);
         assert_eq!(merged.favorite_models, vec!["openai/gpt".to_owned()]);
         assert_eq!(merged.content_font.as_deref(), Some("Inter"));
+        assert_eq!(merged.colors.as_deref(), Some("nord"));
 
         let empty = BTreeMap::new();
         let mut one = empty.clone();

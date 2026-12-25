@@ -15,7 +15,7 @@ use rune_kit::{
 };
 
 use crate::icons;
-use crate::palette::{self, Appearance, Theme};
+use crate::palette::{self, Appearance, Palette, Theme};
 use crate::state::{
     App, CatalogState, KIND_TAKES_BASE_URL, PROVIDER_CATALOG, ProviderEntry, ProviderLogin,
     SettingsGroup, SettingsSection, local_server_placeholder, provider_is_local_server,
@@ -78,13 +78,17 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 }
 
 /// The title in the window chrome: the active section, or the page
-/// inside Appearance while the font picker is open.
+/// inside Appearance while the colors or font picker is open.
 fn settings_title(s: &App) -> &'static str {
-    if s.settings.section == SettingsSection::Appearance && s.settings.font_picker {
-        "Message font"
-    } else {
-        s.settings.section.label()
+    if s.settings.section == SettingsSection::Appearance {
+        if s.settings.colors_picker {
+            return "Colors";
+        }
+        if s.settings.font_picker {
+            return "Message font";
+        }
     }
+    s.settings.section.label()
 }
 
 /// A settings-local kit with 32 point push and icon buttons. The rest
@@ -266,7 +270,9 @@ fn section_keywords(section: SettingsSection) -> &'static str {
         SettingsSection::Mcp => "mcp server tools",
         SettingsSection::WebSearch => "web search providers chain",
         SettingsSection::Decision => "decision models judge",
-        SettingsSection::Appearance => "theme dark light font typography text size",
+        SettingsSection::Appearance => {
+            "theme dark light colors palette dracula nord gruvbox solarized catppuccin aquamarine monochrome m3 custom font typography text size"
+        }
         SettingsSection::About => "about version",
     }
 }
@@ -491,6 +497,7 @@ fn drag_settings(s: &mut App, d: &mut Drag, tx: &mut Tx) {
 fn restore_desktop_defaults(s: &mut App) {
     let mut prefs = s.prefs.clone();
     prefs.appearance = None;
+    prefs.colors = None;
     prefs.sidebar_open = None;
     prefs.collapsed_workspaces.clear();
     prefs.show_older_workspaces.clear();
@@ -503,10 +510,12 @@ fn restore_desktop_defaults(s: &mut App) {
     s.prefs = prefs;
     s.settings.reset_confirm = false;
     s.settings.font_picker = false;
+    s.settings.colors_picker = false;
     s.settings.size_field =
         rune_kit::NumberFieldState::new(Some(f64::from(crate::view::CONTENT_SIZE_DEFAULT)));
     crate::save_ui_prefs(s);
     s.appearance = s.prefs.appearance.unwrap_or(Appearance::Dark);
+    s.colors = palette::initial_palette(s.prefs.colors.as_deref(), &s.cfg.doc.rest);
     s.sidebar_open = s.prefs.sidebar_open.unwrap_or(true);
 }
 
@@ -4630,6 +4639,31 @@ fn save_decision(s: &mut App) {
 // --- Appearance ----------------------------------------------------------
 
 fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
+    if s.settings.colors_picker {
+        let fixed = fixed_top().child(page_bar(
+            "The color themes from Rhema Code.",
+            vec![
+                Button::new("Back")
+                    .variant(ButtonVariant::Outline)
+                    .icon(&icons::CHEVRON_LEFT)
+                    .on_press(|s: &mut App| s.settings.colors_picker = false)
+                    .build(k),
+            ],
+            t,
+        ));
+        let body = scroll_body().pt(space::S6).child(section(
+            t,
+            "Colors",
+            vec![grouped(t, palette_rows(s, t))],
+        ));
+        return col()
+            .key("appearance-pane")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(fixed)
+            .child(body);
+    }
     if s.settings.font_picker {
         let fixed = fixed_top().child(page_bar(
             "Every family installed on this machine.",
@@ -4688,9 +4722,32 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .child(text("Theme").font(type_::BODY).color(t.text))
         .child(el().grow(1.0).min_w(0.0))
         .child(theme_control);
+    let colors_control = row()
+        .gap(space::S3)
+        .center_y()
+        .child(text(s.colors.label()).font(type_::BODY).color(t.text2))
+        .child(
+            Button::new("Change")
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut App| s.settings.colors_picker = true)
+                .build(k),
+        );
+    let colors_row = row()
+        .w_full()
+        .px(16.0)
+        .py(space::S3)
+        .gap(space::S3)
+        .center_y()
+        .child(text("Colors").font(type_::BODY).color(t.text))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(colors_control);
     let body = scroll_body()
         .pt(space::S6)
-        .child(section(t, "Appearance", vec![grouped(t, vec![theme_row])]))
+        .child(section(
+            t,
+            "Appearance",
+            vec![grouped(t, vec![theme_row, colors_row])],
+        ))
         .child(section(t, "Message text", vec![typography_card(s, t, k)]));
     col()
         .key("appearance-pane")
@@ -4698,6 +4755,76 @@ fn appearance_pane(s: &App, t: &Theme, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(body)
+}
+
+/// One row per color theme, with a preview drawn in that palette's own
+/// tokens for the current appearance.
+fn palette_rows(s: &App, t: &Theme) -> Vec<El> {
+    let (m3_source, custom) = palette::config_inputs(&s.cfg.doc.rest);
+    let inputs = palette::PaletteInputs {
+        m3_source,
+        custom: custom.as_ref(),
+    };
+    Palette::ALL
+        .iter()
+        .map(|palette| palette_row(s, t, *palette, inputs))
+        .collect()
+}
+
+fn palette_row(s: &App, t: &Theme, palette: Palette, inputs: palette::PaletteInputs<'_>) -> El {
+    let selected = s.colors == palette;
+    let preview = palette.theme(s.appearance, inputs);
+    let label = palette.label();
+    let mut row = row()
+        .key(format!("color-theme-{}", palette.stored_name()))
+        .role("button")
+        .label(format!("Use {label} colors"))
+        .help(format!("Use {label} colors"))
+        .checked(selected)
+        .w_full()
+        .px(space::S3)
+        .py(space::S2)
+        .gap(space::S3)
+        .center_y()
+        .fill(if selected {
+            t.selection
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if selected {
+            t.selection_hover
+        } else {
+            t.row_hover
+        })
+        .on_press(move |s: &mut App| crate::set_colors(s, palette))
+        .child(palette_swatch(preview, t))
+        .child(
+            text(label.to_owned())
+                .font(type_::BODY)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if selected {
+        row = row.child(icon(&icons::CHECK, 14.0).color(t.accent_text));
+    }
+    row
+}
+
+/// A compact four-block sample: ground, surface, accent, and body ink.
+fn palette_swatch(preview: Theme, t: &Theme) -> El {
+    row()
+        .w(88.0)
+        .h(24.0)
+        .shrink()
+        .radius(radius::SM)
+        .border(1.0, t.border)
+        .clip_rounded(radius::SM)
+        .child(el().grow(1.0).h_full().fill(preview.ground))
+        .child(el().grow(1.0).h_full().fill(preview.surface))
+        .child(el().grow(1.0).h_full().fill(preview.accent))
+        .child(el().grow(1.0).h_full().fill(preview.text))
 }
 
 /// The message text style, straight from the saved prefs (no kit needed).
@@ -5300,6 +5427,8 @@ mod capabilities_tests {
         assert!(section_matches(SettingsSection::Skills, "skills"));
         assert!(section_matches(SettingsSection::Skills, "capabilities"));
         assert!(section_matches(SettingsSection::Appearance, "font"));
+        assert!(section_matches(SettingsSection::Appearance, "colors"));
+        assert!(section_matches(SettingsSection::Appearance, "dracula"));
         assert!(section_matches(SettingsSection::WebSearch, "provider"));
         assert!(!section_matches(SettingsSection::Skills, "web search"));
     }

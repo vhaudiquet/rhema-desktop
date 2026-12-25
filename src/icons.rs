@@ -55,6 +55,7 @@ lucide!(GAUGE, "gauge");
 lucide!(LIGHTBULB, "lightbulb");
 lucide!(SUN, "sun");
 lucide!(MOON, "moon");
+lucide!(PALETTE, "palette");
 lucide!(WALLET, "wallet");
 
 lucide!(PLAY, "play");

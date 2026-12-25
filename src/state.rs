@@ -10,6 +10,8 @@ use rune::TextEdit;
 use rune_kit::NumberFieldState;
 
 use rhema_desktop_backend::config::Appearance;
+
+use crate::palette::Palette;
 pub use rhema_desktop_backend::state::*;
 use rhema_provider::{LoginInstruction, LoginUpdate};
 
@@ -84,6 +86,8 @@ pub struct SettingsUi {
     /// The message-font picker, when open. Its filter text lives in
     /// `font_filter`, read fresh each frame so typing narrows the list.
     pub font_picker: bool,
+    /// The color-theme picker inside Appearance, when open.
+    pub colors_picker: bool,
     /// The picker's filter field.
     pub font_filter: rune::TextEdit,
     /// The message-size spinner on the appearance pane.
@@ -117,6 +121,7 @@ impl Default for SettingsUi {
             profile_add: None,
             profile_error: None,
             font_picker: false,
+            colors_picker: false,
             font_filter: rune::TextEdit::default(),
             size_field: NumberFieldState::default(),
             add_filter: rune::TextEdit::default(),
@@ -842,6 +847,8 @@ pub struct App {
     /// Whether the sidebar lists only open sessions as one flat list.
     pub sidebar_active_only: bool,
     pub appearance: Appearance,
+    /// The color palette the window paints with.
+    pub colors: Palette,
     pub composer: TextEdit,
     pub settings_open: bool,
     pub settings: SettingsUi,

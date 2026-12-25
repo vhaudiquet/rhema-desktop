@@ -8,7 +8,7 @@ use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, r
 use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::icons;
-use crate::palette::{Appearance, Theme};
+use crate::palette::{Appearance, Palette, Theme};
 use crate::state::{App, CatalogState, SettingsSection};
 
 /// One action the palette can run.
@@ -24,6 +24,7 @@ pub enum Action {
     SwitchModel,
     SetEffort(rhema_core::request::ThinkingEffort),
     SetAppearance(Appearance),
+    SetColors(Palette),
     OpenWorkspace(PathBuf),
     OpenNewProject,
     OpenSession { key: String, path: PathBuf },
@@ -142,6 +143,18 @@ pub fn commands(s: &App) -> Vec<Command> {
             hint: None,
             checked: s.appearance == choice,
             action: Action::SetAppearance(choice),
+        });
+    }
+    for palette in Palette::ALL {
+        out.push(Command {
+            group: "Appearance",
+            label: format!("Use {} colors", palette.label()),
+            keywords: "colors theme palette appearance",
+            icon: &icons::PALETTE,
+            shortcut: None,
+            hint: None,
+            checked: s.colors == *palette,
+            action: Action::SetColors(*palette),
         });
     }
     out.push(Command {
@@ -334,6 +347,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
         Action::SwitchModel => switch_model(s),
         Action::SetEffort(effort) => crate::view::select_effort(s, effort),
         Action::SetAppearance(choice) => set_appearance(s, choice),
+        Action::SetColors(choice) => crate::set_colors(s, choice),
         Action::OpenWorkspace(workspace) => s.open_workspace(&workspace),
         Action::OpenNewProject => crate::open_new_project(s, tx),
         Action::OpenSession { key, path } => {
