@@ -4962,6 +4962,50 @@ fn choice_buttons(
 
 // --- About ---------------------------------------------------------------
 
+/// The agent binary the ACP worker spawns; overridable for tests and
+/// alternative installs.
+fn rhema_command() -> String {
+    std::env::var("RHEMA_DESKTOP_ACP_COMMAND").unwrap_or_else(|_| "rhema".to_owned())
+}
+
+/// Reads the version from `rhema --version`, checking it once and
+/// keeping the result so the About pane does not spawn a process every
+/// frame. `None` means the binary is missing or printed no version.
+fn rhema_version() -> Option<&'static str> {
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VERSION
+        .get_or_init(|| {
+            let output = std::process::Command::new(rhema_command())
+                .arg("--version")
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            parse_rhema_version(&stdout).or_else(|| {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                parse_rhema_version(&stderr)
+            })
+        })
+        .as_deref()
+}
+
+/// Turns a `rhema --version` line such as `rhema v0.6.5+1f959524` into
+/// the bare version number.
+fn parse_rhema_version(output: &str) -> Option<String> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let rest = match line.strip_prefix("rhema") {
+        Some(after) if after.is_empty() || after.starts_with(char::is_whitespace) => after.trim(),
+        _ => line,
+    };
+    let version = rest.strip_prefix('v').unwrap_or(rest).trim();
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
 fn about_pane(s: &App, t: &Theme) -> El {
     let _ = s;
     let brand = col()
@@ -4983,9 +5027,16 @@ fn about_pane(s: &App, t: &Theme) -> El {
                         .gap(2.0)
                         .child(text("Rhema Desktop").font(CARD_TITLE).color(t.text))
                         .child(
-                            text("v0.1.0 \u{b7} rhema 0.6.3 \u{b7} the Rune UI framework")
-                                .font(crate::view::mono_ui())
-                                .color(t.text3),
+                            text(format!(
+                                "v{} \u{b7} {} \u{b7} the Rune UI framework",
+                                env!("CARGO_PKG_VERSION"),
+                                match rhema_version() {
+                                    Some(version) => format!("rhema {version}"),
+                                    None => "rhema unavailable".to_owned(),
+                                }
+                            ))
+                            .font(crate::view::mono_ui())
+                            .color(t.text3),
                         ),
                 ),
         );
@@ -5229,6 +5280,20 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
 #[cfg(test)]
 mod capabilities_tests {
     use super::*;
+
+    #[test]
+    fn parses_rhema_version_output() {
+        assert_eq!(
+            parse_rhema_version("rhema v0.6.5+1f959524.dirty\n").as_deref(),
+            Some("0.6.5+1f959524.dirty")
+        );
+        assert_eq!(
+            parse_rhema_version("rhema 0.6.5\n").as_deref(),
+            Some("0.6.5")
+        );
+        assert_eq!(parse_rhema_version("0.6.5\n").as_deref(), Some("0.6.5"));
+        assert_eq!(parse_rhema_version("\n\n"), None);
+    }
 
     #[test]
     fn settings_search_matches_names_groups_and_keywords() {
