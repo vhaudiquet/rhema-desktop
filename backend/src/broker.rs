@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
+use crate::transport::{self, Listener, Stream};
 
 // Wire 10: SetDefaultModel changes the default for new sessions without
 // switching the open conversation, and snapshots carry that default. Wire
@@ -146,7 +147,7 @@ fn usage() -> &'static str {
         "Usage: rhema-broker --socket <PATH> --workspace <PATH> [OPTIONS]\n",
         "\n",
         "Options:\n",
-        "  --socket <PATH>          Unix socket for desktop attachments\n",
+        "  --socket <PATH>          Broker socket for desktop attachments\n",
         "  --workspace <PATH>       Absolute workspace for the ACP agent\n",
         "  --resume-session <ID>    Restore a saved session before accepting clients\n",
         "  --broker                 Accepted for compatibility with older launchers\n",
@@ -207,9 +208,11 @@ fn parse_broker_args(
         Some(path) => path,
         None => std::env::current_dir().context("cannot read the broker workspace")?,
     };
-    let workspace = workspace
-        .canonicalize()
-        .context("cannot resolve the broker workspace")?;
+    let workspace = crate::files::normalize_path(
+        workspace
+            .canonicalize()
+            .context("cannot resolve the broker workspace")?,
+    );
     Ok((socket, workspace, resume_on_start))
 }
 
@@ -238,8 +241,8 @@ impl std::error::Error for WireMismatch {}
 /// Checks the cheap handshake without waiting for a potentially large
 /// snapshot. The launcher uses this to reuse a live broker.
 fn probe(path: &Path) -> Result<()> {
-    let stream = std::os::unix::net::UnixStream::connect(path)
-        .with_context(|| format!("cannot connect to {}", path.display()))?;
+    let stream =
+        Stream::connect(path).with_context(|| format!("cannot connect to {}", path.display()))?;
     stream
         .set_read_timeout(Some(PROBE_TIMEOUT))
         .context("cannot set the broker probe timeout")?;
@@ -251,96 +254,97 @@ fn probe(path: &Path) -> Result<()> {
     }
 }
 
-/// Removes the broker socket on exit, but only while the path still names
-/// the socket this broker bound. A broker that was replaced at the same
-/// path must not unlink its successor's socket.
+/// Removes the broker endpoint on exit, but only while the path still
+/// names the endpoint this broker bound. A broker that was replaced at
+/// the same path must not unlink its successor's endpoint.
 struct SocketGuard {
     path: PathBuf,
-    #[cfg(unix)]
-    identity: Option<(u64, u64)>,
+    identity: Option<transport::EndpointIdentity>,
 }
 
 impl SocketGuard {
     fn new(path: &Path) -> Self {
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::symlink_metadata(path)
-                .ok()
-                .map(|meta| (meta.dev(), meta.ino()))
-        };
         Self {
             path: path.to_path_buf(),
-            #[cfg(unix)]
-            identity,
+            identity: transport::endpoint_identity(path),
         }
     }
 }
 
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        if let Some(identity) = &self.identity
+            && transport::endpoint_matches(&self.path, identity)
         {
-            use std::os::unix::fs::{FileTypeExt, MetadataExt};
-            let Some((dev, ino)) = self.identity else {
-                return;
-            };
-            if let Ok(meta) = std::fs::symlink_metadata(&self.path)
-                && meta.file_type().is_socket()
-                && (meta.dev(), meta.ino()) == (dev, ino)
-            {
-                let _ = std::fs::remove_file(&self.path);
-            }
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
 
-fn prepare_listener(path: &Path) -> Result<std::os::unix::net::UnixListener> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-
+fn prepare_listener(path: &Path) -> Result<Listener> {
     let parent = path
         .parent()
         .context("the broker socket needs a parent directory")?;
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     std::fs::create_dir_all(parent)
         .with_context(|| format!("cannot create {}", parent.display()))?;
-    if !parent_existed {
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("cannot protect {}", parent.display()))?;
-    }
-    let mode = std::fs::metadata(parent)
-        .with_context(|| format!("cannot inspect {}", parent.display()))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        bail!(
-            "the broker socket directory {} must be private (mode 0700)",
-            parent.display()
-        );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !parent_existed {
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("cannot protect {}", parent.display()))?;
+        }
+        let mode = std::fs::metadata(parent)
+            .with_context(|| format!("cannot inspect {}", parent.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            bail!(
+                "the broker socket directory {} must be private (mode 0700)",
+                parent.display()
+            );
+        }
     }
 
     if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if !meta.file_type().is_socket() {
-            bail!("refusing to replace non-socket path {}", path.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                bail!("refusing to replace non-socket path {}", path.display());
+            }
         }
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        #[cfg(windows)]
+        {
+            if !meta.is_file() || !transport::is_endpoint_file(path) {
+                bail!("refusing to replace non-socket path {}", path.display());
+            }
+        }
+        let _ = meta;
+        if Stream::connect(path).is_ok() {
             bail!("a live broker already listens at {}", path.display());
         }
         std::fs::remove_file(path)
             .with_context(|| format!("cannot remove stale socket {}", path.display()))?;
     }
 
-    let listener = std::os::unix::net::UnixListener::bind(path)
+    let listener = Listener::bind(path)
         .with_context(|| format!("cannot bind broker socket {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("cannot protect broker socket {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot protect broker socket {}", path.display()))?;
+    }
     Ok(listener)
 }
 
 enum BrokerMessage {
     Attached {
         id: u64,
-        stream: std::os::unix::net::UnixStream,
+        stream: Stream,
         outgoing: Sender<WireMessage>,
     },
     Detached(u64),
@@ -353,11 +357,11 @@ enum BrokerMessage {
 }
 
 struct Client {
-    stream: std::os::unix::net::UnixStream,
+    stream: Stream,
     outgoing: Sender<WireMessage>,
 }
 
-fn serve_client(id: u64, stream: std::os::unix::net::UnixStream, internal: Sender<BrokerMessage>) {
+fn serve_client(id: u64, stream: Stream, internal: Sender<BrokerMessage>) {
     let result = (|| -> Result<()> {
         let mut writer = stream
             .try_clone()
@@ -413,10 +417,10 @@ fn serve_client(id: u64, stream: std::os::unix::net::UnixStream, internal: Sende
     let _ = internal.send(BrokerMessage::Detached(id));
 }
 
-fn accept_clients(listener: std::os::unix::net::UnixListener, internal: Sender<BrokerMessage>) {
+fn accept_clients(listener: Listener, internal: Sender<BrokerMessage>) {
     let mut next_id = 0_u64;
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else {
+    loop {
+        let Ok(stream) = listener.accept() else {
             continue;
         };
         next_id += 1;
@@ -877,9 +881,9 @@ mod tests {
     fn probe_rejects_a_different_protocol_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = Listener::bind(&path).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let mut stream = listener.accept().unwrap();
             write_wire(
                 &mut stream,
                 &WireMessage::Hello {
@@ -898,11 +902,11 @@ mod tests {
     fn a_socket_guard_keeps_a_replacement_socket() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broker.sock");
-        let first = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let first = Listener::bind(&path).unwrap();
         let guard = SocketGuard::new(&path);
         std::fs::remove_file(&path).unwrap();
         // Keep the first listener open so the filesystem cannot reuse its inode.
-        let second = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let second = Listener::bind(&path).unwrap();
         drop(guard);
         assert!(path.exists(), "the replaced socket was unlinked");
         drop(second);
@@ -913,7 +917,7 @@ mod tests {
     fn a_socket_guard_removes_its_own_socket() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = Listener::bind(&path).unwrap();
         let guard = SocketGuard::new(&path);
         drop(listener);
         drop(guard);

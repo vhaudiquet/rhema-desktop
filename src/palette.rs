@@ -1203,10 +1203,9 @@ mod tests {
         );
         // A dark-only override still paints the light appearance with
         // the dark scheme rather than mixing with light rhema.
-        let dark_only = CustomPalette::from_config(
-            &serde_json::json!({ "dark": { "accent": "#FF8800" } }),
-        )
-        .unwrap();
+        let dark_only =
+            CustomPalette::from_config(&serde_json::json!({ "dark": { "accent": "#FF8800" } }))
+                .unwrap();
         let inputs = PaletteInputs {
             custom: Some(&dark_only),
             ..PaletteInputs::default()

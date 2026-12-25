@@ -1,4 +1,6 @@
-//! Remote environments reached through OpenSSH Unix-socket forwarding.
+//! Remote environments reached through OpenSSH socket forwarding.
+//! Unix desktops forward from a local Unix socket; Windows forwards
+//! from a loopback TCP port to the remote Unix socket.
 //!
 //! A remote `rhema-broker` owns the ACP client and conversation.
 //! This module starts that broker and carries one desktop-protocol attachment.
@@ -16,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, LiveActivity, LivePhase, SessionRow, UiEvent};
+use crate::transport::Stream;
 
 /// How long the remote launcher and the forwarded socket each get. The
 /// launcher allows `ConnectTimeout=10`, short `timeout 3` probes, and a
@@ -177,13 +180,19 @@ pub fn shell_quote(value: &str) -> String {
 /// first, then interactive) and searches that too.
 ///
 /// The broker resolves `~/.local/bin/rhema-broker` before `PATH`: that is
-/// where [`install_script`] puts an auto-installed or upgraded broker, so a
-/// stale copy earlier on `PATH` cannot shadow the upload and loop forever.
+/// where the broker installer and [`install_script`] put the binary, so a
+/// stale copy earlier on `PATH` cannot shadow it and loop forever.
+///
+/// Compatibility is the wire build, not the package version: a broker
+/// installed from the channel's current stable manifest may come from a
+/// newer release than this desktop (or a remote host may keep a broker
+/// from an earlier release), and the wire version is the contract that
+/// says whether their messages are understood.
 fn launcher_script(environment: &RemoteEnvironment) -> String {
     let acp_args = shell_quote("acp --protocol v2");
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
     let log_name = shell_quote(&format!("{}.log", environment.name));
-    let expected_version = shell_quote(&crate::broker::version_string());
+    let expected_wire = crate::broker::WIRE_VERSION;
     let resume = environment
         .session_id
         .as_deref()
@@ -205,10 +214,13 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
            exit {BROKER_NOT_INSTALLED}\n\
          fi\n\
          installed=$(\"$broker\" --version 2>/dev/null || true)\n\
-         if [ \"$installed\" != {expected_version} ]; then\n\
-           printf 'remote broker is outdated: %s (expected %s)\\n' \"$installed\" {expected_version} >&2\n\
-           exit {BROKER_OUTDATED}\n\
-         fi\n\
+         case \"$installed\" in\n\
+           \"rhema-broker \"*\" wire {expected_wire}\") ;;\n\
+           *)\n\
+             printf 'remote broker is outdated: %s (this desktop speaks wire %s)\\n' \"$installed\" \"{expected_wire}\" >&2\n\
+             exit {BROKER_OUTDATED}\n\
+             ;;\n\
+         esac\n\
          dir=\"$HOME/.cache/rhema/desktop\"\n\
          mkdir -p -m 700 \"$dir\"\n\
          socket=\"$dir\"/{socket_name}\n\
@@ -534,93 +546,93 @@ fn stop_broker(environment: &RemoteEnvironment) -> Result<()> {
     Ok(())
 }
 
-/// Finds the standalone broker built beside the desktop. An explicit path is
-/// useful for packaged apps and for supplying a binary for another platform.
-fn local_broker() -> Result<(PathBuf, String)> {
-    if let Some(path) = std::env::var_os("RHEMA_DESKTOP_BROKER") {
-        return verify_local_broker(PathBuf::from(path));
-    }
-    let executable = if cfg!(windows) {
-        "rhema-broker.exe"
-    } else {
-        "rhema-broker"
-    };
-    let mut candidates = Vec::new();
-    if let Ok(current) = std::env::current_exe()
-        && let Some(parent) = current.parent()
-    {
-        candidates.push(parent.join(executable));
-    }
-    // Development builds may run from target/debug with the sibling broker
-    // in target/release or target/debug. A packaged release build never
-    // consults the build-time manifest path or the untrusted current
-    // directory: only the executable's own directory is trusted there.
-    #[cfg(debug_assertions)]
-    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        for profile in ["release", "debug"] {
-            candidates.push(root.join("target").join(profile).join(executable));
-        }
-    }
-    let mut mismatch = None;
-    for path in candidates {
-        if !path.is_file() {
-            continue;
-        }
-        match verify_local_broker(path) {
-            Ok(broker) => return Ok(broker),
-            Err(err) => mismatch = Some(err),
-        }
-    }
-    if let Some(err) = mismatch {
-        return Err(err);
-    }
-    bail!(
-        "the remote rhema-broker is missing and no local broker was found. \
-         Build one with `cargo build --release -p rhema-desktop-backend --bin rhema-broker`, \
-         or set RHEMA_DESKTOP_BROKER to its path"
-    )
+/// The distribution channel base remote broker installers fetch from.
+/// `RHEMA_DIST_BASE` overrides it, matching the installers, so tests,
+/// mirrors, and airgapped caches point the app at the same host.
+fn dist_base() -> String {
+    let base = std::env::var("RHEMA_DIST_BASE")
+        .ok()
+        .filter(|base| !base.is_empty())
+        .unwrap_or_else(|| "https://get.rhema.rs".to_owned());
+    base.trim_end_matches('/').to_owned()
 }
 
-fn verify_local_broker(path: PathBuf) -> Result<(PathBuf, String)> {
-    let output = Command::new(&path)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("cannot run the local broker at {}", path.display()))?;
-    let version = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let expected = crate::broker::version_string();
-    if !output.status.success() || version != expected {
-        bail!(
-            "{} is not a matching rhema-broker executable (reports {version:?}, expected {expected:?})",
-            path.display()
-        );
-    }
-    Ok((path, version))
+/// Downloads the broker channel's installer on the remote host and runs
+/// it there. The installer detects the remote OS and architecture, reads
+/// the broker channel's manifest, and verifies and installs the artifact
+/// itself, so the desktop never guesses the remote platform or fetches
+/// the artifact itself. Its `RHEMA_DIST_BASE` is pinned to this base so a
+/// mirror or cache serves the installer and the artifact it fetches.
+fn broker_installer_script(base: &str) -> String {
+    let base = shell_quote(base.trim_end_matches('/'));
+    format!(
+        "set -eu\n\
+         base={base}\n\
+         tmp=$(mktemp \"${{TMPDIR:-/tmp}}/rhema-broker-install.XXXXXX\")\n\
+         trap 'rm -f \"$tmp\"' EXIT\n\
+         if command -v curl >/dev/null 2>&1; then\n\
+           curl -fsSL \"$base/broker.sh\" -o \"$tmp\"\n\
+         elif command -v wget >/dev/null 2>&1; then\n\
+           wget -qO \"$tmp\" \"$base/broker.sh\"\n\
+         else\n\
+           printf 'curl or wget is required to install rhema-broker\\n' >&2\n\
+           exit 1\n\
+         fi\n\
+         RHEMA_DIST_BASE=\"$base\" sh \"$tmp\"\n"
+    )
 }
 
 fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
     install_broker_using(&ssh_binary(), environment)
 }
 
+/// Installs the broker on the remote host. A host with no broker (or one
+/// from an incompatible wire build) is provisioned by running the broker
+/// channel's installer there, which detects the host's platform and
+/// installs `rhema` too when it is missing. `RHEMA_DESKTOP_BROKER` names
+/// an explicit file (a local build or an airgapped copy); the desktop
+/// uploads that binary instead for hosts the channel cannot reach.
 fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) -> Result<()> {
-    let (path, version) = local_broker()?;
-    upload_broker(ssh, environment, &path, &version)
+    if let Some(path) = std::env::var_os("RHEMA_DESKTOP_BROKER").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        let bytes = std::fs::read(&path).with_context(|| {
+            format!(
+                "cannot read the rhema-broker named by RHEMA_DESKTOP_BROKER at {}",
+                path.display()
+            )
+        })?;
+        return upload_broker(ssh, environment, &bytes);
+    }
+    install_broker_with(ssh, environment, &dist_base())
 }
 
-fn upload_broker(
-    ssh: &Path,
-    environment: &RemoteEnvironment,
-    local: &Path,
-    version: &str,
-) -> Result<()> {
-    let bytes = std::fs::read(local)
-        .with_context(|| format!("cannot read the local broker at {}", local.display()))?;
+fn install_broker_with(ssh: &Path, environment: &RemoteEnvironment, base: &str) -> Result<()> {
     let output = run_ssh_using(
         ssh,
         environment,
-        &install_script(version),
-        Some(bytes),
+        &broker_installer_script(base),
+        None,
         INSTALL_TIMEOUT,
         "the rhema-broker install",
+    )?;
+    if !output.status.success() {
+        bail!(
+            "cannot install rhema-broker on {}: {}",
+            environment.host,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn upload_broker(ssh: &Path, environment: &RemoteEnvironment, bytes: &[u8]) -> Result<()> {
+    let output = run_ssh_using(
+        ssh,
+        environment,
+        &install_script(),
+        Some(bytes.to_vec()),
+        INSTALL_TIMEOUT,
+        "the rhema-broker upload",
     )?;
     if !output.status.success() {
         bail!(
@@ -631,11 +643,13 @@ fn upload_broker(
     Ok(())
 }
 
-/// Installs beside the user's other local executables. The new file is run
-/// before the atomic rename, so an incompatible upload never replaces a
-/// working broker and a failed upload leaves no partial executable behind.
-fn install_script(version: &str) -> String {
-    let expected = shell_quote(version);
+/// Installs an explicitly supplied broker beside the user's other local
+/// executables. The new file is run before the atomic rename, so an
+/// incompatible upload never replaces a working broker and a failed upload
+/// leaves no partial executable behind. Like the launcher, compatibility
+/// is the wire build rather than the package version.
+fn install_script() -> String {
+    let expected_wire = crate::broker::WIRE_VERSION;
     format!(
         "set -eu\n\
          umask 077\n\
@@ -647,13 +661,16 @@ fn install_script(version: &str) -> String {
          cat >\"$tmp\"\n\
          chmod 700 \"$tmp\"\n\
          if ! actual=$(\"$tmp\" --version 2>/dev/null); then\n\
-           printf 'the uploaded rhema-broker cannot run on %s/%s; use a broker built for this platform\\n' \"$(uname -s)\" \"$(uname -m)\" >&2\n\
+           printf 'the rhema-broker cannot run on %s/%s; it is not built for this host\\n' \"$(uname -s)\" \"$(uname -m)\" >&2\n\
            exit 1\n\
          fi\n\
-         if [ \"$actual\" != {expected} ]; then\n\
-           printf 'the uploaded rhema-broker reported %s instead of %s\\n' \"$actual\" {expected} >&2\n\
-           exit 1\n\
-         fi\n\
+         case \"$actual\" in\n\
+           \"rhema-broker \"*\" wire {expected_wire}\") ;;\n\
+           *)\n\
+             printf 'the uploaded rhema-broker reported %s instead of rhema-broker wire {expected_wire}\\n' \"$actual\" >&2\n\
+             exit 1\n\
+             ;;\n\
+         esac\n\
          mv -f \"$tmp\" \"$dir/rhema-broker\"\n\
          trap - EXIT HUP INT TERM\n\
          printf 'installed %s to %s\\n' \"$actual\" \"$dir/rhema-broker\"\n"
@@ -737,13 +754,75 @@ fn rebase_event(event: &mut UiEvent, offset: i128) {
     }
 }
 
-/// Owns one local SSH forward. Drop closes only this attachment.
-struct Forward {
-    child: Mutex<Option<Child>>,
+/// The local end of one SSH forward. On Unix it is a socket path in a
+/// private temp directory; Windows forwards a loopback TCP port because
+/// std has no Unix socket type there.
+struct ForwardEndpoint {
+    #[cfg(unix)]
     // TempDir creates a mode-0700 parent. The forwarded socket therefore
     // cannot be opened by another local user while the attachment is live.
     _local_dir: tempfile::TempDir,
-    local_socket: PathBuf,
+    #[cfg(unix)]
+    socket: PathBuf,
+    #[cfg(windows)]
+    address: std::net::SocketAddr,
+}
+
+impl ForwardEndpoint {
+    fn new() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            let local_dir = private_tempdir()?;
+            let socket = local_dir.path().join("broker.sock");
+            Ok(Self {
+                _local_dir: local_dir,
+                socket,
+            })
+        }
+        #[cfg(windows)]
+        {
+            // Hold the port only long enough to learn a free one; SSH binds
+            // it next. A lost race shows up as a forward exit and reconnect.
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
+                .context("cannot pick a local port for the SSH forward")?;
+            let address = listener
+                .local_addr()
+                .context("cannot read the local forward port")?;
+            drop(listener);
+            Ok(Self { address })
+        }
+    }
+
+    /// The forwarding specification for `ssh -L`.
+    fn forwarding(&self, remote_socket: &str) -> String {
+        #[cfg(unix)]
+        let local = self.socket.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let local = self.address.to_string();
+        format!("{local}:{remote_socket}")
+    }
+
+    fn connect(&self) -> std::io::Result<Stream> {
+        #[cfg(unix)]
+        {
+            Stream::connect(&self.socket)
+        }
+        #[cfg(windows)]
+        {
+            Stream::connect_tcp(self.address)
+        }
+    }
+
+    fn cleanup(&self) {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// Owns one local SSH forward. Drop closes only this attachment.
+struct Forward {
+    child: Mutex<Option<Child>>,
+    local: ForwardEndpoint,
     stderr: Arc<Mutex<String>>,
     stderr_drain: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
@@ -785,7 +864,7 @@ impl Drop for Forward {
             let _ = child.kill();
             let _ = child.wait();
         }
-        let _ = std::fs::remove_file(&self.local_socket);
+        self.local.cleanup();
     }
 }
 
@@ -794,7 +873,7 @@ pub struct RemoteConnection {
     writer: Mutex<Option<std::sync::mpsc::Sender<crate::state::Cmd>>>,
     writer_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// An independent clone lets close interrupt a blocked writer.
-    shutdown: std::os::unix::net::UnixStream,
+    shutdown: Stream,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
     shared: Arc<RemoteShared>,
     closed: Arc<AtomicBool>,
@@ -1072,11 +1151,11 @@ impl RemoteShared {
 /// can therefore delay its own writer without delaying commands, environment
 /// switches, or window shutdown.
 fn spawn_writer(
-    mut writer: std::os::unix::net::UnixStream,
+    mut writer: Stream,
     commands: std::sync::mpsc::Receiver<crate::state::Cmd>,
     shared: Arc<RemoteShared>,
     closed: Arc<AtomicBool>,
-    shutdown: std::os::unix::net::UnixStream,
+    shutdown: Stream,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("rhema-remote-writer".into())
@@ -1102,7 +1181,7 @@ fn spawn_writer(
 
 impl RemoteConnection {
     fn new(
-        stream: std::os::unix::net::UnixStream,
+        stream: Stream,
         forward: Arc<Forward>,
         events: std::sync::mpsc::Sender<crate::state::UiEvent>,
         waker: crate::state::Waker,
@@ -1411,6 +1490,7 @@ impl Drop for RemoteConnection {
 
 /// A random mode-0700 directory keeps the local forward private even on
 /// tempfile versions whose default directory mode is 0777 minus the umask.
+#[cfg(any(unix, test))]
 fn private_tempdir() -> Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("rhema-desktop-");
@@ -1425,12 +1505,7 @@ fn private_tempdir() -> Result<tempfile::TempDir> {
 }
 
 /// Builds the forward without letting SSH config clear its explicit `-L`.
-fn forward_command(
-    environment: &RemoteEnvironment,
-    local_socket: &Path,
-    remote_socket: &str,
-) -> Command {
-    let forwarding = format!("{}:{remote_socket}", local_socket.to_string_lossy());
+fn forward_command(environment: &RemoteEnvironment, forwarding: &str) -> Command {
     let mut command = ssh_command(environment);
     command
         .arg("-N")
@@ -1452,9 +1527,8 @@ fn forward(
     waker: crate::state::Waker,
     generation: u64,
 ) -> Result<RemoteConnection> {
-    let local_dir = private_tempdir()?;
-    let local_socket = local_dir.path().join("broker.sock");
-    let mut child = forward_command(environment, &local_socket, remote_socket)
+    let local = ForwardEndpoint::new()?;
+    let mut child = forward_command(environment, &local.forwarding(remote_socket))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1471,14 +1545,13 @@ fn forward(
     });
     let forward = Arc::new(Forward {
         child: Mutex::new(Some(child)),
-        _local_dir: local_dir,
-        local_socket: local_socket.clone(),
+        local,
         stderr,
         stderr_drain: Mutex::new(Some(drain)),
     });
     let started = Instant::now();
     loop {
-        match std::os::unix::net::UnixStream::connect(&local_socket) {
+        match forward.local.connect() {
             Ok(stream) => {
                 return RemoteConnection::new(
                     stream,
@@ -1608,14 +1681,21 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn write_executable(path: &Path, contents: &str) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::write(path, contents).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[cfg(unix)]
     fn write_broker_mock(path: &Path) {
-        let version = crate::broker::version_string();
+        write_broker_mock_reporting(path, &crate::broker::version_string());
+    }
+
+    #[cfg(unix)]
+    fn write_broker_mock_reporting(path: &Path, version: &str) {
+        let version = shell_quote(version);
         write_executable(
             path,
             &format!(
@@ -1648,11 +1728,12 @@ printf '%s\n' "$RHEMA_DESKTOP_ACP_COMMAND" > "$HOME/selected-rhema"
 printf '%s\n' "$PATH" > "$HOME/launcher-path"
 : > "$socket"
 "#,
-                version = shell_quote(&version),
+                version = version,
             ),
         );
     }
 
+    #[cfg(unix)]
     fn link_launcher_utilities(directory: &Path) {
         for name in ["env", "mkdir", "nohup", "sleep"] {
             let source = [Path::new("/bin"), Path::new("/usr/bin")]
@@ -1666,10 +1747,12 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
 
     /// Executes the requested remote script with an isolated HOME. Options
     /// are shifted away until only the SSH destination and script remain.
+    #[cfg(unix)]
     fn fake_ssh(directory: &Path, remote_home: &Path) -> PathBuf {
         fake_ssh_with_path(directory, remote_home, "/usr/bin:/bin")
     }
 
+    #[cfg(unix)]
     fn fake_ssh_with_path(directory: &Path, remote_home: &Path, path: &str) -> PathBuf {
         let ssh = directory.join("ssh-wrapper");
         write_executable(
@@ -1715,6 +1798,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(!script.contains("dev@example.com"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_launcher_home_and_socket_are_read_from_the_same_output() {
         let output = Command::new("/bin/sh")
@@ -1729,6 +1813,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(launcher_socket(&output).unwrap(), "/tmp/k6.sock");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_launcher_reports_its_ssh_error_instead_of_a_missing_home() {
         let output = Command::new("/bin/sh")
@@ -1746,6 +1831,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_launcher_searches_path_in_order_for_both_executables() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1795,6 +1881,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_installed_broker_wins_over_a_stale_one_on_path() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1839,6 +1926,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_launcher_finds_rhema_through_the_users_shell_path() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1890,6 +1978,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_rhema_is_reported_before_the_broker_starts() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1923,6 +2012,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(!home.join("selected-broker").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_broker_has_a_distinct_launcher_status() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1948,6 +2038,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert!(String::from_utf8_lossy(&output.stderr).contains("not installed"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_outdated_broker_has_a_distinct_launcher_status() {
         let _spawn_guard = process_spawn_test_guard();
@@ -1981,6 +2072,39 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_from_another_release_on_the_same_wire_is_reused() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let path_dir = temp.path().join("path");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        let version = format!("rhema-broker 9.9.9 wire {}", crate::broker::WIRE_VERSION);
+        write_broker_mock_reporting(&path_dir.join("rhema-broker"), &version);
+        write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
+        link_launcher_utilities(&path_dir);
+        let path = path_dir.to_string_lossy().into_owned();
+        let ssh = fake_ssh_with_path(temp.path(), &home, &path);
+        let environment = environment();
+        let output = run_ssh_using(
+            &ssh,
+            &environment,
+            &launcher_script(&environment),
+            None,
+            Duration::from_secs(5),
+            "the test launcher",
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home.join("selected-broker").exists());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_live_broker_from_another_wire_has_a_distinct_launcher_status() {
         let _spawn_guard = process_spawn_test_guard();
@@ -2020,17 +2144,17 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_missing_broker_is_uploaded_to_remote_local_bin() {
         let _spawn_guard = process_spawn_test_guard();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("remote home");
         let ssh = fake_ssh(temp.path(), &home);
-        let local = temp.path().join("local broker");
-        let source = "#!/bin/sh\nprintf '%s\\n' 'rhema-broker 0.1.0'\n";
-        write_executable(&local, source);
+        let version = format!("rhema-broker 0.0.0 wire {}", crate::broker::WIRE_VERSION);
+        let source = format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n");
 
-        upload_broker(&ssh, &environment(), &local, "rhema-broker 0.1.0").unwrap();
+        upload_broker(&ssh, &environment(), source.as_bytes()).unwrap();
 
         let installed = home.join(".local/bin/rhema-broker");
         assert_eq!(std::fs::read_to_string(&installed).unwrap(), source);
@@ -2051,16 +2175,15 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_incompatible_upload_is_not_installed() {
         let _spawn_guard = process_spawn_test_guard();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("remote home");
         let ssh = fake_ssh(temp.path(), &home);
-        let local = temp.path().join("wrong-platform-broker");
-        write_executable(&local, "#!/bin/sh\nexit 1\n");
 
-        let error = upload_broker(&ssh, &environment(), &local, "rhema-broker 0.1.0")
+        let error = upload_broker(&ssh, &environment(), b"#!/bin/sh\nexit 1\n")
             .unwrap_err()
             .to_string();
 
@@ -2070,6 +2193,81 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             std::fs::read_dir(home.join(".local/bin")).unwrap().count(),
             0,
             "the failed temporary upload was not cleaned up"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_from_another_wire_is_not_installed() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        let ssh = fake_ssh(temp.path(), &home);
+        let version = format!(
+            "rhema-broker 0.0.0 wire {}",
+            crate::broker::WIRE_VERSION + 1
+        );
+        let source = format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n");
+
+        let error = upload_broker(&ssh, &environment(), source.as_bytes())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("instead of rhema-broker wire"), "{error}");
+        assert!(!home.join(".local/bin/rhema-broker").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_broker_installer_is_fetched_and_run_on_the_remote_host() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        std::fs::create_dir_all(&home).unwrap();
+        let dist = temp.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        write_executable(
+            &dist.join("broker.sh"),
+            "#!/bin/sh\nprintf '%s\\n' \"$RHEMA_DIST_BASE\" > \"$HOME/installer-base\"\n",
+        );
+        let base = format!("file://{}", dist.display());
+        let ssh = fake_ssh(temp.path(), &home);
+
+        install_broker_with(&ssh, &environment(), &base).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(home.join("installer-base")).unwrap(),
+            format!("{base}\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_broker_installer_is_reported_with_its_error() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        std::fs::create_dir_all(&home).unwrap();
+        let dist = temp.path().join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        write_executable(
+            &dist.join("broker.sh"),
+            "#!/bin/sh\nprintf 'no prebuilt rhema-broker binary is published for FreeBSD/amd64\\n' >&2\nexit 1\n",
+        );
+        let base = format!("file://{}", dist.display());
+        let ssh = fake_ssh(temp.path(), &home);
+
+        let error = install_broker_with(&ssh, &environment(), &base)
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            error.contains("cannot install rhema-broker on dev@example.com"),
+            "{error}"
+        );
+        assert!(
+            error.contains("no prebuilt rhema-broker binary is published for FreeBSD/amd64"),
+            "{error}"
         );
     }
 
@@ -2146,8 +2344,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     fn the_forward_cannot_be_cleared_by_ssh_config() {
         let command = forward_command(
             &environment(),
-            Path::new("/tmp/rhema-local.sock"),
-            "/home/dev/.cache/rhema/desktop/box-1.sock",
+            "/tmp/rhema-local.sock:/home/dev/.cache/rhema/desktop/box-1.sock",
         );
         let args: Vec<String> = command
             .get_args()
@@ -2450,6 +2647,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(clock_offset(0), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn folder_listing_reads_only_remote_directories() {
         let _spawn_guard = process_spawn_test_guard();
@@ -2479,16 +2677,14 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     }
 
     fn test_connection(
-        writer: std::os::unix::net::UnixStream,
+        writer: Stream,
         shared: Arc<RemoteShared>,
         busy: Arc<AtomicBool>,
     ) -> Arc<RemoteConnection> {
         let shutdown = writer.try_clone().unwrap();
-        let dir = private_tempdir().unwrap();
         let forward = Arc::new(Forward {
             child: Mutex::new(None),
-            local_socket: dir.path().join("broker.sock"),
-            _local_dir: dir,
+            local: ForwardEndpoint::new().unwrap(),
             stderr: Arc::new(Mutex::new(String::new())),
             stderr_drain: Mutex::new(None),
         });
@@ -2516,7 +2712,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
 
     #[test]
     fn close_interrupts_a_queued_writer_to_a_peer_that_is_not_reading() {
-        let (writer, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (writer, _peer) = Stream::pair().unwrap();
         let (shared, _rx, busy) = test_shared();
         let connection = test_connection(writer, shared, busy);
 
@@ -2562,20 +2758,32 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     #[test]
     fn a_write_failure_and_reader_wakeup_emit_one_failure() {
         let _spawn_guard = process_spawn_test_guard();
-        let (writer, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (writer, peer) = Stream::pair().unwrap();
         let (shared, rx, busy) = test_shared();
         shared.activate();
         let connection = test_connection(writer, shared.clone(), busy);
         drop(peer);
 
-        assert!(connection.send(crate::state::Cmd::Submit {
-            prompt: "hello".into(),
-            images: Vec::new(),
-            session: None,
-            prompt_id: 0,
-            generation: None,
-        }));
-        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // A closed loopback TCP peer on Windows may accept one write
+        // before its reset arrives, so keep sending until the writer sees
+        // the failure instead of assuming the first write fails.
+        let mut first = None;
+        for _ in 0..16 {
+            let _ = connection.send(crate::state::Cmd::Submit {
+                prompt: "hello".into(),
+                images: Vec::new(),
+                session: None,
+                prompt_id: 0,
+                generation: None,
+            });
+            if let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {
+                first = Some(event);
+                break;
+            }
+        }
+        let first = first
+            .or_else(|| rx.recv_timeout(Duration::from_secs(2)).ok())
+            .expect("the writer reported the closed peer");
         assert!(matches!(
             first,
             UiEvent::BackendFailed(ref message) if message.contains("cannot send")

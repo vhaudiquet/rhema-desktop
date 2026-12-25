@@ -32,15 +32,23 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = palette::kit(t);
     let mut overlays = Vec::new();
 
-    // Where the platform's window controls sit over the bar: the
-    // macOS traffic lights hold the leading edge, so the brand clears
-    // them; nothing sits over the bar on Linux. The title bar floats
-    // over both columns so the sidebar surface reaches the window top.
+    // Where the platform's window controls sit over the bar: the macOS
+    // traffic lights hold the leading edge and Windows draws its caption
+    // buttons at the trailing edge, so the bar clears both. Nothing sits
+    // over the bar on Linux. The title bar floats over both columns so
+    // the sidebar surface reaches the window top.
     let insets = cx.chrome_insets();
     let mut titlebar_overlays = Vec::new();
-    let titlebar = chrome_titlebar(s, &t, &k, insets.leading, &mut titlebar_overlays)
-        .absolute(0.0, insets.top)
-        .w_full();
+    let titlebar = chrome_titlebar(
+        s,
+        &t,
+        &k,
+        insets.leading,
+        insets.trailing,
+        &mut titlebar_overlays,
+    )
+    .absolute(0.0, insets.top)
+    .w_full();
     overlays.push(titlebar);
     overlays.extend(titlebar_overlays);
     let main_column = col()
@@ -278,6 +286,7 @@ fn chrome_titlebar(
     t: &Theme,
     k: &rune_kit::Kit,
     leading_controls: f32,
+    trailing_controls: f32,
     layer: &mut Vec<El>,
 ) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
@@ -368,7 +377,7 @@ fn chrome_titlebar(
         .key("titlebar")
         .w_full()
         .h(TITLEBAR_H)
-        .pr(space::S2)
+        .pr(space::S2 + trailing_controls)
         .gap(space::S2)
         .center_y()
         .window_drag()

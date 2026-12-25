@@ -13,4 +13,5 @@ pub mod mcp;
 pub mod reduce;
 pub mod remote;
 pub mod state;
+pub mod transport;
 pub mod usage;

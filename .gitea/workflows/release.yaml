@@ -1,0 +1,192 @@
+# The release channels: a v* tag ships the desktop app's artifacts
+# under the desktop/ prefix of the get.rhema.rs bucket (s3.rhema.rs,
+# bucket get) and the remote broker's artifacts under the broker/
+# prefix, away from the rhema code channel at the bucket root. Each leg
+# uploads both tarballs under its channel's <version>/ directory, then
+# release-manifest hashes what each prefix holds, as served, and
+# repoints desktop/manifest.json and broker/manifest.json: the shapes
+# the installers at https://get.rhema.rs/desktop.sh and /broker.sh
+# resolve. Release candidates (a v* tag with a prerelease suffix,
+# v0.1.0-rc1) publish nothing, like the rhema repo's release jobs.
+#
+# The desktop tarball carries rhema-desktop and the license; the broker
+# tarball carries rhema-broker and the license. They are separate
+# artifacts because they run on different machines: a macOS arm64
+# desktop connecting to a linux amd64 host installs the linux-amd64
+# broker there, downloaded from the broker channel on demand, never a
+# broker built beside the desktop. darwin-arm64 is not built here: a
+# Linux runner cannot link a macOS binary, so a Mac publishes both
+# artifacts with scripts/publish-binary.sh; the manifest step hashes
+# whatever platforms the version prefixes hold, so the Mac's tarballs
+# join the same channels.
+name: release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  release-binaries:
+    if: ${{ !contains(gitea.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-amd64
+            target: x86_64-unknown-linux-gnu
+            packages: ""
+            cc: ""
+          - name: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            packages: gcc-aarch64-linux-gnu
+            cc: aarch64-linux-gnu-gcc
+    steps:
+      - uses: https://gitea.com/actions/checkout@v4
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: 1.98.1
+          target: ${{ matrix.target }}
+
+      - name: Check the tag matches the package versions
+        # cargo builds whatever the manifests declare, regardless of the
+        # tag: a mismatch must fail loudly instead of shipping a bundle
+        # whose version label does not name the release.
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for manifest in Cargo.toml backend/Cargo.toml; do
+            declared="$(awk -F'"' '/^version =/{print $2; exit}' "$manifest")"
+            if [ "$declared" != "$version" ]; then
+              echo "$manifest declares $declared, the tag is $GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install build dependencies
+        if: matrix.packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+
+      - name: Install the AWS CLI
+        # Ubuntu 24.04 dropped the awscli package; the official v2
+        # bundle is the source of truth. Skipped where the runner
+        # image already ships aws.
+        run: |
+          if command -v aws >/dev/null; then
+            echo "aws already present"
+          else
+            sudo apt-get update
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            sudo /tmp/aws/install
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws --version
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_BIN: ${{ matrix.cc }}
+          NAME: ${{ matrix.name }}
+        run: |
+          # The cc crate reads CC_<triple>, and cargo the linker
+          # through CARGO_TARGET_<TRIPLE>_LINKER; both spell the
+          # triple with underscores. aws-lc-sys (through rustls and
+          # jsonwebtoken) is the one C dependency and follows CC.
+          if [ -n "$CC_BIN" ]; then
+            triple="${TARGET//-/_}"
+            export "CC_${triple}=$CC_BIN"
+            export "AR_${triple}=${CC_BIN%gcc}ar"
+            export "CARGO_TARGET_$(echo "$triple" | tr '[:lower:]' '[:upper:]')_LINKER=$CC_BIN"
+          fi
+          cargo build --locked --release --target "$TARGET" \
+            -p rhema-desktop -p rhema-desktop-backend
+          # A cross-built binary cannot run here, so the label check runs
+          # only on the native leg. The broker's line carries its wire
+          # version after the package version, so it is matched as a
+          # prefix.
+          version="${GITHUB_REF_NAME#v}"
+          if [ "$TARGET" = "$(rustc -vV | sed -n 's/^host: //p')" ]; then
+            desktop_label="$("target/$TARGET/release/rhema-desktop" --version)"
+            if [ "$desktop_label" != "rhema-desktop $version" ]; then
+              echo "the built desktop reports '$desktop_label', not 'rhema-desktop $version'" >&2
+              exit 1
+            fi
+            broker_label="$("target/$TARGET/release/rhema-broker" --version)"
+            case "$broker_label" in
+              "rhema-broker $version "*) ;;
+              *)
+                echo "the built broker reports '$broker_label', not 'rhema-broker $version ...'" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          mkdir -p dist/desktop dist/broker
+          cp "target/$TARGET/release/rhema-desktop" dist/desktop/
+          cp LICENSE dist/desktop/
+          tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
+            rhema-desktop LICENSE
+          cp "target/$TARGET/release/rhema-broker" dist/broker/
+          cp LICENSE dist/broker/
+          tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
+            rhema-broker LICENSE
+
+      - name: Upload the tarballs
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RHEMA_DIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RHEMA_DIST_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          endpoint="https://s3.rhema.rs"
+          aws s3 cp "dist/rhema-desktop-${{ matrix.name }}.tar.gz" \
+            "s3://get/desktop/$version/" --endpoint-url "$endpoint"
+          aws s3 cp "dist/rhema-broker-${{ matrix.name }}.tar.gz" \
+            "s3://get/broker/$version/" --endpoint-url "$endpoint"
+
+  release-manifest:
+    # For each channel, hashes the tarballs as served (not as built),
+    # writes the version directory's checksums.txt, and rewrites the
+    # channel manifest with the stable pointer repointed. Only reached
+    # when every build leg above succeeded: by then both version
+    # directories hold every platform the release ships from CI.
+    if: ${{ !contains(gitea.ref_name, '-') }}
+    needs: release-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://gitea.com/actions/checkout@v4
+
+      - name: Install the AWS CLI
+        # Ubuntu 24.04 dropped the awscli package; the official v2
+        # bundle is the source of truth. Skipped where the runner
+        # image already ships aws.
+        run: |
+          if command -v aws >/dev/null; then
+            echo "aws already present"
+          else
+            sudo apt-get update
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            sudo /tmp/aws/install
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws --version
+
+      - name: Publish the channel manifests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RHEMA_DIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RHEMA_DIST_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bash .gitea/scripts/publish-manifest.sh "$version"

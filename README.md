@@ -21,3 +21,58 @@
 Rhema Desktop is a desktop app allowing you to interact with an AI agent that acts on your computer.
 
 <img align="center" src=".github/img/rhema-desktop-shot.png">
+
+## Install
+
+Linux (amd64, arm64) and macOS (arm64):
+
+```sh
+curl -fsSL https://get.rhema.rs/desktop.sh | sh
+```
+
+The installer puts `rhema-desktop` in `~/.local/bin`, or in
+`/usr/local/bin` with `--system`. It also installs `rhema` through the code
+channel when it is missing, since the desktop runs `rhema acp`. Run
+`rhema-desktop` inside a project directory.
+
+The broker is a separate artifact for the machine it runs on: a macOS arm64
+desktop connecting to a linux amd64 host needs the linux amd64 broker there,
+not a copy built beside the desktop. When the remote host has no broker (or
+one from an incompatible build), the desktop runs the broker channel's
+installer on that host: it detects the remote platform, verifies and
+installs the broker artifact for it, and installs `rhema` through the code
+channel when it is missing. To provision a host ahead of time, run the same
+installer on that host:
+
+```sh
+curl -fsSL https://get.rhema.rs/broker.sh | sh
+```
+
+For a host the broker channel cannot or should not reach, set
+`RHEMA_DESKTOP_BROKER` to a broker binary built for that host (a local build
+or an airgapped copy); the desktop uploads it instead.
+
+## Releasing
+
+A `v*` tag runs `.gitea/workflows/release.yaml`. It checks that the tag matches
+the version in `Cargo.toml` and `backend/Cargo.toml`, builds the linux-amd64
+and linux-arm64 desktop and broker artifacts, verifies the binaries report the
+tag's version, uploads them to `s3.rhema.rs` under `desktop/<version>/` and
+`broker/<version>/`, and rewrites `desktop/manifest.json` and
+`broker/manifest.json` with the stable pointer. Tags with a prerelease suffix
+publish nothing.
+
+Each desktop tarball carries `rhema-desktop` and `LICENSE`; each broker tarball
+carries `rhema-broker` and `LICENSE`.
+
+The macOS artifacts are built on a Mac and published with:
+
+```sh
+scripts/publish-binary.sh --version 0.1.0 --upload
+```
+
+That adds `rhema-desktop-darwin-arm64.tar.gz` and
+`rhema-broker-darwin-arm64.tar.gz` to their version prefixes and rewrites both
+manifests from every tarball each prefix holds, keeping the stable pointers.
+The manifest workflow republishes the manifests for a version already
+uploaded.

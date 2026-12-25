@@ -20,12 +20,27 @@ use rune::{AppSpec, Key, KeyEvent, Tx};
 
 use state::{App, CatalogState, Cmd, LivePhase, LiveTurn, Row, ToolRow, UiEvent};
 
+/// The `--version` line: the release legs compare it with the tag
+/// before publishing a build.
+fn version_line() -> String {
+    format!("rhema-desktop {}", env!("CARGO_PKG_VERSION"))
+}
+
 fn main() {
     if let Some(result) = broker::handle_args() {
         if let Err(err) = result {
             eprintln!("rhema-desktop: {err:#}");
             std::process::exit(1);
         }
+        return;
+    }
+
+    // `--version` answers before Rune boots, so the release legs can
+    // check a built binary against its tag without a display server.
+    if let Some(flag) = std::env::args().nth(1)
+        && matches!(flag.as_str(), "--version" | "-V")
+    {
+        println!("{}", version_line());
         return;
     }
 
@@ -39,7 +54,8 @@ fn main() {
         .unwrap_or_else(|| {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
         });
-    let workspace = workspace.canonicalize().unwrap_or(workspace);
+    let workspace =
+        rhema_desktop_backend::files::normalize_path(workspace.canonicalize().unwrap_or(workspace));
 
     // The light config keeps the keychain off the startup path: the
     // window opens on it, the worker boots fully and reports back.
@@ -1436,7 +1452,9 @@ pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
     };
     tx.open_folder(options, |s: &mut App, result, _tx| match result {
         Ok(Some(folder)) => {
-            let folder = folder.canonicalize().unwrap_or(folder);
+            let folder = rhema_desktop_backend::files::normalize_path(
+                folder.canonicalize().unwrap_or(folder),
+            );
             open_new_session(s, Some(folder));
         }
         Ok(None) => {}
@@ -1449,6 +1467,21 @@ pub(crate) fn open_new_project(s: &mut App, tx: &mut Tx) {
             });
         }
     });
+}
+
+/// Joins one segment onto a remote POSIX path without the desktop's
+/// platform separator, so a Windows desktop still sends `/home/dev/x`.
+fn remote_join(home: &std::path::Path, rest: &str) -> std::path::PathBuf {
+    let home = home.to_string_lossy();
+    let home = home.trim_end_matches('/');
+    let rest = rest.trim_start_matches('/');
+    if rest.is_empty() {
+        std::path::PathBuf::from(home)
+    } else if home.is_empty() {
+        std::path::PathBuf::from(format!("/{rest}"))
+    } else {
+        std::path::PathBuf::from(format!("{home}/{rest}"))
+    }
 }
 
 /// Resolves the path typed in the remote project dialog. `~` expands to the
@@ -1472,11 +1505,7 @@ fn remote_project_path(
         "The remote home folder is not known yet. Enter an absolute path.".to_owned()
     })?;
     let rest = rest.trim_start_matches('/');
-    Ok(if rest.is_empty() {
-        home.to_path_buf()
-    } else {
-        home.join(rest)
-    })
+    Ok(remote_join(home, rest))
 }
 
 /// The path fragment the folder suggestions complete and the directory they
@@ -1515,11 +1544,7 @@ fn remote_folder_query(input: &str, home: Option<&std::path::Path>) -> Option<Re
         home?.to_path_buf()
     } else if let Some(rest) = raw_parent.strip_prefix("~/") {
         let rest = rest.strip_suffix('/').unwrap_or(rest);
-        if rest.is_empty() {
-            home?.to_path_buf()
-        } else {
-            home?.join(rest)
-        }
+        remote_join(home?, rest)
     } else if raw_parent.starts_with('/') {
         let trimmed = raw_parent.trim_end_matches('/');
         std::path::PathBuf::from(if trimmed.is_empty() { "/" } else { trimmed })
@@ -2254,6 +2279,14 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_line_names_the_package_version() {
+        assert_eq!(
+            version_line(),
+            format!("rhema-desktop {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn saved_drafts_restore_text_and_attachments() {

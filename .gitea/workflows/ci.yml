@@ -39,6 +39,17 @@ jobs:
       - name: Test (ACP backend)
         run: cargo test --locked --workspace
 
+      - name: Check the Windows build
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --locked --target x86_64-pc-windows-gnu --workspace --all-targets
+
+      - name: Syntax-check the release scripts
+        run: |
+          bash -n .gitea/scripts/publish-manifest.sh
+          sh -n scripts/publish-binary.sh
+
       - name: Build the standalone broker without GUI crates
         run: |
           cargo build --locked -p rhema-desktop-backend --bin rhema-broker

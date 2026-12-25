@@ -6,6 +6,31 @@ use std::path::{Path, PathBuf};
 /// Largest local markdown image accepted from a remote environment.
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// A canonical path without Windows' verbatim prefix. `canonicalize`
+/// returns `\\?\C:\...` on Windows, which many tools the agent runs
+/// do not accept, so the ordinary spelling is restored.
+pub fn normalize_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+/// The user's home directory: `$HOME`, or `$USERPROFILE` on Windows
+/// where cmd and PowerShell do not set `HOME`.
+fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
+}
+
 /// The local file a markdown image source names, when it names one.
 /// Data URLs and `http(s)` sources return `None`; the window handles
 /// those itself.
@@ -16,11 +41,11 @@ pub fn resolve_markdown_file(workspace: &Path, src: &str) -> Option<PathBuf> {
     }
     let decoded = if let Some(rest) = src.strip_prefix("file://") {
         let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-        Some(percent_decode(rest))
+        Some(file_url_path(&percent_decode(rest)))
     } else if let Some(rest) = src.strip_prefix("file:") {
-        Some(percent_decode(rest))
-    } else if let Some(rest) = src.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")?;
+        Some(file_url_path(&percent_decode(rest)))
+    } else if let Some(rest) = home_relative(src) {
+        let home = home_dir()?;
         Some(
             PathBuf::from(home)
                 .join(rest)
@@ -88,6 +113,34 @@ pub fn read_image_event(request: u64, workspace: &Path, src: &str) -> crate::sta
             error: Some(error),
         },
     }
+}
+
+/// The part after `~/` (and `~\` on Windows) in a home-relative path.
+fn home_relative(src: &str) -> Option<&str> {
+    src.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            src.strip_prefix("~\\")
+        } else {
+            None
+        }
+    })
+}
+
+/// A `file:` URL path as a local path. A `file:///C:/dir/file` URL has a
+/// leading slash before the drive letter when parsed on Windows.
+fn file_url_path(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        let bytes = path.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return path[1..].to_owned();
+        }
+    }
+    path.to_owned()
 }
 
 fn clean_source(src: &str) -> &str {
@@ -205,5 +258,40 @@ mod tests {
         );
         assert!(read_markdown_image(&workspace, "missing.png").is_err());
         std::fs::remove_dir_all(&workspace).ok();
+    }
+
+    #[test]
+    fn file_url_path_drops_the_root_before_a_windows_drive() {
+        assert_eq!(file_url_path("/tmp/shot.png"), "/tmp/shot.png");
+        if cfg!(windows) {
+            assert_eq!(
+                file_url_path("/C:/Users/dev/shot.png"),
+                "C:/Users/dev/shot.png"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_path_strips_the_windows_verbatim_prefix() {
+        assert_eq!(
+            normalize_path(PathBuf::from("/work/project")),
+            PathBuf::from("/work/project")
+        );
+        if cfg!(windows) {
+            assert_eq!(
+                normalize_path(PathBuf::from(r"\\?\C:\Users\dev\project")),
+                PathBuf::from(r"C:\Users\dev\project")
+            );
+            assert_eq!(
+                normalize_path(PathBuf::from(r"\\?\UNC\server\share\project")),
+                PathBuf::from(r"\\server\share\project")
+            );
+        }
+    }
+
+    #[test]
+    fn home_relative_reads_tilde_paths() {
+        assert_eq!(home_relative("~/shot.png"), Some("shot.png"));
+        assert_eq!(home_relative("~other/shot.png"), None);
     }
 }
