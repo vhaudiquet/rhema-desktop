@@ -17,8 +17,10 @@ use anyhow::{Context, Result, bail};
 
 use crate::state::{BackendSnapshot, LiveActivity, LivePhase, SessionRow, UiEvent};
 
-/// How long the remote launcher and the forwarded socket each get.
-const SSH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the remote launcher and the forwarded socket each get. The
+/// launcher allows `ConnectTimeout=10`, short `timeout 3` probes, and a
+/// 20-second bind wait, so its own deadline must sit comfortably above that.
+const SSH_TIMEOUT: Duration = Duration::from_secs(45);
 /// One more second than the launcher leaves for the broker's first listen.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Uploading a broker can take longer than the short launcher probe.
@@ -173,6 +175,10 @@ pub fn shell_quote(value: &str) -> String {
 /// SSH commands skip interactive shell profiles, so when PATH has no rhema
 /// the launcher asks the user's login shell for its PATH (login interactive
 /// first, then interactive) and searches that too.
+///
+/// The broker resolves `~/.local/bin/rhema-broker` before `PATH`: that is
+/// where [`install_script`] puts an auto-installed or upgraded broker, so a
+/// stale copy earlier on `PATH` cannot shadow the upload and loop forever.
 fn launcher_script(environment: &RemoteEnvironment) -> String {
     let acp_args = shell_quote("acp --protocol v2");
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
@@ -190,10 +196,10 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
          PATH=\"${{PATH:-/usr/bin:/bin}}\"\n\
          export PATH\n\
          broker='rhema-broker'\n\
-         if command -v \"$broker\" >/dev/null 2>&1; then\n\
-           broker=$(command -v \"$broker\")\n\
-         elif [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
+         if [ -x \"$HOME/.local/bin/rhema-broker\" ]; then\n\
            broker=\"$HOME/.local/bin/rhema-broker\"\n\
+         elif command -v \"$broker\" >/dev/null 2>&1; then\n\
+           broker=$(command -v \"$broker\")\n\
          else\n\
            printf 'remote broker is not installed: %s\\n' \"$broker\" >&2\n\
            exit {BROKER_NOT_INSTALLED}\n\
@@ -739,10 +745,31 @@ struct Forward {
     _local_dir: tempfile::TempDir,
     local_socket: PathBuf,
     stderr: Arc<Mutex<String>>,
+    stderr_drain: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Forward {
     fn stderr(&self) -> String {
+        // The exit may be observed before the reader thread has drained
+        // the pipe. Give it a short moment so the reported error is not
+        // empty; an inherited pipe that never closes only costs the wait.
+        {
+            let mut slot = self
+                .stderr_drain
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(handle) = slot.as_ref() {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished()
+                    && let Some(handle) = slot.take()
+                {
+                    let _ = handle.join();
+                }
+            }
+        }
         self.stderr
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1436,7 +1463,7 @@ fn forward(
     let stderr = Arc::new(Mutex::new(String::new()));
     let mut pipe = child.stderr.take().expect("the forward pipes stderr");
     let captured = stderr.clone();
-    std::thread::spawn(move || {
+    let drain = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = pipe.read_to_end(&mut bytes);
         *captured.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -1447,6 +1474,7 @@ fn forward(
         _local_dir: local_dir,
         local_socket: local_socket.clone(),
         stderr,
+        stderr_drain: Mutex::new(Some(drain)),
     });
     let started = Instant::now();
     loop {
@@ -1726,11 +1754,13 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let first = temp.path().join("path first");
         let second = temp.path().join("path second");
         let local = home.join(".local/bin");
-        for directory in [&first, &second, &local] {
+        for directory in [&first, &second] {
             std::fs::create_dir_all(directory).unwrap();
             write_broker_mock(&directory.join("rhema-broker"));
             write_executable(&directory.join("rhema"), "#!/bin/sh\nexit 0\n");
         }
+        std::fs::create_dir_all(&local).unwrap();
+        write_executable(&local.join("rhema"), "#!/bin/sh\nexit 0\n");
         link_launcher_utilities(&first);
         let path = format!("{}:{}", first.display(), second.display());
         let ssh = fake_ssh_with_path(temp.path(), &home, &path);
@@ -1766,7 +1796,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
     }
 
     #[test]
-    fn the_installed_broker_is_a_fallback_after_path() {
+    fn the_installed_broker_wins_over_a_stale_one_on_path() {
         let _spawn_guard = process_spawn_test_guard();
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("remote home");
@@ -1774,6 +1804,9 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let local = home.join(".local/bin");
         std::fs::create_dir_all(&path_dir).unwrap();
         std::fs::create_dir_all(&local).unwrap();
+        // Auto-installs and upgrades land in ~/.local/bin, so that copy
+        // must be the one the launcher runs even when PATH has an older one.
+        write_broker_mock(&path_dir.join("rhema-broker"));
         write_broker_mock(&local.join("rhema-broker"));
         write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
         link_launcher_utilities(&path_dir);
@@ -2457,6 +2490,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
             local_socket: dir.path().join("broker.sock"),
             _local_dir: dir,
             stderr: Arc::new(Mutex::new(String::new())),
+            stderr_drain: Mutex::new(None),
         });
         let (writer_tx, writer_rx) = std::sync::mpsc::channel();
         let closed = Arc::new(AtomicBool::new(false));

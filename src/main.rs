@@ -762,7 +762,13 @@ fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraf
     if has_draft_content(&s.composer.text, &s.pending) {
         let key = s.active_session.clone().or_else(|| s.active_draft.clone());
         if let Some(id) = key {
-            let workspace = state::is_temp_draft_key(&id).then(|| s.cfg.workspace.clone());
+            let workspace = state::is_temp_draft_key(&id).then(|| {
+                if s.active.workspace.as_os_str().is_empty() {
+                    s.cfg.workspace.clone()
+                } else {
+                    s.active.workspace.clone()
+                }
+            });
             drafts.insert(
                 id,
                 saved_from_parts(&s.composer.text, &s.pending, workspace),
@@ -1823,23 +1829,12 @@ pub(crate) fn open_new_session(s: &mut App, workspace: Option<std::path::PathBuf
         return;
     }
     let target = workspace.unwrap_or_else(|| s.cfg.workspace.clone());
-    let old_empty = s.active_session.is_some()
-        && s.active.write_ms == 0
-        && !s
-            .active
-            .rows
-            .iter()
-            .any(|row| matches!(row, Row::User { .. }));
-    if old_empty {
-        s.composer = rune::TextEdit::default();
-        s.pending.clear();
-        crate::persist_drafts(s);
-    }
     if s.active_session.is_none() {
         // Already on a draft: keep its text under its own temporary key and
         // start a fresh draft without waiting for the backend round trip.
         let before = s.view_key();
-        stash_draft(s, before.as_deref());
+        let current_workspace = s.cfg.workspace.clone();
+        stash_draft(s, before.as_deref(), &current_workspace);
         let key = state::new_draft_key();
         s.active_draft = Some(key.clone());
         restore_draft(s, Some(&key));
@@ -1876,7 +1871,8 @@ pub(crate) fn switch_to_draft(s: &mut App, key: &str) {
         .unwrap_or_else(|| s.cfg.workspace.clone());
     if s.active_session.is_none() {
         let before = s.view_key();
-        stash_draft(s, before.as_deref());
+        let current_workspace = s.cfg.workspace.clone();
+        stash_draft(s, before.as_deref(), &current_workspace);
         s.active_draft = Some(key.to_owned());
         restore_draft(s, Some(key));
         persist_drafts(s);
@@ -1938,7 +1934,7 @@ fn event_targets_active(s: &App, event: &UiEvent) -> bool {
     }
 }
 
-fn stash_draft(s: &mut App, id: Option<&str>) {
+fn stash_draft(s: &mut App, id: Option<&str>, current_workspace: &std::path::Path) {
     let Some(id) = id else {
         return;
     };
@@ -1950,7 +1946,7 @@ fn stash_draft(s: &mut App, id: Option<&str>) {
         s.drafts
             .get(id)
             .and_then(|draft| draft.workspace.clone())
-            .unwrap_or_else(|| s.cfg.workspace.clone())
+            .unwrap_or_else(|| current_workspace.to_path_buf())
     });
     s.drafts.insert(
         id.to_owned(),
@@ -1969,16 +1965,28 @@ fn restore_draft(s: &mut App, id: Option<&str>) {
     crate::view::hydrate_pending_previews(s);
 }
 
+/// Shows or hides the session sidebar and persists the choice.
+pub(crate) fn toggle_sidebar(s: &mut App) {
+    s.sidebar_open = !s.sidebar_open;
+    if !s.sidebar_open {
+        s.session_menu = None;
+        s.new_session_menu = false;
+    }
+    s.prefs.sidebar_open = Some(s.sidebar_open);
+    save_ui_prefs(s);
+}
+
 /// Switches to another already-open session without a worker round trip.
 pub(crate) fn switch_to_open_session(s: &mut App, key: &str) -> bool {
     let before = s.view_key();
+    let before_workspace = s.cfg.workspace.clone();
     if !s.switch_session(key) {
         return false;
     }
     s.loading_session = false;
     s.loading_session_target = None;
     s.active_draft = None;
-    stash_draft(s, before.as_deref());
+    stash_draft(s, before.as_deref(), &before_workspace);
     let after = s.view_key();
     restore_draft(s, after.as_deref());
     persist_drafts(s);
@@ -1997,6 +2005,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
     let mut refresh_mcp = false;
     let before_session = s.active_session.clone();
     let before_view = s.view_key();
+    let before_workspace = s.cfg.workspace.clone();
     let inner = event_payload(&event);
     let connection_restored = matches!(
         inner,
@@ -2098,7 +2107,7 @@ fn apply_event(s: &mut App, event: UiEvent) {
     }
     let after_view = s.view_key();
     if before_view != after_view {
-        stash_draft(s, before_view.as_deref());
+        stash_draft(s, before_view.as_deref(), &before_workspace);
         restore_draft(s, after_view.as_deref());
         persist_drafts(s);
     } else if before_session != after_session {
@@ -2227,17 +2236,15 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Command(',') => {
-            s.settings_open = !s.settings_open;
+            if s.settings_open {
+                crate::settings::close_settings(s);
+            } else {
+                s.settings_open = true;
+            }
             true
         }
         Key::Command('b') => {
-            s.sidebar_open = !s.sidebar_open;
-            if !s.sidebar_open {
-                s.session_menu = None;
-                s.new_session_menu = false;
-            }
-            s.prefs.sidebar_open = Some(s.sidebar_open);
-            save_ui_prefs(s);
+            toggle_sidebar(s);
             true
         }
         _ => false,

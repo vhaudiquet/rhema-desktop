@@ -22,9 +22,32 @@ use crate::state::{
     provider_uses_login,
 };
 
+/// Closes the settings sheet and clears every transient dialog and
+/// in-flight provider sign-in, so reopening starts clean and no hidden
+/// login can add a provider behind the user's back.
+pub(crate) fn close_settings(s: &mut App) {
+    cancel_provider_login(s);
+    s.settings_open = false;
+    s.settings.reset_confirm = false;
+    s.settings.add = None;
+    s.settings.mcp_add = None;
+    s.settings.sandbox_add = None;
+    s.settings.sandbox_remove = None;
+    s.settings.websearch_add = None;
+    s.settings.websearch_remove = None;
+    s.settings.decision_add = None;
+    s.settings.decision_remove = None;
+    s.settings.subagent_model_picker = false;
+    s.settings.environment_add = None;
+    s.settings.environment_error = None;
+    s.settings.profile_add = None;
+    s.settings.profile_error = None;
+    s.settings.font_picker = false;
+    s.settings.colors_picker = false;
+}
+
 /// Builds the settings dialog into `layer`.
 pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
-    let _ = s;
     if !s.settings_open {
         return;
     }
@@ -61,10 +84,7 @@ pub fn dialog(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .header(false)
         .body_padded(false)
         .body_scrollable(false)
-        .on_close(|s: &mut App| {
-            s.settings_open = false;
-            s.settings.reset_confirm = false;
-        })
+        .on_close(close_settings)
         .child(body)
         .build(k, layer);
     // The add dialogs stack over the sheet when open.
@@ -439,10 +459,7 @@ fn settings_header(s: &App, t: &Theme, k: &Kit) -> El {
             .variant(IconButtonVariant::Ghost)
             .label("Close settings")
             .help("Close settings")
-            .on_press(|s: &mut App| {
-                s.settings_open = false;
-                s.settings.reset_confirm = false;
-            })
+            .on_press(close_settings)
             .build(k)
             .key("close-settings"),
     );
@@ -1939,6 +1956,7 @@ pub(crate) fn select_environment(s: &mut App, target: Option<String>) {
 fn remove_environment(s: &mut App, name: &str) {
     let mut updated = s.prefs.environments.clone();
     updated.retain(|environment| environment.name.as_str() != name);
+    let previous = s.prefs.clone();
     s.prefs.environments = updated.clone();
     rhema_desktop_backend::config::retain_model_scopes(&mut s.prefs);
     s.settings.environment_error = None;
@@ -1946,6 +1964,9 @@ fn remove_environment(s: &mut App, name: &str) {
         .send(crate::state::Cmd::EnvironmentsChanged(updated))
         .is_err()
     {
+        // The broker never saw the removal; a later prefs save would
+        // otherwise delete it from disk anyway.
+        s.prefs = previous;
         s.settings.environment_error = Some("The agent connection is closed.".to_owned());
     }
 }
@@ -2140,20 +2161,30 @@ fn save_environment(s: &mut App) {
             let rename = original_name
                 .as_ref()
                 .map(|original_name| (original_name.clone(), environment.name.clone()));
+            // Stage the added list but do not commit it to the prefs until
+            // the backend accepted the command; a failed send must not leave
+            // a phantom environment that persists and blocks a retry.
+            let added = original_name.is_none().then(|| {
+                let mut environments = s.prefs.environments.clone();
+                environments.push(environment.clone());
+                environments
+            });
             let command = if let Some(original_name) = original_name {
                 crate::state::Cmd::EditEnvironment {
                     original_name,
                     environment,
                 }
             } else {
-                s.prefs.environments.push(environment);
-                crate::state::Cmd::EnvironmentsChanged(s.prefs.environments.clone())
+                crate::state::Cmd::EnvironmentsChanged(added.clone().unwrap_or_default())
             };
             if s.cmds.send(command).is_err() {
                 if let Some(add) = s.settings.environment_add.as_mut() {
                     add.error = Some("The agent connection is closed.".to_owned());
                 }
             } else {
+                if let Some(environments) = added {
+                    s.prefs.environments = environments;
+                }
                 if let Some((original_name, new_name)) = rename {
                     rhema_desktop_backend::config::rename_model_scope(
                         &mut s.prefs,
@@ -2646,7 +2677,7 @@ fn mcp_pane(s: &App, t: &Theme, k: &Kit) -> El {
                                     s,
                                     crate::mcp::Command::SetDisabled {
                                         name: toggle_name.clone(),
-                                        disabled: muted,
+                                        disabled: !muted,
                                     },
                                 );
                             })
@@ -5031,12 +5062,6 @@ fn font_picker(s: &App, t: &Theme, k: &Kit) -> El {
                         .min_w(0.0)
                         .grow(1.0)
                         .max_w(300.0),
-                )
-                .child(
-                    text(name.to_owned())
-                        .font(type_::LABEL)
-                        .color(t.text3)
-                        .min_w(0.0),
                 ),
         );
     }

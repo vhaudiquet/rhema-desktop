@@ -593,6 +593,8 @@ impl Acp {
                 })
                 .is_err()
             {
+                // The worker is gone: no prompt can ever settle, so clear
+                // the busy count instead of leaving it stuck forever.
                 let mut core = self.shared.core();
                 core.draft_accepted = 0;
                 drop(core);
@@ -622,6 +624,8 @@ impl Acp {
             .is_err()
         {
             {
+                // Same as the draft branch: a closed channel means no
+                // event will close these acceptances.
                 let mut core = self.shared.core();
                 if let Some(session) = core.sessions.get_mut(&id) {
                     session.accepted = 0;
@@ -1470,8 +1474,11 @@ fn start_parked_prompt(
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LiveStatusWire {
+    #[serde(default)]
     version: u64,
+    #[serde(default)]
     subagents: Vec<LiveSubagentWire>,
+    #[serde(default)]
     jobs: Vec<LiveJobWire>,
 }
 
@@ -2299,6 +2306,7 @@ async fn fetch_sessions(
 ) -> std::result::Result<Vec<SessionInfo>, String> {
     let mut infos = Vec::new();
     let mut cursor = None;
+    let mut seen = std::collections::BTreeSet::new();
     loop {
         let mut request = ListSessionsRequest::new();
         request.cursor = cursor.clone();
@@ -2310,7 +2318,7 @@ async fn fetch_sessions(
         infos.extend(response.sessions);
         match response.next_cursor {
             Some(next) => {
-                if cursor.as_ref() == Some(&next) {
+                if !seen.insert(next.as_ref().to_owned()) {
                     return Err("session/list returned a repeated cursor".to_owned());
                 }
                 cursor = Some(next);
@@ -2756,29 +2764,29 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
             if steering {
-                let (automatic, replaying) = {
+                let replaying = {
                     let mut core = shared.core();
                     let replaying = core.replaying(session);
-                    let automatic = {
-                        let entry = core.session_mut(session);
-                        entry.turn_open = true;
+                    let entry = core.session_mut(session);
+                    entry.turn_open = true;
+                    // A steered generation born from a job or subagent
+                    // notification is not a user prompt: it must not consume
+                    // one of the turn's accepted prompt slots at Idle.
+                    if !automatic {
                         entry.turn_steered = entry.turn_steered.saturating_add(1);
-                        entry.turn_automatic
-                    };
-                    if !automatic && !replaying {
-                        let entry = core.session_mut(session);
-                        entry.accepted = entry.accepted.max(1);
+                        if !replaying {
+                            entry.accepted = entry.accepted.max(1);
+                        }
                     }
                     if !replaying {
-                        core.session_mut(session).write_ms = crate::reduce::now_ms();
+                        entry.write_ms = crate::reduce::now_ms();
                     }
-                    (automatic, replaying)
+                    replaying
                 };
                 shared.refresh_busy();
                 if replaying {
                     return;
                 }
-                let _ = automatic;
                 shared.emit_session(session, UiEvent::Steered);
                 return;
             }
@@ -2885,6 +2893,11 @@ fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 }
                 entry.cost
             };
+            // ACP's `used` is the tokens currently in context, not billed
+            // prompt/completion counts. The desktop gauge sums input and
+            // output, so carry the context figure in `input_tokens` and
+            // leave the completion split at zero; `size` matches the model
+            // card's `rs.rhema/context_window`, which already feeds the gauge.
             let used = into_value(usage.used).unwrap_or(0).min(u64::from(u32::MAX)) as u32;
             shared.emit_session(
                 session,
@@ -3547,9 +3560,12 @@ fn rfc3339_to_ms(stamp: &str) -> Option<u64> {
     let year: i64 = date_parts.next()?.parse().ok()?;
     let month: u32 = date_parts.next()?.parse().ok()?;
     let day: u32 = date_parts.next()?.parse().ok()?;
-    let (time, offset) = match rest.split_once(['+', '-']) {
-        Some((time, offset)) => (time, Some((rest.starts_with('-'), offset))),
-        None => (rest.trim_end_matches('Z'), None),
+    let (time, offset) = if let Some((time, offset)) = rest.split_once('+') {
+        (time, Some((false, offset)))
+    } else if let Some((time, offset)) = rest.split_once('-') {
+        (time, Some((true, offset)))
+    } else {
+        (rest.trim_end_matches('Z'), None)
     };
     let mut time_parts = time.split(':');
     let hour: i64 = time_parts.next()?.parse().ok()?;
@@ -4992,10 +5008,14 @@ mod tests {
             rfc3339_to_ms("2026-12-19T18:49:16.452Z"),
             Some(1_797_638_400_000 + 18 * 3_600_000 + 49 * 60_000 + 16_452)
         );
-        // An offset shifts the instant.
+        // An offset shifts the instant: east of UTC is earlier, west is later.
         assert_eq!(
             rfc3339_to_ms("2026-12-19T00:00:00.000+01:00"),
             Some(1_797_638_400_000 - 3_600_000)
+        );
+        assert_eq!(
+            rfc3339_to_ms("2026-12-19T00:00:00.000-05:00"),
+            Some(1_797_638_400_000 + 5 * 3_600_000)
         );
         assert_eq!(rfc3339_to_ms("not a stamp"), None);
     }
@@ -5743,6 +5763,45 @@ mod tests {
             Ok(UiEvent::TurnDone { .. })
         ));
         assert!(rx.try_recv().map(payload).is_err());
+    }
+
+    #[test]
+    fn automatic_steering_does_not_consume_a_user_acceptance() {
+        let (shared, rx) = test_shared();
+        // The original user prompt and one parked prompt are accepted.
+        shared.core().session_mut("s").accepted = 2;
+        shared.refresh_busy();
+        on_update(
+            &shared,
+            "s",
+            SessionUpdate::StateUpdate(StateUpdate::Running(Default::default())),
+        );
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::TurnStart)));
+
+        // A job or subagent notification steered into the live turn is
+        // not a user prompt and must not release the parked prompt.
+        let steering = RunningStateUpdate::new().meta(serde_json::Map::from_iter([
+            ("rs.rhema/steering".to_owned(), serde_json::json!(true)),
+            ("rs.rhema/automatic".to_owned(), serde_json::json!(true)),
+        ]));
+        on_update(
+            &shared,
+            "s",
+            SessionUpdate::StateUpdate(StateUpdate::Running(steering)),
+        );
+        assert!(matches!(rx.try_recv().map(payload), Ok(UiEvent::Steered)));
+
+        on_update(
+            &shared,
+            "s",
+            SessionUpdate::StateUpdate(StateUpdate::Idle(Default::default())),
+        );
+        assert_eq!(shared.core().sessions["s"].accepted, 1);
+        assert!(shared.busy.load(Ordering::Relaxed));
+        assert!(matches!(
+            rx.try_recv().map(payload),
+            Ok(UiEvent::TurnDone { .. })
+        ));
     }
 
     #[test]

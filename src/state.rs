@@ -1090,9 +1090,7 @@ impl App {
         }
         self.reconnect_attempt = 0;
         self.reconnect_due = None;
-        if !self.send_remote_connect() {
-            self.settings.environment_error = None;
-        }
+        self.send_remote_connect();
     }
 
     /// Schedules the next automatic reconnect attempt after a remote failure.
@@ -1101,6 +1099,21 @@ impl App {
             return;
         }
         let Some(delay) = RECONNECT_DELAYS.get(self.reconnect_attempt).copied() else {
+            // The ladder is spent. Say so once instead of going quiet with
+            // a dead connection; Refresh connection still retries manually.
+            let text = match self.active_environment() {
+                Some(environment) => format!(
+                    "Could not reconnect to {}. Use Refresh connection to try again.",
+                    environment.name
+                ),
+                None => "Could not reconnect. Use Refresh connection to try again.".to_owned(),
+            };
+            if !self.notices.iter().any(|notice| notice.text == text) {
+                self.notices.push(Notice {
+                    text,
+                    kind: NoticeKind::Error,
+                });
+            }
             return;
         };
         self.reconnect_attempt += 1;
@@ -1338,10 +1351,23 @@ impl App {
         if self.multi_session && self.is_session_open(&key) {
             crate::switch_to_open_session(self, &key);
         } else if !self.loading_session {
-            self.loading_session = true;
-            self.loading_session_target = Some(key);
-            let _ = self.cmds.send(Cmd::Resume(path));
+            resume_session(self, key, path);
         }
+    }
+}
+
+/// Resumes a saved session in the backend. A failed send clears the
+/// loading flag so session clicks do not stay wedged forever.
+pub(crate) fn resume_session(s: &mut App, key: String, path: std::path::PathBuf) {
+    s.loading_session = true;
+    s.loading_session_target = Some(key);
+    if s.cmds.send(Cmd::Resume(path)).is_err() {
+        s.loading_session = false;
+        s.loading_session_target = None;
+        s.notices.push(Notice {
+            text: "The agent connection is closed.".to_owned(),
+            kind: NoticeKind::Error,
+        });
     }
 }
 

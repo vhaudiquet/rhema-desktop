@@ -354,13 +354,7 @@ fn chrome_titlebar(
             "Toggle session sidebar",
             &icons::PANEL_LEFT,
             t,
-            |s: &mut App| {
-                s.sidebar_open = !s.sidebar_open;
-                if !s.sidebar_open {
-                    s.session_menu = None;
-                    s.new_session_menu = false;
-                }
-            },
+            crate::toggle_sidebar,
         ));
     if s.sidebar_open {
         sidebar_controls = sidebar_controls
@@ -1476,9 +1470,7 @@ fn session_row(
             } else if s.multi_session && s.is_session_open(&press_key) {
                 crate::switch_to_open_session(s, &press_key);
             } else if !s.loading_session {
-                s.loading_session = true;
-                s.loading_session_target = Some(press_key.clone());
-                let _ = s.cmds.send(crate::state::Cmd::Resume(press_path.clone()));
+                crate::state::resume_session(s, press_key.clone(), press_path.clone());
             }
         });
         if !temp_draft {
@@ -2556,6 +2548,12 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
         return;
     }
     let pending = std::mem::take(&mut s.pending);
+    let pending_backup = pending.clone();
+    let composer_backup = if s.composer.text.is_empty() {
+        prompt.clone()
+    } else {
+        s.composer.text.clone()
+    };
     s.composer = rune::TextEdit::default();
     crate::persist_drafts(s);
     // The bubble shows immediately, below the live answer when queued.
@@ -2589,6 +2587,13 @@ pub(crate) fn submit_text(s: &mut App, prompt: String) {
             s.awaiting_turn = false;
             s.rows.pop();
         }
+        // The send never reached the worker: give the unsent text and
+        // attachments back instead of discarding what the user wrote.
+        s.pending = pending_backup;
+        let mut composer = rune::TextEdit::default();
+        composer.replace_text(composer_backup);
+        s.composer = composer;
+        crate::persist_drafts(s);
         s.notices.push(crate::state::Notice {
             text: "the agent connection is closed".to_owned(),
             kind: crate::state::NoticeKind::Error,
@@ -2791,7 +2796,12 @@ fn status_model(s: &App, t: &Theme) -> El {
                     // Refresh every open so a catalog that came up empty
                     // (or a provider added since) heals without a restart.
                     // Cache-ready rows stay visible until the reply lands.
-                    s.cmds.send(crate::state::Cmd::FetchCatalog).ok();
+                    if s.cmds.send(crate::state::Cmd::FetchCatalog).is_err()
+                        && matches!(s.catalog, CatalogState::Fetching)
+                    {
+                        s.catalog =
+                            CatalogState::Failed("The agent connection is closed.".to_owned());
+                    }
                 }
             } else {
                 s.settings_open = true;

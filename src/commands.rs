@@ -354,9 +354,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
             if s.multi_session && s.is_session_open(&key) {
                 crate::switch_to_open_session(s, &key);
             } else if !s.loading_session {
-                s.loading_session = true;
-                s.loading_session_target = Some(key);
-                let _ = s.cmds.send(crate::state::Cmd::Resume(path));
+                crate::state::resume_session(s, key, path);
             }
         }
     }

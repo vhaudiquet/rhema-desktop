@@ -123,14 +123,20 @@ impl MarkdownImages {
 
     /// Adds the worker command channel used for remote file reads.
     pub fn with_commands(self, cmds: std::sync::mpsc::Sender<Cmd>) -> Self {
-        self.entries.lock().unwrap().cmds = Some(cmds);
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cmds = Some(cmds);
         self
     }
 
     /// Sets the active remote environment. Changing it drops cached
     /// pictures so one environment's files never appear in another.
     pub fn set_scope(&self, scope: Option<String>) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries.scope == scope {
             return;
         }
@@ -146,7 +152,11 @@ impl MarkdownImages {
     }
 
     fn is_remote(&self) -> bool {
-        self.entries.lock().unwrap().scope.is_some()
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scope
+            .is_some()
     }
 
     /// The picture for a markdown image source, or `None` when the
@@ -172,7 +182,10 @@ impl MarkdownImages {
         match parse_source_in(workspace, src, remote)? {
             Source::Data(bytes) => {
                 let key = format!("data:{}", src.trim());
-                let mut entries = self.entries.lock().unwrap();
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 entries.rendered = true;
                 let epoch = entries.epoch;
                 if let Some(entry) = entries.map.get_mut(&key) {
@@ -203,7 +216,10 @@ impl MarkdownImages {
                     len: meta.len(),
                 };
                 let key = path.to_string_lossy().into_owned();
-                let mut entries = self.entries.lock().unwrap();
+                let mut entries = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 entries.rendered = true;
                 let epoch = entries.epoch;
                 if let Some(entry) = entries.map.get_mut(&key)
@@ -239,7 +255,10 @@ impl MarkdownImages {
         let Some(source) = parse_source_in(workspace, src, remote) else {
             return false;
         };
-        let entries = self.entries.lock().unwrap();
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match source {
             Source::Remote(url) => {
                 entries.loading.contains(&url)
@@ -264,7 +283,10 @@ impl MarkdownImages {
         let Some(source) = parse_source_in(workspace, src, remote) else {
             return false;
         };
-        let entries = self.entries.lock().unwrap();
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match source {
             Source::Remote(url) => {
                 entries.failed.contains(&url)
@@ -293,7 +315,10 @@ impl MarkdownImages {
         data: Option<String>,
         error: Option<String>,
     ) {
-        let mut state = self.entries.lock().unwrap();
+        let mut state = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(PendingFile { key, reference }) = state.pending.remove(&request) else {
             return;
         };
@@ -343,7 +368,10 @@ impl MarkdownImages {
     /// cached picture stays on screen; the same reference reuses it.
     fn remote_file(&self, workspace: &Path, src: String, reference: &str) -> Option<Image> {
         let key = remote_file_key(workspace, &src);
-        let mut state = self.entries.lock().unwrap();
+        let mut state = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.rendered = true;
         let epoch = state.epoch;
         let cached = state
@@ -399,7 +427,10 @@ impl MarkdownImages {
             src,
         });
         if sent.is_err() {
-            let mut state = self.entries.lock().unwrap();
+            let mut state = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.loading.remove(&key);
             state.pending.remove(&request);
             state.failed.insert(key.clone());
@@ -414,7 +445,10 @@ impl MarkdownImages {
     /// True when a fetch finished or a picture decoded since the last
     /// call, so the window should redraw.
     pub fn poll(&self) -> bool {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries.rendered {
             entries.rendered = false;
             entries.epoch = entries.epoch.saturating_add(1);
@@ -435,7 +469,10 @@ impl MarkdownImages {
     /// the first time the URL is seen.
     fn remote(&self, cache: &Arc<ImageCache>, url: String) -> Option<Image> {
         let key = remote_key(&url);
-        let mut state = self.entries.lock().unwrap();
+        let mut state = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.rendered = true;
         let epoch = state.epoch;
         if let Some(entry) = state.map.get_mut(&key) {
@@ -464,7 +501,9 @@ impl MarkdownImages {
         runtime.spawn(async move {
             let result = fetch_remote(&fetch_url).await;
             let image = result.map(|bytes| cache.load(bytes));
-            let mut state = entries.lock().unwrap();
+            let mut state = entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.loading.remove(&fetch_url);
             match image {
                 Ok(image) => {
