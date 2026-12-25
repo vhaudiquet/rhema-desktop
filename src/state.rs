@@ -898,11 +898,39 @@ pub struct App {
     pub network_online: Option<bool>,
     /// A message from opening a new project, shown as a toast.
     pub project_error: Option<String>,
-    /// The result of the standalone macOS folder picker running on its own
-    /// thread, checked once per poll.
-    #[cfg(target_os = "macos")]
-    pub project_picker:
-        Option<std::sync::mpsc::Receiver<Result<Option<std::path::PathBuf>, String>>>,
+    /// The project-path dialog for opening a project over SSH.
+    pub remote_project: Option<RemoteProject>,
+    /// Folder listings fetched from the active environment, keyed by
+    /// environment name and remote directory.
+    pub remote_folders: HashMap<String, Vec<String>>,
+    /// The newest remote folder listing request.
+    pub remote_folder_listing: rune::Latest<RemoteFolderListing>,
+}
+
+/// The remote project dialog: a path on the active environment.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteProject {
+    pub path: TextEdit,
+    pub error: Option<String>,
+    /// The folder suggestion selected with the keyboard or pointer.
+    pub active: Option<usize>,
+    /// Trimmed input last seen by the folder poller.
+    pub completion_input: String,
+    /// Cache key of the directory being listed, waiting, or failed.
+    pub requested: Option<String>,
+    /// Whether the requested directory listing is still in flight.
+    pub loading: bool,
+    /// Whether the requested directory listing failed.
+    pub failed: bool,
+    /// Folder listing error for the requested directory.
+    pub completion_error: Option<String>,
+}
+
+/// A folder listing returned by the background request.
+#[derive(Debug, Clone)]
+pub struct RemoteFolderListing {
+    pub cache_key: String,
+    pub result: Result<Vec<String>, String>,
 }
 
 /// Delays before the three automatic reconnect attempts after the active

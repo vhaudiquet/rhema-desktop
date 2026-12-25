@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
 use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Loader, Markdown, ScrollBar, Spinner, TextInput, context_menu, root};
+use rune_kit::{
+    Button, ButtonVariant, Dialog, Field, Loader, Markdown, ScrollBar, Spinner, TextInput,
+    context_menu, root,
+};
 
 use crate::icons;
 use crate::palette::{self, Appearance, Theme};
@@ -78,6 +81,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     effort_popover(s, &t, &k, &mut overlays);
     environment_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
+    remote_project_dialog(s, &t, &k, &mut overlays);
     image_preview(s, cx, &k, &mut overlays);
     crate::commands::palette(s, &t, &k, &mut overlays);
     if let Some(message) = &s.project_error {
@@ -960,6 +964,228 @@ fn title_is_opening_prompt(title: &str, opening_prompt: Option<&str>) -> bool {
         return true;
     }
     chars.len() > 400 && title == chars[..400].iter().collect::<String>()
+}
+
+/// The dialog for opening a project on the active SSH environment. Remote
+/// folders cannot go through the local native picker, so the path is typed.
+fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+    let Some(dialog) = &s.remote_project else {
+        return;
+    };
+    let Some(environment) = s.active_environment() else {
+        return;
+    };
+    let assist = crate::remote_project_assist(s);
+    let active = dialog
+        .active
+        .filter(|&index| index < assist.suggestions.len());
+    let placeholder = s
+        .workspace_home
+        .as_ref()
+        .map(|home| home.join("projects/my-app").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/home/you/projects/my-app".to_owned());
+    let input = TextInput::new(&dialog.path)
+        .label("Project path")
+        .placeholder(placeholder)
+        .width(None)
+        .autofocus()
+        .invalid(dialog.error.is_some())
+        .auto_complete(rune::AutoComplete::List)
+        .active_descendant(active.map(|index| format!("remote-project-suggestion-{index}")))
+        .on_edit(|s: &mut App| {
+            &mut s
+                .remote_project
+                .as_mut()
+                .expect("the remote project dialog is open")
+                .path
+        })
+        .on_change(|s: &mut App, _tx: &mut Tx| {
+            if let Some(dialog) = s.remote_project.as_mut() {
+                dialog.active = None;
+                dialog.error = None;
+            }
+        })
+        .on_submit(|s: &mut App, _: &mut Tx| crate::open_remote_project(s))
+        .build(k)
+        .key("remote-project-path")
+        .on_key_preview(crate::remote_project_key);
+    let field = Field::new().label("Project path").control(input).build(k);
+    let mut path_block = col()
+        .key("remote-project-path-block")
+        .w_full()
+        .gap(space::S2)
+        .child(field);
+    if let Some(error) = &dialog.error {
+        path_block = path_block.child(
+            text(error.clone())
+                .key("remote-project-error")
+                .font(type_::SECTION)
+                .color(t.error)
+                .wrap()
+                .w_full(),
+        );
+    }
+    if let Some(suggestions) = folder_suggestions_box(&assist, active, t) {
+        path_block = path_block.child(suggestions);
+    }
+    let mut form = col()
+        .key("remote-project-form")
+        .w_full()
+        .padding(space::S3)
+        .gap(space::S3)
+        .child(path_block);
+    form = form.child(
+        text(format!(
+            "Start typing to see folders on {}. ~/ uses its home folder.",
+            environment.name
+        ))
+        .font(type_::LABEL)
+        .color(t.text3)
+        .wrap(),
+    );
+    let form = form.child(
+        row()
+            .w_full()
+            .pt(space::S2)
+            .gap(space::S2)
+            .child(el().grow(1.0).min_w(0.0))
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(crate::close_remote_project)
+                    .build(k),
+            )
+            .child(
+                Button::new("Open")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(crate::open_remote_project)
+                    .build(k),
+            ),
+    );
+    Dialog::new("remote-project-dialog", "Open a new project")
+        .open(true)
+        .width(540.0)
+        .fit()
+        .on_close(crate::close_remote_project)
+        .child(form)
+        .build(k, layer);
+}
+
+/// The folder suggestion list under the remote path field.
+fn folder_suggestions_box(
+    assist: &crate::RemoteProjectAssist,
+    active: Option<usize>,
+    t: &Theme,
+) -> Option<El> {
+    let mut body = Vec::new();
+    if assist.loading {
+        body.push(
+            text("Looking for folders…")
+                .key("remote-folder-loading")
+                .w_full()
+                .px(space::S2)
+                .py(space::S1)
+                .font(type_::SECTION)
+                .color(t.text3),
+        );
+    } else if let Some(error) = &assist.error {
+        body.push(
+            text(format!("Folder suggestions unavailable: {error}"))
+                .key("remote-folder-error")
+                .w_full()
+                .px(space::S2)
+                .py(space::S1)
+                .font(type_::SECTION)
+                .color(t.error)
+                .wrap(),
+        );
+    } else if assist.unmatched {
+        body.push(
+            text("No matching folders.")
+                .key("remote-folder-unmatched")
+                .w_full()
+                .px(space::S2)
+                .py(space::S1)
+                .font(type_::SECTION)
+                .color(t.text3),
+        );
+    } else if !assist.suggestions.is_empty() {
+        for (index, suggestion) in assist.suggestions.iter().enumerate() {
+            let selected = active == Some(index);
+            let completion = suggestion.completion.clone();
+            let row = row()
+                .key(format!("remote-project-suggestion-{index}"))
+                .role("option")
+                .label(suggestion.completion.clone())
+                .a11y_selected(selected)
+                .w_full()
+                .h(30.0)
+                .px(space::S2)
+                .gap(space::S2)
+                .center_y()
+                .radius(radius::SM)
+                .fill(if selected {
+                    t.accent.alpha(0.12)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if selected {
+                    t.accent.alpha(0.16)
+                } else {
+                    t.row_hover
+                })
+                .on_hover(move |s: &mut App| {
+                    if let Some(dialog) = s.remote_project.as_mut()
+                        && dialog.active != Some(index)
+                    {
+                        dialog.active = Some(index);
+                    }
+                })
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    crate::complete_remote_project(s, &completion);
+                    tx.focus("remote-project-path", false);
+                })
+                .child(icon(&icons::FOLDER, 14.0).color(t.text3))
+                .child(
+                    text(suggestion.name.clone())
+                        .font(type_::BODY)
+                        .color(if selected { t.accent_text } else { t.text })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            body.push(row);
+        }
+        body.push(
+            row()
+                .key("remote-folder-hints")
+                .w_full()
+                .min_h(22.0)
+                .px(space::S2)
+                .pt(space::S1)
+                .gap(space::S3)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+                .child(text("Up/Down choose").font(type_::SECTION).color(t.text3))
+                .child(text("Tab complete").font(type_::SECTION).color(t.text3))
+                .child(text("Enter open").font(type_::SECTION).color(t.text3)),
+        );
+    }
+    if body.is_empty() {
+        return None;
+    }
+    Some(
+        col()
+            .key("remote-project-suggestions")
+            .role("listbox")
+            .w_full()
+            .fill(t.elevated)
+            .border(1.0, t.border)
+            .radius(radius::SM)
+            .padding(space::S1)
+            .gap(2.0)
+            .children(body),
+    )
 }
 
 fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {

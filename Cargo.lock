@@ -4394,7 +4394,6 @@ dependencies = [
  "bash-intent-filter",
  "chrono",
  "reqwest",
- "rfd",
  "rhema-core",
  "rhema-desktop-backend",
  "rhema-provider",

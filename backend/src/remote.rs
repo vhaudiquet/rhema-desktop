@@ -31,6 +31,10 @@ const BROKER_OUTDATED: i32 = 43;
 const BROKER_WIRE_MISMATCH: i32 = crate::broker::PROBE_WIRE_MISMATCH;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Folder suggestions wait less than a connection so typing stays responsive.
+const FOLDER_LIST_TIMEOUT: Duration = Duration::from_secs(8);
+/// The most folder names returned for one directory.
+const FOLDER_LIST_LIMIT: usize = 512;
 
 /// The Lucide names offered by the desktop's environment editor.
 pub const ENVIRONMENT_ICONS: &[&str] = &[
@@ -1493,6 +1497,63 @@ pub fn connect(
     Ok((transport, remote_socket, remote_home))
 }
 
+/// Lists the folder names directly inside `directory` on a remote environment.
+/// The output is NUL-separated so names with newlines, quotes, and spaces survive.
+fn folder_list_script(directory: &str) -> String {
+    format!(
+        "set -eu\n\
+         dir={}\n\
+         if [ ! -d \"$dir\" ]; then exit 0; fi\n\
+         for entry in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do\n\
+           [ -d \"$entry\" ] || continue\n\
+           printf '%s\\0' \"${{entry##*/}}\"\n\
+         done\n",
+        shell_quote(directory)
+    )
+}
+
+fn list_folders_using(
+    ssh: &Path,
+    environment: &RemoteEnvironment,
+    directory: &str,
+) -> Result<Vec<String>> {
+    let output = run_ssh_using(
+        ssh,
+        environment,
+        &folder_list_script(directory),
+        None,
+        FOLDER_LIST_TIMEOUT,
+        "the remote folder listing",
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr.trim();
+        if message.is_empty() {
+            bail!("the remote shell exited with {}", output.status);
+        }
+        bail!("{message}");
+    }
+    let mut folders: Vec<String> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .filter_map(|name| std::str::from_utf8(name).ok().map(str::to_owned))
+        .collect();
+    folders.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    folders.truncate(FOLDER_LIST_LIMIT);
+    Ok(folders)
+}
+
+/// Lists the folder names directly inside `directory` on a remote environment.
+pub fn list_folders(environment: &RemoteEnvironment, directory: &str) -> Result<Vec<String>> {
+    environment.validate()?;
+    list_folders_using(&ssh_binary(), environment, directory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2354,6 +2415,34 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         assert_eq!(activity.jobs[0].started_ms, 100_000);
         assert_eq!(local_timestamp(0, -5_000), 0);
         assert_eq!(clock_offset(0), 0);
+    }
+
+    #[test]
+    fn folder_listing_reads_only_remote_directories() {
+        let _spawn_guard = process_spawn_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("remote home");
+        for directory in [".hidden", "a b", "it's ok", "projects", "Zeta"] {
+            std::fs::create_dir_all(home.join(directory)).unwrap();
+        }
+        std::fs::write(home.join("file.txt"), "not a folder").unwrap();
+        let quoted = temp.path().join("weird ' dir");
+        std::fs::create_dir_all(quoted.join("child")).unwrap();
+        let ssh = fake_ssh(temp.path(), &home);
+        let environment = environment();
+
+        let names = list_folders_using(&ssh, &environment, &home.to_string_lossy()).unwrap();
+        assert_eq!(names, [".hidden", "a b", "it's ok", "projects", "Zeta"]);
+
+        let children = list_folders_using(&ssh, &environment, &quoted.to_string_lossy()).unwrap();
+        assert_eq!(children, ["child"]);
+
+        let missing = home.join("missing").to_string_lossy().into_owned();
+        assert!(
+            list_folders_using(&ssh, &environment, &missing)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn test_connection(
