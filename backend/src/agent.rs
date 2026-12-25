@@ -405,21 +405,18 @@ impl Worker {
             }
         }
 
-        let remote_selected = self.remote_selected();
-        match self.start_acp(rt.handle()) {
-            Ok(()) => {}
-            Err(err) if remote_selected => {
-                // Keep draining so SelectEnvironment can retry.
-                let _ = self.events.send(UiEvent::EnvironmentFailed {
-                    target: self.prefs.active_environment.clone(),
-                    error: format!("{err:#}"),
-                });
-                let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
-            }
-            Err(err) => {
-                let _ = self.events.send(UiEvent::BackendFailed(format!(
-                    "the ACP agent cannot start ({err:#})"
-                )));
+        // A saved remote environment attaches through the window's startup
+        // refresh: SelectEnvironment carries the same connecting state and
+        // retry ladder as the Refresh connection action. Connecting here too
+        // would attach twice and reset the window after its first snapshot.
+        if !self.remote_selected() {
+            match self.start_acp(rt.handle()) {
+                Ok(()) => {}
+                Err(err) => {
+                    let _ = self.events.send(UiEvent::BackendFailed(format!(
+                        "the ACP agent cannot start ({err:#})"
+                    )));
+                }
             }
         }
         self.command_loop(&rt);

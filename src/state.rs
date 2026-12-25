@@ -900,8 +900,7 @@ pub struct App {
     pub reconnect_attempt: usize,
     /// When the next automatic reconnect attempt is due.
     pub reconnect_due: Option<std::time::Instant>,
-    /// The last host network reachability reported by the window, used to
-    /// refresh a dropped remote attachment when the network returns.
+    /// The last host network reachability reported by the window.
     pub network_online: Option<bool>,
     /// A message from opening a new project, shown as a toast.
     pub project_error: Option<String>,
@@ -1082,6 +1081,20 @@ impl App {
         }
     }
 
+    /// Reconnects the saved remote environment when the window opens, through
+    /// the same command as the Refresh connection action. A scene capture has
+    /// no worker behind its command channel, so a closed channel stays quiet.
+    pub fn refresh_connection_on_startup(&mut self) {
+        if self.environment_connecting || self.active_environment().is_none() {
+            return;
+        }
+        self.reconnect_attempt = 0;
+        self.reconnect_due = None;
+        if !self.send_remote_connect() {
+            self.settings.environment_error = None;
+        }
+    }
+
     /// Schedules the next automatic reconnect attempt after a remote failure.
     pub fn schedule_reconnect(&mut self) {
         if self.environment_connecting || self.active_environment().is_none() {
@@ -1094,13 +1107,14 @@ impl App {
         self.reconnect_due = Some(std::time::Instant::now() + delay);
     }
 
-    /// Sends the reconnect command for the active environment.
-    fn send_remote_connect(&mut self) {
+    /// Sends the reconnect command for the active environment. Returns
+    /// whether the worker accepted the command.
+    fn send_remote_connect(&mut self) -> bool {
         let Some(target) = self
             .active_environment()
             .map(|environment| environment.name.clone())
         else {
-            return;
+            return false;
         };
         self.settings.environment_error = None;
         self.environment_connecting = true;
@@ -1111,7 +1125,9 @@ impl App {
         {
             self.environment_connecting = false;
             self.settings.environment_error = Some("The agent connection is closed.".to_owned());
+            return false;
         }
+        true
     }
 
     /// Sends a due automatic reconnect attempt. Returns the time to wait

@@ -1297,6 +1297,10 @@ fn setup(s: &mut App, waker: rune::runtime::Waker) {
     s.remote_folder_listing.set_waker(waker.clone());
     crate::view::hydrate_previews(s);
     crate::view::hydrate_pending_previews(s);
+    // A saved remote environment attaches when the window opens. The
+    // worker leaves that connection to this startup refresh so the same
+    // attempt, retry ladder, and progress state as the Refresh button run.
+    s.refresh_connection_on_startup();
     waker();
 }
 
@@ -1354,11 +1358,16 @@ fn poll(s: &mut App, elapsed: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Refreshes a dropped remote attachment when the host network returns.
+/// Refreshes a disconnected remote attachment once the host network is
+/// online, including the initial status reported at startup.
 fn on_network_change(s: &mut App, status: rune::NetworkStatus, _tx: &mut Tx) {
     let online = status.is_online();
-    let was_online = s.network_online.replace(online);
-    if online && was_online.is_some() && s.active_environment().is_some() && s.backend.is_none() {
+    s.network_online = Some(online);
+    if online
+        && s.active_environment().is_some()
+        && s.backend.is_none()
+        && !s.environment_connecting
+    {
         s.refresh_connection();
     }
 }
