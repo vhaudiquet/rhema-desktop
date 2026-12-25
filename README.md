@@ -24,15 +24,24 @@ Rhema Desktop is a desktop app allowing you to interact with an AI agent that ac
 
 ## Install
 
-Linux (amd64, arm64) and macOS (arm64):
+Linux (amd64, arm64) and macOS (amd64, arm64):
 
 ```sh
 curl -fsSL https://get.rhema.rs/desktop.sh | sh
 ```
 
-The installer puts `rhema-desktop` in `~/.local/bin`, or in
-`/usr/local/bin` with `--system`. It also installs `rhema` through the code
-channel when it is missing, since the desktop runs `rhema acp`. Run
+Windows (amd64), in PowerShell:
+
+```powershell
+irm https://get.rhema.rs/desktop.ps1 | iex
+```
+
+On Linux and macOS the installer puts `rhema-desktop` in `~/.local/bin`, or
+in `/usr/local/bin` with `--system`. The shell installer also runs under Git
+Bash/MSYS2/Cygwin. On Windows the PowerShell installer puts
+`rhema-desktop.exe` in `%LOCALAPPDATA%\Programs\rhema` and adds that
+directory to the user PATH. Both installers also install `rhema` through the
+code channel when it is missing, since the desktop runs `rhema acp`. Run
 `rhema-desktop` inside a project directory.
 
 The broker is a separate artifact for the machine it runs on: a macOS arm64
@@ -48,6 +57,12 @@ installer on that host:
 curl -fsSL https://get.rhema.rs/broker.sh | sh
 ```
 
+On Windows (amd64):
+
+```powershell
+irm https://get.rhema.rs/broker.ps1 | iex
+```
+
 For a host the broker channel cannot or should not reach, set
 `RHEMA_DESKTOP_BROKER` to a broker binary built for that host (a local build
 or an airgapped copy); the desktop uploads it instead.
@@ -55,24 +70,26 @@ or an airgapped copy); the desktop uploads it instead.
 ## Releasing
 
 A `v*` tag runs `.gitea/workflows/release.yaml`. It checks that the tag matches
-the version in `Cargo.toml` and `backend/Cargo.toml`, builds the linux-amd64
-and linux-arm64 desktop and broker artifacts, verifies the binaries report the
-tag's version, uploads them to `s3.rhema.rs` under `desktop/<version>/` and
-`broker/<version>/`, and rewrites `desktop/manifest.json` and
-`broker/manifest.json` with the stable pointer. Tags with a prerelease suffix
-publish nothing.
+the version in `Cargo.toml` and `backend/Cargo.toml`, builds the
+linux-amd64, linux-arm64, and windows-amd64 desktop and broker artifacts,
+verifies the native binaries report the tag's version, uploads them to
+`s3.rhema.rs` under `desktop/<version>/` and `broker/<version>/`, and
+rewrites `desktop/manifest.json` and `broker/manifest.json` with the stable
+pointer. Tags with a prerelease suffix publish nothing.
 
-Each desktop tarball carries `rhema-desktop` and `LICENSE`; each broker tarball
-carries `rhema-broker` and `LICENSE`.
+Each desktop tarball carries `rhema-desktop` (or `rhema-desktop.exe` on
+Windows) and `LICENSE`; each broker tarball carries `rhema-broker` (or
+`rhema-broker.exe`) and `LICENSE`.
 
-The macOS artifacts are built on a Mac and published with:
+The macOS artifacts (`darwin-arm64` and `darwin-amd64`) are built on a Mac and
+published with:
 
 ```sh
 scripts/publish-binary.sh --version 0.1.0 --upload
 ```
 
 That adds `rhema-desktop-darwin-arm64.tar.gz` and
-`rhema-broker-darwin-arm64.tar.gz` to their version prefixes and rewrites both
-manifests from every tarball each prefix holds, keeping the stable pointers.
-The manifest workflow republishes the manifests for a version already
-uploaded.
+`rhema-broker-darwin-arm64.tar.gz` (or the `darwin-amd64` pair) to their
+version prefixes and rewrites both manifests from every tarball each prefix
+holds, keeping the stable pointers. The manifest workflow republishes the
+manifests for a version already uploaded.

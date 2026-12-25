@@ -14,11 +14,12 @@
 # artifacts because they run on different machines: a macOS arm64
 # desktop connecting to a linux amd64 host installs the linux-amd64
 # broker there, downloaded from the broker channel on demand, never a
-# broker built beside the desktop. darwin-arm64 is not built here: a
-# Linux runner cannot link a macOS binary, so a Mac publishes both
-# artifacts with scripts/publish-binary.sh; the manifest step hashes
-# whatever platforms the version prefixes hold, so the Mac's tarballs
-# join the same channels.
+# broker built beside the desktop. The Linux runner also cross-builds
+# windows-amd64. macOS artifacts (darwin-arm64, darwin-amd64) are not
+# built here: a Linux runner cannot link a macOS binary, so a Mac
+# publishes both with scripts/publish-binary.sh; the manifest step
+# hashes whatever platforms the version prefixes hold, so the Mac's
+# tarballs join the same channels.
 name: release
 on:
   push:
@@ -49,6 +50,10 @@ jobs:
             target: aarch64-unknown-linux-gnu
             packages: gcc-aarch64-linux-gnu
             cc: aarch64-linux-gnu-gcc
+          - name: windows-amd64
+            target: x86_64-pc-windows-gnu
+            packages: gcc-mingw-w64-x86-64
+            cc: x86_64-w64-mingw32-gcc
     steps:
       - uses: https://gitea.com/actions/checkout@v4
 
@@ -129,15 +134,17 @@ jobs:
                 ;;
             esac
           fi
+          exe=
+          case "$TARGET" in *windows*) exe=.exe ;; esac
           mkdir -p dist/desktop dist/broker
-          cp "target/$TARGET/release/rhema-desktop" dist/desktop/
+          cp "target/$TARGET/release/rhema-desktop$exe" dist/desktop/
           cp LICENSE dist/desktop/
           tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
-            rhema-desktop LICENSE
-          cp "target/$TARGET/release/rhema-broker" dist/broker/
+            "rhema-desktop$exe" LICENSE
+          cp "target/$TARGET/release/rhema-broker$exe" dist/broker/
           cp LICENSE dist/broker/
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
-            rhema-broker LICENSE
+            "rhema-broker$exe" LICENSE
 
       - name: Upload the tarballs
         env:

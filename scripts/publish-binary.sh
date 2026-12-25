@@ -1,7 +1,8 @@
 #!/bin/sh
 # Publishes one platform's rhema-desktop and rhema-broker artifacts to
 # their distribution channels, for a host the release matrix cannot
-# reach (a Mac, which builds darwin-arm64 with the host toolchain).
+# reach (a Mac, which builds darwin-arm64 or darwin-amd64 with the
+# host toolchain, or a Windows machine with the MSVC/GNU toolchain).
 #
 #   scripts/publish-binary.sh --version 0.1.0
 #   scripts/publish-binary.sh --version 0.1.0 --upload
@@ -58,6 +59,7 @@ platform() {
     aarch64-unknown-linux-gnu) echo linux-arm64 ;;
     aarch64-apple-darwin) echo darwin-arm64 ;;
     x86_64-apple-darwin) echo darwin-amd64 ;;
+    x86_64-pc-windows-gnu|x86_64-pc-windows-msvc) echo windows-amd64 ;;
     *) return 1 ;;
   esac
 }
@@ -121,6 +123,8 @@ backend_version="$(awk -F'"' '/^version =/{print $2; exit}' "$src/backend/Cargo.
 
 host="$(rustc -vV | sed -n 's/^host: //p')"
 name="$(platform "$host")" || die "no channel name for host $host"
+exe=
+case $name in windows-*) exe=.exe ;; esac
 desktop_bundle="rhema-desktop-$name"
 broker_bundle="rhema-broker-$name"
 
@@ -135,14 +139,14 @@ say "building rhema-desktop $version for $host from $src ..."
 (cd "$src" && CARGO_TARGET_DIR="$target_dir" cargo build --locked --release \
   -p rhema-desktop -p rhema-desktop-backend)
 
-label="$("$target_dir/release/rhema-desktop" --version 2>/dev/null | head -1)" || true
+label="$("$target_dir/release/rhema-desktop$exe" --version 2>/dev/null | head -1)" || true
 if [ "$label" != "rhema-desktop $version" ]; then
   if [ -n "$worktree" ]; then
     die "the built desktop reports '$label', not 'rhema-desktop $version'; refusing to publish a tree that is not the release"
   fi
   say "warning: the built desktop reports '$label'; the channel entry still says $version"
 fi
-broker_label="$("$target_dir/release/rhema-broker" --version 2>/dev/null | head -1)" || true
+broker_label="$("$target_dir/release/rhema-broker$exe" --version 2>/dev/null | head -1)" || true
 case $broker_label in
   "rhema-broker $version "*) ;;
   *)
@@ -158,12 +162,12 @@ esac
 desktop_pkg="$target_dir/publish/desktop/$version"
 broker_pkg="$target_dir/publish/broker/$version"
 mkdir -p "$desktop_pkg" "$broker_pkg"
-cp "$target_dir/release/rhema-desktop" "$desktop_pkg/rhema-desktop"
+cp "$target_dir/release/rhema-desktop$exe" "$desktop_pkg/rhema-desktop$exe"
 cp "$src/LICENSE" "$desktop_pkg/LICENSE"
-tar -czf "$desktop_pkg/$desktop_bundle.tar.gz" -C "$desktop_pkg" rhema-desktop LICENSE
-cp "$target_dir/release/rhema-broker" "$broker_pkg/rhema-broker"
+tar -czf "$desktop_pkg/$desktop_bundle.tar.gz" -C "$desktop_pkg" "rhema-desktop$exe" LICENSE
+cp "$target_dir/release/rhema-broker$exe" "$broker_pkg/rhema-broker$exe"
 cp "$src/LICENSE" "$broker_pkg/LICENSE"
-tar -czf "$broker_pkg/$broker_bundle.tar.gz" -C "$broker_pkg" rhema-broker LICENSE
+tar -czf "$broker_pkg/$broker_bundle.tar.gz" -C "$broker_pkg" "rhema-broker$exe" LICENSE
 say "packaged $desktop_pkg/$desktop_bundle.tar.gz"
 say "packaged $broker_pkg/$broker_bundle.tar.gz"
 
