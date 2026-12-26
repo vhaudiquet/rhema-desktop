@@ -12,8 +12,8 @@ use rune_kit::NumberFieldState;
 use rhema_acp_client::config::Appearance;
 
 use crate::palette::Palette;
+use rhema_acp_client::login::{LoginInstruction, LoginSession};
 pub use rhema_acp_client::state::*;
-use rhema_provider::{LoginInstruction, LoginUpdate};
 
 /// One image attached to the next submit, picked in the composer.
 #[derive(Debug, Clone)]
@@ -277,16 +277,14 @@ pub struct ProviderLogin {
     pub waiting: Option<String>,
     pub error: Option<String>,
     pub notice: Option<String>,
-    pub updates: Receiver<LoginUpdate>,
-    pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    pub session: LoginSession,
     pub opened: bool,
 }
 
 impl ProviderLogin {
-    /// Stops a running flow. Dropping the sender wakes the flow task
-    /// through its cancel receiver, which drops the flow future.
+    /// Stops a running flow.
     pub fn cancel(&mut self) {
-        self.cancel.take();
+        self.session.cancel();
     }
 }
 

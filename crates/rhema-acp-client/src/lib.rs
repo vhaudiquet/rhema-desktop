@@ -10,6 +10,7 @@ pub mod capabilities;
 pub mod catalog;
 pub mod config;
 pub mod files;
+pub mod login;
 pub mod mcp;
 pub mod reduce;
 pub mod remote;
