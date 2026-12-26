@@ -161,6 +161,31 @@ impl Acp {
         start_body(handle, workspace, events, waker, transport, generation)
     }
 
+    /// The injected-transport start in draft mode, for the rebuild that
+    /// keeps an unsent draft alive across a provider change.
+    #[cfg(test)]
+    pub(super) fn start_with_transport_draft<T: ConnectTo<Client> + 'static>(
+        handle: &tokio::runtime::Handle,
+        workspace: PathBuf,
+        events: Sender<UiEvent>,
+        waker: crate::state::Waker,
+        transport: T,
+        generation: u64,
+        draft_seed: DraftSeed,
+    ) -> Result<Acp> {
+        start_body_with_options(
+            handle,
+            workspace,
+            events,
+            waker,
+            transport,
+            generation,
+            None,
+            None,
+            Some(draft_seed),
+        )
+    }
+
     /// The injected-transport start with an optional initial resume. Keeping
     /// this beside the original helper leaves the existing test calls intact.
     #[cfg(test)]

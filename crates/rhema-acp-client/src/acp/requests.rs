@@ -205,15 +205,22 @@ pub(super) async fn catalog_request(
 ) {
     let selected = session(shared);
     let draft = target.as_deref().is_none_or(str::is_empty) && selected.is_none();
-    let Some(session_id) = target
+    let session_id = match target
         .filter(|id| !id.is_empty())
         .or(selected)
         .or_else(|| shared.core().catalog_session())
-    else {
-        shared.emit(UiEvent::CatalogFailed(
-            "send a message first to load models".to_owned(),
-        ));
-        return;
+    {
+        Some(id) => id,
+        // A rebuilt connection can open on a draft with no open session.
+        // The vendor catalog method needs a live session id, so create the
+        // draft's anchor session for this request instead of refusing.
+        None => match catalog_anchor_session(cx, shared).await {
+            Ok(id) => id,
+            Err(message) => {
+                shared.emit(UiEvent::CatalogFailed(message));
+                return;
+            }
+        },
     };
     let before_model = shared
         .core()
@@ -312,6 +319,37 @@ pub(super) async fn catalog_request(
             emit_catalog_rows(shared, Some(&session_id));
         }
     }
+}
+
+/// Creates a hidden session for a draft's catalog request. A connection
+/// rebuilt while a draft is open has no session yet, and the agent's
+/// catalog refresh requires one. The session stays unselected so the draft
+/// keeps behaving as a draft until its first prompt.
+async fn catalog_anchor_session(
+    cx: &ConnectionTo<agent_client_protocol::Agent>,
+    shared: &Shared,
+) -> std::result::Result<String, String> {
+    if let Some(id) = shared.core().catalog_session() {
+        return Ok(id);
+    }
+    let workspace = shared.workspace();
+    let response: NewSessionResponse = cx
+        .send_request(NewSessionRequest::new(workspace.clone()))
+        .block_task()
+        .await
+        .map_err(|err| {
+            format!("the model catalog needs a session and session/new failed: {err}")
+        })?;
+    let id = id_string(&response.session_id);
+    let mut core = shared.core();
+    if let Some(existing) = core.catalog_session() {
+        return Ok(existing);
+    }
+    let entry = core.session_mut(&id);
+    entry.workspace = Some(workspace);
+    entry.options = response.config_options;
+    entry.model = model_value(&entry.options);
+    Ok(id)
 }
 
 /// Picker rows from one model select, marking `selected` when it matches.

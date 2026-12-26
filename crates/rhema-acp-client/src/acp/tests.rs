@@ -42,7 +42,7 @@ use super::parsing::{
     activity_from_meta, agent_commands, bare_model, effort_options, model_card, rfc3339_to_ms,
 };
 use super::requests::{StatusResult, publish_status_result};
-use super::state::{Core, Gate, SessionCore, Shared};
+use super::state::{Core, DraftSeed, Gate, SessionCore, Shared};
 use super::updates::{emit_backend, on_session_update, on_update, publish_activity, tool_update};
 
 #[test]
@@ -1216,6 +1216,7 @@ fn spawn_mock_agent_with_status(
             vec![SessionConfigSelectOption::new("mock/mini", "Mock Mini")],
         );
         let select_for_resume = select_for_new.clone();
+        let select_for_catalog = select_for_new.clone();
         let _: Result<(), agent_client_protocol::Error> = Agent
             .v2()
             .name("mock")
@@ -1296,6 +1297,15 @@ fn spawn_mock_agent_with_status(
                         NewSessionResponse::new(SessionId::new("mock-1"))
                             .config_options(vec![select_for_new.clone()]),
                     );
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_request: crate::catalog::Request, responder, _cx| {
+                    let _ = responder.respond(crate::catalog::Snapshot {
+                        config_options: vec![select_for_catalog.clone()],
+                    });
                     Ok(())
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -2454,6 +2464,48 @@ async fn new_session_and_other_session_prompts_run_during_a_pending_turn() {
         );
         let _ = responder.respond(PromptResponse::new(MessageId::new("answer")));
     }
+    acp.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_catalog_fetch_creates_an_anchor_session_without_leaving_the_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (events, rx) = std::sync::mpsc::channel();
+    let client_end = spawn_mock_agent(Vec::new(), Vec::new(), false);
+    let acp = Acp::start_with_transport_draft(
+        &tokio::runtime::Handle::current(),
+        workspace,
+        events,
+        crate::state::Waker::default(),
+        client_end,
+        0,
+        DraftSeed::default(),
+    )
+    .expect("the draft handshake");
+    let mut seen = Vec::new();
+    assert!(wait_for(&rx, &mut seen, |seen| {
+        seen.iter()
+            .any(|event| matches!(event, UiEvent::SessionDraft { .. }))
+    }));
+    assert_eq!(acp.session_id(), None, "the draft stays a draft");
+
+    acp.catalog();
+    assert!(
+        wait_for(&rx, &mut seen, |seen| {
+            seen.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::Catalog(rows)
+                        if rows.iter().any(|row| row.instance == "mock" && row.card.id == "mini")
+                )
+            })
+        }),
+        "the draft catalog fetch failed: {:?}",
+        seen.iter().map(event_kind).collect::<Vec<_>>()
+    );
+    assert_eq!(acp.session_id(), None, "the anchor session stays hidden");
     acp.shutdown();
 }
 
