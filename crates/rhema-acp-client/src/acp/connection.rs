@@ -284,12 +284,9 @@ impl Acp {
                 })
                 .is_err()
             {
-                // The worker is gone: no prompt can ever settle, so clear
-                // the busy count instead of leaving it stuck forever.
-                let mut core = self.shared.core();
-                core.draft_accepted = 0;
-                drop(core);
-                self.shared.refresh_busy();
+                // The worker is gone: no prompt can ever settle, so retire
+                // the connection and clear every busy count.
+                self.shared.retire();
             }
             return;
         }
@@ -314,15 +311,9 @@ impl Acp {
             })
             .is_err()
         {
-            {
-                // Same as the draft branch: a closed channel means no
-                // event will close these acceptances.
-                let mut core = self.shared.core();
-                if let Some(session) = core.sessions.get_mut(&id) {
-                    session.accepted = 0;
-                }
-            }
-            self.shared.refresh_busy();
+            // Same as the draft branch: a closed channel means the worker
+            // is gone and no event will close any acceptance.
+            self.shared.retire();
         }
     }
 
@@ -770,7 +761,7 @@ pub(super) async fn handshake(
         }
         shared.emit(UiEvent::McpSupport(extensions.mcp));
         shared.refresh_busy();
-        let _ = shared.cmds.send(Cmd::List);
+        shared.request_list();
         return Ok(());
     }
     let workspace = shared.workspace();
@@ -829,7 +820,7 @@ pub(super) async fn handshake(
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
     shared.emit(UiEvent::McpSupport(extensions.mcp));
-    let _ = shared.cmds.send(Cmd::List);
+    shared.request_list();
     Ok(())
 }
 
@@ -1036,7 +1027,10 @@ pub(super) async fn run_loop(
                             catalog_request(&cx, &shared, session, request_id).await;
                         });
                     }
-                    Cmd::List => list_sessions(cx, shared).await,
+                    Cmd::List => {
+                        shared.core().list_pending = false;
+                        list_sessions(cx, shared).await;
+                    }
                     Cmd::Mcp { session, command } => {
                         // Probe and save can wait on an external MCP process.
                         // Keep Cancel, prompts, and session commands moving.

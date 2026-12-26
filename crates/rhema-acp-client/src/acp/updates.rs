@@ -337,7 +337,7 @@ pub(super) fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                 }
             }
             // The activity stamp moved: the sidebar re-reads.
-            let _ = shared.cmds.send(Cmd::List);
+            shared.request_list();
         }
         SessionUpdate::ConfigOptionUpdate(update) => {
             let (current, thinking) = {

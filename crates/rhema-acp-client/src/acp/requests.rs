@@ -18,7 +18,7 @@ use rhema_core::request::ThinkingEffort;
 
 use crate::state::{LiveActivity, ModelRow, NoticeKind, Row, SessionRow, UiEvent};
 
-use super::connection::{Cmd, RESUME_MISSING, STATUS_POLL_TIMEOUT};
+use super::connection::{RESUME_MISSING, STATUS_POLL_TIMEOUT};
 use super::parsing::{
     activity_from_meta, agent_commands, bare_model, effort_from_options, id_string, model_card,
     rfc3339_to_ms, select_of, select_options,
@@ -52,19 +52,12 @@ pub(super) fn spawn_prompt(
     {
         Err(error.to_owned())
     } else {
-        let mut blocks = Vec::new();
-        if !prompt.is_empty() {
-            blocks.push(ContentBlock::Text(TextContent::new(prompt.clone())));
+        match prompt_blocks(&prompt, &images) {
+            Ok(blocks) => Ok(cx
+                .send_request(PromptRequest::new(session.clone(), blocks))
+                .block_task()),
+            Err(error) => Err(error),
         }
-        for image in &images {
-            blocks.push(ContentBlock::Image(ImageContent::new(
-                image.inline_data().unwrap_or_default().to_owned(),
-                image.media_type.as_str(),
-            )));
-        }
-        Ok(cx
-            .send_request(PromptRequest::new(session.clone(), blocks))
-            .block_task())
     };
     let response = match prepared {
         Ok(response) => response,
@@ -92,6 +85,25 @@ pub(super) fn spawn_prompt(
         };
         let _ = done.send((session, accepted));
     });
+}
+
+/// The content blocks for one prompt. An image whose bytes cannot be read
+/// fails the prompt instead of sending an empty image.
+fn prompt_blocks(
+    prompt: &str,
+    images: &[rhema_core::message::Image],
+) -> std::result::Result<Vec<ContentBlock>, String> {
+    let mut blocks = Vec::new();
+    if !prompt.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(prompt.to_owned())));
+    }
+    for image in images {
+        blocks.push(ContentBlock::Image(ImageContent::new(
+            crate::state::image_base64(image)?,
+            image.media_type.as_str(),
+        )));
+    }
+    Ok(blocks)
 }
 
 /// Starts the next parked prompt for a non-steering session when both the
@@ -451,6 +463,13 @@ pub(super) async fn start_session_for_prompt(
         );
         return None;
     }
+    let sent = match crate::state::sent_images(images) {
+        Ok(sent) => sent,
+        Err(error) => {
+            prompt_failed(shared, "", prompt.to_owned(), error, prompt_id);
+            return None;
+        }
+    };
     let selection_epoch = shared.core().selection_epoch;
     let workspace = shared.workspace();
     let session: NewSessionResponse = match cx
@@ -587,12 +606,6 @@ pub(super) async fn start_session_for_prompt(
         )
     };
     shared.refresh_busy();
-    let sent: Vec<crate::state::SentImage> = images
-        .iter()
-        .map(|image| {
-            crate::state::SentImage::pending(image.inline_data().unwrap_or_default().to_owned())
-        })
-        .collect();
     let rows = vec![Row::User {
         text: prompt.to_owned(),
         images: sent,
@@ -625,7 +638,7 @@ pub(super) async fn start_session_for_prompt(
     }
     emit_backend(shared, &id);
     emit_catalog_rows(shared, Some(&id));
-    let _ = shared.cmds.send(Cmd::List);
+    shared.request_list();
     Some(id)
 }
 
@@ -794,7 +807,7 @@ pub(super) fn emit_resumed_session(
     if let Some(supported) = mcp_supported {
         shared.emit(UiEvent::McpSupport(supported));
     }
-    let _ = shared.cmds.send(Cmd::List);
+    shared.request_list();
 }
 
 /// Loads a saved session: the agent replays its history as updates

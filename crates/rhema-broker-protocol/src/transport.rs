@@ -85,7 +85,6 @@ impl Stream {
     }
 
     /// Two connected streams, for tests of the broker wire and writer.
-    #[cfg(test)]
     pub fn pair() -> io::Result<(Self, Self)> {
         #[cfg(unix)]
         {

@@ -243,6 +243,13 @@ impl SentImage {
         Self { b64 }
     }
 
+    /// The preview for one message image. A stored image is read from its
+    /// store and encoded here; an unreadable image is an error, not a
+    /// blank tile.
+    pub fn from_image(image: &rhema_core::message::Image) -> Result<Self, String> {
+        image_base64(image).map(Self::pending)
+    }
+
     /// The bytes the provider gets.
     pub fn bytes(&self) -> Vec<u8> {
         use base64::Engine as _;
@@ -250,6 +257,20 @@ impl SentImage {
             .decode(&self.b64)
             .unwrap_or_default()
     }
+}
+
+/// The inline base64 for one message image, reading a stored image from
+/// its store. Missing bytes are an error instead of an empty image.
+pub fn image_base64(image: &rhema_core::message::Image) -> Result<String, String> {
+    image
+        .base64()
+        .map(|data| data.to_string())
+        .map_err(|err| format!("the image attachment is unavailable: {err}"))
+}
+
+/// Pending previews for a prompt's images.
+pub fn sent_images(images: &[rhema_core::message::Image]) -> Result<Vec<SentImage>, String> {
+    images.iter().map(SentImage::from_image).collect()
 }
 
 /// One model in the picker's catalog.

@@ -15,7 +15,7 @@ mod m3;
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed};
 
-pub use rhema_desktop_backend::config::Appearance;
+pub use rhema_acp_client::config::Appearance;
 
 /// The surface vocabulary, one copy of the TUI's tokens.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]

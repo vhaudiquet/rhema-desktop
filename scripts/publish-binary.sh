@@ -115,11 +115,12 @@ fi
 
 [ -f "$src/Cargo.toml" ] || die "$src carries no Cargo.toml (point --repo at a rhema-desktop checkout)"
 workspace_version="$(awk -F'"' '/^version =/{print $2; exit}' "$src/Cargo.toml")"
-backend_version="$(awk -F'"' '/^version =/{print $2; exit}' "$src/backend/Cargo.toml")"
 [ "$version" = "$workspace_version" ] ||
-  die "the tree carries version $workspace_version, not $version"
-[ "$version" = "$backend_version" ] ||
-  die "the backend carries version $backend_version, not $version"
+  die "the workspace carries version $workspace_version, not $version"
+for manifest in "$src"/crates/*/Cargo.toml; do
+  grep -q '^version\.workspace = true' "$manifest" ||
+    die "${manifest#"$src"/} does not inherit the workspace version"
+done
 
 host="$(rustc -vV | sed -n 's/^host: //p')"
 name="$(platform "$host")" || die "no channel name for host $host"
@@ -137,7 +138,7 @@ case $target_dir in
 esac
 say "building rhema-desktop $version for $host from $src ..."
 (cd "$src" && CARGO_TARGET_DIR="$target_dir" cargo build --locked --release \
-  -p rhema-desktop -p rhema-desktop-backend)
+  -p rhema-desktop -p rhema-broker)
 
 label="$("$target_dir/release/rhema-desktop$exe" --version 2>/dev/null | head -1)" || true
 if [ "$label" != "rhema-desktop $version" ]; then

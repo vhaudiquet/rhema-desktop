@@ -33,7 +33,7 @@ const BROKER_NOT_INSTALLED: i32 = 42;
 /// The launcher's status for a remote broker from another wire build.
 const BROKER_OUTDATED: i32 = 43;
 /// The launcher's status for a live socket from another wire build.
-const BROKER_WIRE_MISMATCH: i32 = crate::broker::PROBE_WIRE_MISMATCH;
+const BROKER_WIRE_MISMATCH: i32 = crate::wire::PROBE_WIRE_MISMATCH;
 /// A peer that stops reading cannot hold a desktop worker indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Folder suggestions wait less than a connection so typing stays responsive.
@@ -192,7 +192,7 @@ fn launcher_script(environment: &RemoteEnvironment) -> String {
     let acp_args = shell_quote("acp --protocol v2");
     let socket_name = shell_quote(&format!("{}.sock", environment.name));
     let log_name = shell_quote(&format!("{}.log", environment.name));
-    let expected_wire = crate::broker::WIRE_VERSION;
+    let expected_wire = crate::wire::WIRE_VERSION;
     let resume = environment
         .session_id
         .as_deref()
@@ -649,7 +649,7 @@ fn upload_broker(ssh: &Path, environment: &RemoteEnvironment, bytes: &[u8]) -> R
 /// leaves no partial executable behind. Like the launcher, compatibility
 /// is the wire build rather than the package version.
 fn install_script() -> String {
-    let expected_wire = crate::broker::WIRE_VERSION;
+    let expected_wire = crate::wire::WIRE_VERSION;
     format!(
         "set -eu\n\
          umask 077\n\
@@ -1164,9 +1164,9 @@ fn spawn_writer(
                 if closed.load(Ordering::Acquire) {
                     break;
                 }
-                if let Err(err) = crate::broker::write_wire(
+                if let Err(err) = crate::wire::write_wire(
                     &mut writer,
-                    &crate::broker::WireMessage::Command(command),
+                    &crate::wire::WireMessage::Command(command),
                 ) {
                     if !closed.load(Ordering::Acquire) {
                         shared.fail(format!("cannot send to the remote broker: {err:#}"));
@@ -1201,22 +1201,22 @@ impl RemoteConnection {
                 .try_clone()
                 .context("cannot clone the broker socket")?,
         );
-        let offset = match crate::broker::read_wire(&mut reader)? {
-            crate::broker::WireMessage::Hello { version, sent_ms }
-                if version == crate::broker::WIRE_VERSION =>
+        let offset = match crate::wire::read_wire(&mut reader)? {
+            crate::wire::WireMessage::Hello { version, sent_ms }
+                if version == crate::wire::WIRE_VERSION =>
             {
                 clock_offset(sent_ms)
             }
-            crate::broker::WireMessage::Hello { version, .. } => {
+            crate::wire::WireMessage::Hello { version, .. } => {
                 bail!(
                     "broker protocol {version} does not match desktop protocol {}",
-                    crate::broker::WIRE_VERSION
+                    crate::wire::WIRE_VERSION
                 );
             }
             _ => bail!("the remote broker did not start with a hello message"),
         };
-        let mut snapshot = match crate::broker::read_wire(&mut reader)? {
-            crate::broker::WireMessage::Snapshot(snapshot) => snapshot,
+        let mut snapshot = match crate::wire::read_wire(&mut reader)? {
+            crate::wire::WireMessage::Snapshot(snapshot) => snapshot,
             _ => bail!("the remote broker did not send an initial snapshot"),
         };
         rebase_snapshot(&mut snapshot, offset);
@@ -1256,13 +1256,13 @@ impl RemoteConnection {
             .name("rhema-remote-reader".into())
             .spawn(move || {
                 loop {
-                    match crate::broker::read_wire(&mut reader) {
-                        Ok(crate::broker::WireMessage::Event(mut event)) => {
+                    match crate::wire::read_wire(&mut reader) {
+                        Ok(crate::wire::WireMessage::Event(mut event)) => {
                             rebase_event(&mut event, offset);
                             reader_shared.observe(&event);
                             reader_shared.emit(event);
                         }
-                        Ok(crate::broker::WireMessage::Snapshot(mut snapshot)) => {
+                        Ok(crate::wire::WireMessage::Snapshot(mut snapshot)) => {
                             rebase_snapshot(&mut snapshot, offset);
                             reader_shared.observe_snapshot(&snapshot);
                             reader_shared.emit(crate::state::UiEvent::BackendSnapshot(snapshot));
@@ -1690,7 +1690,10 @@ mod tests {
 
     #[cfg(unix)]
     fn write_broker_mock(path: &Path) {
-        write_broker_mock_reporting(path, &crate::broker::version_string());
+        write_broker_mock_reporting(
+            path,
+            &rhema_broker_protocol::version_string(env!("CARGO_PKG_VERSION")),
+        );
     }
 
     #[cfg(unix)]
@@ -2080,7 +2083,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let home = temp.path().join("remote home");
         let path_dir = temp.path().join("path");
         std::fs::create_dir_all(&path_dir).unwrap();
-        let version = format!("rhema-broker 9.9.9 wire {}", crate::broker::WIRE_VERSION);
+        let version = format!("rhema-broker 9.9.9 wire {}", crate::wire::WIRE_VERSION);
         write_broker_mock_reporting(&path_dir.join("rhema-broker"), &version);
         write_executable(&path_dir.join("rhema"), "#!/bin/sh\nexit 0\n");
         link_launcher_utilities(&path_dir);
@@ -2112,8 +2115,8 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let home = temp.path().join("remote home");
         let path_dir = temp.path().join("path");
         std::fs::create_dir_all(&path_dir).unwrap();
-        let version = crate::broker::version_string();
-        let probe_status = crate::broker::PROBE_WIRE_MISMATCH;
+        let version = rhema_broker_protocol::version_string(env!("CARGO_PKG_VERSION"));
+        let probe_status = crate::wire::PROBE_WIRE_MISMATCH;
         write_executable(
             &path_dir.join("rhema-broker"),
             &format!(
@@ -2151,7 +2154,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("remote home");
         let ssh = fake_ssh(temp.path(), &home);
-        let version = format!("rhema-broker 0.0.0 wire {}", crate::broker::WIRE_VERSION);
+        let version = format!("rhema-broker 0.0.0 wire {}", crate::wire::WIRE_VERSION);
         let source = format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n");
 
         upload_broker(&ssh, &environment(), source.as_bytes()).unwrap();
@@ -2203,10 +2206,7 @@ printf '%s\n' "$PATH" > "$HOME/launcher-path"
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("remote home");
         let ssh = fake_ssh(temp.path(), &home);
-        let version = format!(
-            "rhema-broker 0.0.0 wire {}",
-            crate::broker::WIRE_VERSION + 1
-        );
+        let version = format!("rhema-broker 0.0.0 wire {}", crate::wire::WIRE_VERSION + 1);
         let source = format!("#!/bin/sh\nprintf '%s\\n' '{version}'\n");
 
         let error = upload_broker(&ssh, &environment(), source.as_bytes())

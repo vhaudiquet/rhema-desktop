@@ -6,17 +6,17 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune::tok::{radius, space, type_};
-use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Color, El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Dialog, Field, Loader, Markdown, ScrollBar, Spinner, TextInput,
-    context_menu, root,
+    context_menu,
 };
 
 use crate::icons;
 use crate::palette::{self, Palette, Theme};
 use crate::state::{App, CatalogState, LiveJob, LiveSubagent, Row, SettingsSection};
 
-pub(crate) const TITLEBAR_H: f32 = 44.0;
+pub const TITLEBAR_H: f32 = 44.0;
 const SIDEBAR_W: f32 = 264.0;
 const HAIR: f32 = 1.0;
 const STATUS_H: f32 = 30.0;
@@ -26,8 +26,22 @@ const MESSAGE_COLUMN_W: f32 = 720.0;
 const MESSAGE_PAD_X: f32 = 20.0;
 const MESSAGE_FRAME_W: f32 = MESSAGE_COLUMN_W + 2.0 * MESSAGE_PAD_X;
 
-/// The frame the app renders.
-pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+/// The window dimensions and chrome insets a host supplies to the panels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WindowEnv {
+    pub width: f32,
+    pub height: f32,
+    /// Height covered by the platform's revealed full-screen menu bar.
+    pub inset_top: f32,
+    /// Leading space reserved for the platform's window controls.
+    pub inset_leading: f32,
+    /// Trailing space reserved for the platform's window controls.
+    pub inset_trailing: f32,
+}
+
+/// The whole desktop body and its overlay contributions. A Rune host
+/// wraps both in its own `root()`; the panels never call it.
+pub fn view(s: &App, env: &WindowEnv) -> (El, Vec<El>) {
     let t = theme_of(s);
     let k = palette::kit(t);
     let mut overlays = Vec::new();
@@ -37,17 +51,16 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // buttons at the trailing edge, so the bar clears both. Nothing sits
     // over the bar on Linux. The title bar floats over both columns so
     // the sidebar surface reaches the window top.
-    let insets = cx.chrome_insets();
     let mut titlebar_overlays = Vec::new();
     let titlebar = chrome_titlebar(
         s,
         &t,
         &k,
-        insets.leading,
-        insets.trailing,
+        env.inset_leading,
+        env.inset_trailing,
         &mut titlebar_overlays,
     )
-    .absolute(0.0, insets.top)
+    .absolute(0.0, env.inset_top)
     .w_full();
     overlays.push(titlebar);
     overlays.extend(titlebar_overlays);
@@ -60,7 +73,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .fill(t.ground)
         .child(el().w_full().h(TITLEBAR_H))
         .child(el().key("hairline-title").w_full().h(HAIR).fill(t.border))
-        .child(main_pane(s, cx, &t, &k));
+        .child(main_pane(s, &t, &k));
     let sidebar_el = s.sidebar_open.then(|| {
         let el = sidebar(s, &t, &k);
         session_menu(s, &t, &k, el, &mut overlays)
@@ -80,7 +93,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .color(t.text)
         // The macOS full-screen menu bar covers this much of the top
         // when it reveals itself.
-        .mt(insets.top)
+        .mt(env.inset_top)
         .child(body)
         .child(status_bar(s, &t));
 
@@ -90,7 +103,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     environment_popover(s, &t, &k, &mut overlays);
     workspace_popover(s, &t, &k, &mut overlays);
     remote_project_dialog(s, &t, &k, &mut overlays);
-    image_preview(s, cx, &k, &mut overlays);
+    image_preview(s, env.width, env.height, &k, &mut overlays);
     crate::commands::palette(s, &t, &k, &mut overlays);
     if let Some(message) = &s.project_error {
         let toast = rune_kit::Toast::new("project-error", "Cannot open project")
@@ -100,7 +113,54 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
             .build(&k);
         overlays.push(rune_kit::ToastRegion::new().toast(toast).build(&k));
     }
-    root(shell, overlays)
+    (shell, overlays)
+}
+
+/// The sessions sidebar panel and any menu overlay it contributes.
+pub fn sidebar_panel(s: &App) -> (El, Vec<El>) {
+    let t = theme_of(s);
+    let k = palette::kit(t);
+    let mut overlays = Vec::new();
+    let el = sidebar(s, &t, &k);
+    let el = session_menu(s, &t, &k, el, &mut overlays);
+    (el, overlays)
+}
+
+/// The transcript panel: history rows, the live answer, and queued prompts.
+pub fn transcript_panel(s: &App) -> El {
+    let t = theme_of(s);
+    let k = palette::kit(t);
+    transcript(s, &t, &k)
+}
+
+/// The composer panel, including its pending attachments and slash popup.
+pub fn composer_panel(s: &App) -> El {
+    let t = theme_of(s);
+    let k = palette::kit(t);
+    composer(s, &t, &k)
+}
+
+/// The main conversation panel: transcript, live activity, and composer.
+pub fn main_panel(s: &App) -> El {
+    let t = theme_of(s);
+    let k = palette::kit(t);
+    main_pane(s, &t, &k)
+}
+
+/// The status strip panel.
+pub fn status_bar_panel(s: &App) -> El {
+    let t = theme_of(s);
+    status_bar(s, &t)
+}
+
+/// The titlebar panel positioned by the host's platform insets, plus
+/// the menus it contributes as overlays.
+pub fn titlebar_panel(s: &App, leading: f32, trailing: f32) -> (El, Vec<El>) {
+    let t = theme_of(s);
+    let k = palette::kit(t);
+    let mut overlays = Vec::new();
+    let el = chrome_titlebar(s, &t, &k, leading, trailing, &mut overlays);
+    (el, overlays)
 }
 
 /// One decoded copy of the rhema mark, shared by every frame.
@@ -249,11 +309,10 @@ fn assistant_content(s: &App, t: &Theme, k: &rune_kit::Kit, text: &str, prefix: 
 
 /// The full-window preview of a clicked markdown image, over the app's
 /// scrim.
-fn image_preview(s: &App, cx: &mut Cx<App>, k: &rune_kit::Kit, layer: &mut Vec<El>) {
+fn image_preview(s: &App, width: f32, height: f32, k: &rune_kit::Kit, layer: &mut Vec<El>) {
     let Some(viewing) = &s.viewing else {
         return;
     };
-    let (width, height) = cx.window_size();
     let alt = viewing.alt.trim();
     let label = if alt.is_empty() { "Image preview" } else { alt };
     let picture = el().key("image-preview-picture").pixels(&viewing.pixels);
@@ -1623,8 +1682,7 @@ fn session_menu(s: &App, _t: &Theme, k: &rune_kit::Kit, trigger: El, layer: &mut
 
 // --- Main pane -----------------------------------------------------------
 
-fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
-    let _ = cx;
+fn transcript(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let mut content = col()
         .key("transcript-content")
         .w_full()
@@ -1664,7 +1722,7 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
 
     // The bar attaches after the content child: it wraps the
     // viewport as built, so the content must be inside it first.
-    let transcript = col()
+    col()
         .key("transcript")
         .w_full()
         .min_w(0.0)
@@ -1672,8 +1730,11 @@ fn main_pane(s: &App, cx: &mut Cx<App>, t: &Theme, k: &rune_kit::Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(content)
-        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible())
+}
 
+fn main_pane(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
+    let transcript = transcript(s, t, k);
     let mut parts = Vec::new();
     parts.push(transcript);
     parts.push(live_activity(s, t, k));

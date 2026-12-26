@@ -1,0 +1,12 @@
+[package]
+name = "rhema-broker-protocol"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Wire framing, handshake, and local transport shared by Rhema Desktop broker attachments."
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

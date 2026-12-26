@@ -10,7 +10,7 @@ macro_rules! lucide {
         pub static $name: Icon = Icon {
             name: stringify!($name),
             view: 24.0,
-            body: include_str!(concat!("../lucide/", $lucide, ".svg")),
+            body: include_str!(concat!("../../../lucide/", $lucide, ".svg")),
         };
     };
 }
@@ -79,7 +79,7 @@ macro_rules! provider {
     ($name:ident, $file:literal) => {
         pub static $name: Icon = Icon::svg(
             stringify!($name),
-            include_str!(concat!("../providers/", $file, ".svg")),
+            include_str!(concat!("../../../providers/", $file, ".svg")),
         );
     };
 }
@@ -127,7 +127,7 @@ mod tests {
 
     #[test]
     fn every_configurable_environment_icon_has_a_lucide_glyph() {
-        for name in rhema_desktop_backend::remote::ENVIRONMENT_ICONS {
+        for name in rhema_acp_client::remote::ENVIRONMENT_ICONS {
             assert!(environment_icon(name).is_some(), "missing icon {name}");
         }
         assert!(environment_icon("not-an-icon").is_none());

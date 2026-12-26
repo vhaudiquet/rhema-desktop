@@ -4357,6 +4357,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "rhema-acp-client"
+version = "0.1.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "base64 0.22.1",
+ "rhema-broker-protocol",
+ "rhema-config",
+ "rhema-core",
+ "rhema-provider",
+ "rhema-provider-anthropic",
+ "rhema-provider-copilot",
+ "rhema-provider-mistral",
+ "rhema-provider-openai-compatible",
+ "rhema-provider-opencode",
+ "rhema-provider-openrouter",
+ "rhema-skills",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "rhema-broker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "rhema-acp-client",
+ "rhema-broker-protocol",
+ "rhema-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rhema-broker-protocol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rhema-config"
 version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4390,12 +4437,22 @@ dependencies = [
 name = "rhema-desktop"
 version = "0.1.0"
 dependencies = [
+ "rhema-acp-client",
+ "rhema-desktop-panels",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "rhema-desktop-panels"
+version = "0.1.0"
+dependencies = [
  "base64 0.22.1",
  "bash-intent-filter",
  "chrono",
  "reqwest",
+ "rhema-acp-client",
  "rhema-core",
- "rhema-desktop-backend",
  "rhema-provider",
  "rhema-provider-chatgpt",
  "rhema-provider-copilot",
@@ -4403,29 +4460,6 @@ dependencies = [
  "rune-kit",
  "rune-text",
  "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rhema-desktop-backend"
-version = "0.1.0"
-dependencies = [
- "agent-client-protocol",
- "anyhow",
- "base64 0.22.1",
- "rhema-config",
- "rhema-core",
- "rhema-provider",
- "rhema-provider-anthropic",
- "rhema-provider-copilot",
- "rhema-provider-mistral",
- "rhema-provider-openai-compatible",
- "rhema-provider-opencode",
- "rhema-provider-openrouter",
- "rhema-skills",
- "serde",
- "serde_json",
- "tempfile",
  "tokio",
 ]
 

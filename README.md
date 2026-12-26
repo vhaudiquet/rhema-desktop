@@ -22,6 +22,22 @@ Rhema Desktop is a desktop app allowing you to interact with an AI agent that ac
 
 <img align="center" src=".github/img/rhema-desktop-shot.png">
 
+## Crates
+
+The workspace is split along the seams of the app:
+
+- `crates/rhema-acp-client` drives `rhema acp`, remote SSH attachments, config,
+  and the reduced conversation state. It has no Rune or window dependency.
+- `crates/rhema-broker-protocol` owns the public broker wire envelope, framing,
+  handshake, and local transport.
+- `crates/rhema-broker` is the headless `rhema-broker` daemon: it owns the ACP
+  client, snapshots, and fan-out to attached windows.
+- `crates/rhema-desktop-panels` contains the Rune panels, view state, and scene
+  fixtures. It exports the transcript, composer, sidebar, and other panels
+  separately as well as the full desktop composition.
+- The root `rhema-desktop` package is the thin Rune host: arguments, worker
+  startup, fonts, window chrome, `root()`, and the window lifecycle.
+
 ## Install
 
 Linux (amd64, arm64) and macOS (amd64, arm64):
@@ -70,7 +86,7 @@ or an airgapped copy); the desktop uploads it instead.
 ## Releasing
 
 A `v*` tag runs `.gitea/workflows/release.yaml`. It checks that the tag matches
-the version in `Cargo.toml` and `backend/Cargo.toml`, builds the
+the version in `Cargo.toml` (inherited by every workspace crate), builds the
 linux-amd64, linux-arm64, and windows-amd64 desktop and broker artifacts,
 verifies the native binaries report the tag's version, uploads them to
 `s3.rhema.rs` under `desktop/<version>/` and `broker/<version>/`, and

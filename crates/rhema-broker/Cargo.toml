@@ -1,0 +1,28 @@
+[package]
+name = "rhema-broker"
+version.workspace = true
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Headless Rhema Desktop broker: owns the ACP client and fans reduced state out to attached frontends."
+
+[lib]
+name = "rhema_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rhema-broker"
+path = "src/main.rs"
+
+[dependencies]
+rhema-acp-client = { path = "../rhema-acp-client" }
+rhema-broker-protocol = { path = "../rhema-broker-protocol" }
+anyhow = "1"
+# Tests and the command payloads carry Rhema message types.
+rhema-core = "0.6.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3"

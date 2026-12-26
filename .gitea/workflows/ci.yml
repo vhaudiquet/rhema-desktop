@@ -33,10 +33,10 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy (ACP backend, warnings are errors)
+      - name: Clippy (workspace, warnings are errors)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: Test (ACP backend)
+      - name: Test (workspace)
         run: cargo test --locked --workspace
 
       - name: Check the Windows build
@@ -52,8 +52,8 @@ jobs:
 
       - name: Build the standalone broker without GUI crates
         run: |
-          cargo build --locked -p rhema-desktop-backend --bin rhema-broker
-          if cargo tree --locked -p rhema-desktop-backend --edges normal --prefix none | grep -E '^(rune|rune-kit|rune-text) '; then
+          cargo build --locked -p rhema-broker --bin rhema-broker
+          if cargo tree --locked -p rhema-broker --edges normal --prefix none | grep -E '^(rune|rune-kit|rune-text) '; then
             echo "the broker dependency tree contains a GUI crate" >&2
             exit 1
           fi

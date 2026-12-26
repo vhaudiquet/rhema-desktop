@@ -792,19 +792,22 @@ pub fn merge_drafts(
 }
 
 fn write_json_file(path: &Path, value: &impl serde::Serialize) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
+    let result = (|| -> Result<(), String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| "the path has no parent directory".to_owned())?;
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(parent).map_err(|err| err.to_string())?;
+        serde_json::to_writer_pretty(&mut temporary, value).map_err(|err| err.to_string())?;
+        temporary
+            .persist(path)
+            .map_err(|err| err.error.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        eprintln!("rhema-desktop: could not write {}: {err}", path.display());
     }
-    let Ok(mut temporary) = tempfile::NamedTempFile::new_in(parent) else {
-        return;
-    };
-    if serde_json::to_writer_pretty(&mut temporary, value).is_err() {
-        return;
-    }
-    let _ = temporary.persist(path);
 }
 
 fn prefs_file(home: &Home) -> PathBuf {

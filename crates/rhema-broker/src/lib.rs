@@ -1,118 +1,37 @@
-//! Headless desktop broker. One process owns the local ACP worker and its
-//! reduced conversation state while any number of windows attach over a
-//! private Unix socket. Detaching a window does not touch the ACP worker.
+//! Headless broker for Rhema Desktop: one process owns the local ACP
+//! worker and its reduced conversation state while any number of
+//! frontends attach over a private local socket. Detaching a frontend
+//! does not touch the ACP worker.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read as _, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rhema_acp_client::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
+use rhema_acp_client::wire::{WireMessage, read_wire, write_wire};
+use rhema_broker_protocol::WIRE_VERSION;
+use rhema_broker_protocol::transport::{self, Listener, Stream};
 
-use crate::state::{BackendSnapshot, BackendState, Cmd, UiEvent, Waker};
-use crate::transport::{self, Listener, Stream};
+pub use rhema_broker_protocol::{PROBE_WIRE_MISMATCH, WireMismatch};
 
-// Wire 10: SetDefaultModel changes the default for new sessions without
-// switching the open conversation, and snapshots carry that default. Wire
-// 9: title updates travel as SessionTitleChanged and a first-prompt load
-// that lost the selection race uses SessionLoadedBackground. Wire 8:
-// a new conversation stays a
-// draft until its first prompt creates its session. Wire 7: capabilities
-// settings join the snapshot and capability commands cross the wire. Wire
-// 6 adds NewSessionIn, which starts a conversation in a project other
-// than the active one. Wire 5 made profiles join the snapshot and
-// profile commands cross the wire. Wire 4 made FetchCatalog refresh the
-// agent's provider catalogs instead of re-emitting the model select
-// cached at session start. Bumping the wire also retires a persistent
-// broker built before that behaviour.
-pub(crate) const WIRE_VERSION: u32 = 10;
-
-/// The version line identifies both the crate and the wire shape. The
-/// desktop compares it before reusing a persistent remote broker.
-pub(crate) fn version_string() -> String {
-    format!(
-        "rhema-broker {} wire {}",
-        env!("CARGO_PKG_VERSION"),
-        WIRE_VERSION
-    )
+/// The broker's version line, including the wire shape it speaks.
+pub fn version_string() -> String {
+    rhema_broker_protocol::version_string(env!("CARGO_PKG_VERSION"))
 }
-// Six 15 MiB attachments become about 120 MiB after base64 encoding.
-// Leave room for the rest of a command and for a snapshot carrying them.
-const MAX_WIRE_BYTES: usize = 256 * 1024 * 1024;
-const _: () = assert!(
-    MAX_WIRE_BYTES >= 6 * 15 * 1024 * 1024 * 4 / 3 + 1024 * 1024,
-    "the frame limit must cover six maximum-size attachments"
-);
-const _: () = assert!(
-    MAX_WIRE_BYTES >= crate::files::MAX_IMAGE_BYTES * 4 / 3 + 1024 * 1024,
-    "the frame limit must cover one maximum-size markdown image"
-);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn probe(path: &Path) -> Result<()> {
+    rhema_broker_protocol::probe(path)
+}
 
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|time| time.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Messages on the desktop broker socket. This is deliberately not ACP:
-/// the broker is the ACP client, and windows attach to its reduced state.
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WireMessage {
-    Hello {
-        version: u32,
-        /// The broker's clock, used by new desktops to rebase timestamps.
-        /// Old desktops ignore this field and old brokers omit it.
-        #[serde(default)]
-        sent_ms: u64,
-    },
-    Snapshot(Box<BackendSnapshot>),
-    Event(UiEvent),
-    Command(Cmd),
-}
-
-pub(crate) fn read_wire(reader: &mut impl BufRead) -> Result<WireMessage> {
-    read_wire_limited(reader, MAX_WIRE_BYTES)
-}
-
-fn read_wire_limited(reader: &mut impl BufRead, max_bytes: usize) -> Result<WireMessage> {
-    let mut line = String::new();
-    let read = reader
-        .take(max_bytes as u64 + 1)
-        .read_line(&mut line)
-        .context("cannot read a broker message")?;
-    if read == 0 {
-        bail!("the broker closed the connection");
-    }
-    if line.len() > max_bytes {
-        bail!("the broker message exceeds the {max_bytes} byte limit");
-    }
-    serde_json::from_str(&line).context("cannot decode a broker message")
-}
-
-pub(crate) fn write_wire(writer: &mut impl Write, message: &WireMessage) -> Result<()> {
-    write_wire_limited(writer, message, MAX_WIRE_BYTES)
-}
-
-fn write_wire_limited(
-    writer: &mut impl Write,
-    message: &WireMessage,
-    max_bytes: usize,
-) -> Result<()> {
-    let mut bytes = serde_json::to_vec(message).context("cannot encode a broker message")?;
-    if bytes.len() > max_bytes {
-        bail!("the broker message exceeds the {max_bytes} byte limit");
-    }
-    bytes.push(b'\n');
-    writer
-        .write_all(&bytes)
-        .context("cannot write a broker message")?;
-    Ok(())
 }
 
 /// Runs the standalone binary. Both direct arguments and the original
@@ -156,7 +75,8 @@ fn usage() -> &'static str {
     )
 }
 
-/// Handles headless modes before Rune sees the process arguments.
+/// Handles headless modes for callers that still dispatch through a
+/// shared launcher entry point.
 pub fn handle_args() -> Option<Result<()>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -208,52 +128,13 @@ fn parse_broker_args(
         Some(path) => path,
         None => std::env::current_dir().context("cannot read the broker workspace")?,
     };
-    let workspace = crate::files::normalize_path(
+    let workspace = rhema_acp_client::files::normalize_path(
         workspace
             .canonicalize()
             .context("cannot resolve the broker workspace")?,
     );
     Ok((socket, workspace, resume_on_start))
 }
-
-/// Exit status the broker binary prints for a live socket that speaks another
-/// wire version. The launcher translates it into `BROKER_WIRE_MISMATCH`.
-pub const PROBE_WIRE_MISMATCH: i32 = 44;
-
-/// The probe error that tells the binary to use `PROBE_WIRE_MISMATCH`.
-#[derive(Debug)]
-pub struct WireMismatch {
-    pub version: u32,
-}
-
-impl std::fmt::Display for WireMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "broker protocol {} does not match desktop protocol {}",
-            self.version, WIRE_VERSION
-        )
-    }
-}
-
-impl std::error::Error for WireMismatch {}
-
-/// Checks the cheap handshake without waiting for a potentially large
-/// snapshot. The launcher uses this to reuse a live broker.
-fn probe(path: &Path) -> Result<()> {
-    let stream =
-        Stream::connect(path).with_context(|| format!("cannot connect to {}", path.display()))?;
-    stream
-        .set_read_timeout(Some(PROBE_TIMEOUT))
-        .context("cannot set the broker probe timeout")?;
-    let mut reader = BufReader::new(stream);
-    match read_wire(&mut reader)? {
-        WireMessage::Hello { version, .. } if version == WIRE_VERSION => Ok(()),
-        WireMessage::Hello { version, .. } => Err(WireMismatch { version }.into()),
-        _ => bail!("the broker did not start with a hello message"),
-    }
-}
-
 /// Removes the broker endpoint on exit, but only while the path still
 /// names the endpoint this broker bound. A broker that was replaced at
 /// the same path must not unlink its successor's endpoint.
@@ -463,13 +344,11 @@ fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
             prompt_id,
             ..
         } => {
+            // A stored image whose bytes are already gone is left out of
+            // the preview list instead of rendering a blank tile.
             let sent = images
                 .iter()
-                .map(|image| {
-                    crate::state::SentImage::pending(
-                        image.inline_data().unwrap_or_default().to_owned(),
-                    )
-                })
+                .filter_map(|image| rhema_acp_client::state::SentImage::from_image(image).ok())
                 .collect();
             Some(UiEvent::PromptSubmitted {
                 prompt: prompt.clone(),
@@ -596,12 +475,12 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
     let mut accept_started = false;
     let mut failure = None;
 
-    let cfg = crate::config::Cfg::boot_light(workspace)?;
-    let mut prefs = crate::config::load_prefs(&cfg.home);
+    let cfg = rhema_acp_client::config::Cfg::boot_light(workspace)?;
+    let mut prefs = rhema_acp_client::config::load_prefs(&cfg.home);
     prefs.active_environment = None;
     let waker = Waker::default();
     let (worker_cmds, worker_events, worker) =
-        crate::agent::start(cfg.clone(), prefs.clone(), waker, resume_on_start);
+        rhema_acp_client::agent::start(cfg.clone(), prefs.clone(), waker, resume_on_start);
     let mut app = BackendState::new(cfg, prefs);
 
     let event_tx = internal_tx.clone();
@@ -650,8 +529,9 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                         let _ = std::thread::Builder::new()
                             .name("rhema-broker-image".into())
                             .spawn(move || {
-                                let event =
-                                    crate::files::read_image_event(request, &workspace, &src);
+                                let event = rhema_acp_client::files::read_image_event(
+                                    request, &workspace, &src,
+                                );
                                 let _ = outgoing.send(WireMessage::Event(event));
                             });
                     }
@@ -668,7 +548,7 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                     Some(session) if app.active_session.as_deref() != Some(session) => app
                         .open_sessions
                         .get(session)
-                        .is_some_and(crate::state::SessionView::turn_pending),
+                        .is_some_and(rhema_acp_client::state::SessionView::turn_pending),
                     _ => app.turn_pending(),
                 };
                 // Submit and Cancel also change transcript state in the
@@ -683,7 +563,7 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                     None => event,
                 });
                 if let Some(event) = event.clone() {
-                    crate::reduce::apply_event(&mut app, event);
+                    rhema_acp_client::reduce::apply_event(&mut app, event);
                 }
                 if worker_cmds.send(command).is_ok()
                     && let Some(event) = event
@@ -692,7 +572,7 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
                 }
             }
             BrokerMessage::Event(event) => {
-                crate::reduce::apply_event(&mut app, event.clone());
+                rhema_acp_client::reduce::apply_event(&mut app, event.clone());
                 let current = current_event(app.backend_generation, &event).map(event_payload);
                 let ready = matches!(current, Some(UiEvent::BackendReady(_)));
                 let rebooted = matches!(current, Some(UiEvent::Booted(_)));
@@ -744,6 +624,7 @@ fn run(socket: PathBuf, workspace: &Path, resume_on_start: Option<String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhema_acp_client::wire::{read_wire_limited, write_wire_limited};
     use std::io::Cursor;
 
     #[test]
@@ -857,14 +738,14 @@ mod tests {
         assert!(remote_command(&Cmd::AddProfile("work".to_owned())));
         assert!(remote_command(&Cmd::SelectProfile("work".to_owned())));
         assert!(remote_command(&Cmd::Capabilities(
-            crate::capabilities::Command::SetSubagentJobs { jobs: 4 }
+            rhema_acp_client::capabilities::Command::SetSubagentJobs { jobs: 4 }
         )));
         assert!(!remote_command(&Cmd::SelectEnvironment(None)));
         assert!(!remote_command(&Cmd::RebuildBackend));
         assert!(!remote_command(&Cmd::PrefsChanged(Box::default())));
         assert!(!remote_command(&Cmd::EditEnvironment {
             original_name: "box".to_owned(),
-            environment: crate::remote::RemoteEnvironment::empty(),
+            environment: rhema_acp_client::remote::RemoteEnvironment::empty(),
         }));
     }
 
@@ -1078,7 +959,7 @@ mod tests {
             }
         ));
 
-        let row = crate::state::SessionRow {
+        let row = rhema_acp_client::state::SessionRow {
             path: PathBuf::from("session-1"),
             title: "Saved".to_owned(),
             saved_ms: 1,
@@ -1086,13 +967,14 @@ mod tests {
             workspace: Some(PathBuf::from("/work/other")),
         };
         serde_json::from_value::<LegacyRow>(serde_json::to_value(row).unwrap()).unwrap();
-        let legacy_row: crate::state::SessionRow = serde_json::from_value(serde_json::json!({
-            "path": "session-1",
-            "title": "Saved",
-            "saved_ms": 1,
-            "active": false
-        }))
-        .unwrap();
+        let legacy_row: rhema_acp_client::state::SessionRow =
+            serde_json::from_value(serde_json::json!({
+                "path": "session-1",
+                "title": "Saved",
+                "saved_ms": 1,
+                "active": false
+            }))
+            .unwrap();
         assert_eq!(legacy_row.workspace, None);
     }
 
@@ -1116,7 +998,7 @@ mod tests {
             ToolCallName { id: String, name: String },
         }
 
-        let row = crate::state::ToolRow {
+        let row = rhema_acp_client::state::ToolRow {
             id: "call".into(),
             name: "tool".into(),
             title: Some("Ran a command 'cargo test'".into()),
@@ -1129,7 +1011,7 @@ mod tests {
         let legacy: LegacyToolRow =
             serde_json::from_value(serde_json::to_value(row).unwrap()).unwrap();
         assert_eq!(legacy.name, "tool");
-        let row: crate::state::ToolRow = serde_json::from_value(serde_json::json!({
+        let row: rhema_acp_client::state::ToolRow = serde_json::from_value(serde_json::json!({
             "id": "call",
             "name": "bash",
             "args": "{}",
@@ -1170,7 +1052,7 @@ mod tests {
     fn wire_writes_reject_over_limit_frames_without_partial_bytes() {
         let message = WireMessage::Event(UiEvent::Notice(
             "x".repeat(64),
-            crate::state::NoticeKind::Info,
+            rhema_acp_client::state::NoticeKind::Info,
         ));
         let mut out = Vec::new();
         let Err(error) = write_wire_limited(&mut out, &message, 32) else {

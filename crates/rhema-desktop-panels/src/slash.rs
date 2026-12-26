@@ -519,13 +519,13 @@ fn sandbox(s: &mut App, argument: Option<&str>, _tx: &mut Tx) {
 
 fn search(s: &mut App, argument: Option<&str>, _tx: &mut Tx) {
     capability(s, argument, SettingsSection::WebSearch, |enabled| {
-        rhema_desktop_backend::capabilities::Command::SetWebsearchEnabled { enabled }
+        rhema_acp_client::capabilities::Command::SetWebsearchEnabled { enabled }
     });
 }
 
 fn decide(s: &mut App, argument: Option<&str>, _tx: &mut Tx) {
     capability(s, argument, SettingsSection::Decision, |enabled| {
-        rhema_desktop_backend::capabilities::Command::SetDecisionEnabled { enabled }
+        rhema_acp_client::capabilities::Command::SetDecisionEnabled { enabled }
     });
 }
 
@@ -740,8 +740,8 @@ mod tests {
     fn app(commands: &[(&str, &str)]) -> App {
         let (cmds, _cmds_rx) = std::sync::mpsc::channel();
         let (_events_tx, events) = std::sync::mpsc::channel();
-        let cfg = rhema_desktop_backend::config::Cfg {
-            home: rhema_desktop_backend::config::Home::under_home(std::path::Path::new(
+        let cfg = rhema_acp_client::config::Cfg {
+            home: rhema_acp_client::config::Home::under_home(std::path::Path::new(
                 "/tmp/rhema-slash-test",
             )),
             doc: Default::default(),

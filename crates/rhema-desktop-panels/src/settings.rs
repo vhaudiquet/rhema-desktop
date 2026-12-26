@@ -802,7 +802,7 @@ fn switch_profile(s: &mut App, name: &str) {
             Some("Wait for the current turn before switching profiles.".to_owned());
         return;
     }
-    let scope = rhema_desktop_backend::config::model_scope(s.prefs.active_environment.as_deref());
+    let scope = rhema_acp_client::config::model_scope(s.prefs.active_environment.as_deref());
     s.prefs.environment_models.remove(&scope);
     s.settings.profile_error = None;
     if s.cmds
@@ -1551,11 +1551,11 @@ fn run_provider_login(
     host_id: Option<String>,
     tx: std::sync::mpsc::Sender<LoginUpdate>,
     cancel: tokio::sync::oneshot::Receiver<()>,
-    waker: rhema_desktop_backend::state::Waker,
+    waker: rhema_acp_client::state::Waker,
 ) {
     struct ChannelSink {
         tx: std::sync::mpsc::Sender<LoginUpdate>,
-        waker: rhema_desktop_backend::state::Waker,
+        waker: rhema_acp_client::state::Waker,
         terminal: bool,
     }
     impl LoginSink for ChannelSink {
@@ -1564,7 +1564,7 @@ fn run_provider_login(
                 self.terminal = true;
             }
             let _ = self.tx.send(update);
-            rhema_desktop_backend::state::wake(&self.waker);
+            rhema_acp_client::state::wake(&self.waker);
         }
     }
     let flow: Box<dyn InteractiveLogin> = match kind.as_str() {
@@ -1580,7 +1580,7 @@ fn run_provider_login(
             let _ = tx.send(LoginUpdate::Failed(format!(
                 "{other} has no browser sign-in"
             )));
-            rhema_desktop_backend::state::wake(&waker);
+            rhema_acp_client::state::wake(&waker);
             return;
         }
     };
@@ -1593,7 +1593,7 @@ fn run_provider_login(
             let _ = tx.send(LoginUpdate::Failed(format!(
                 "cannot start the sign-in runtime: {err}"
             )));
-            rhema_desktop_backend::state::wake(&waker);
+            rhema_acp_client::state::wake(&waker);
             return;
         }
     };
@@ -1958,7 +1958,7 @@ fn remove_environment(s: &mut App, name: &str) {
     updated.retain(|environment| environment.name.as_str() != name);
     let previous = s.prefs.clone();
     s.prefs.environments = updated.clone();
-    rhema_desktop_backend::config::retain_model_scopes(&mut s.prefs);
+    rhema_acp_client::config::retain_model_scopes(&mut s.prefs);
     s.settings.environment_error = None;
     if s.cmds
         .send(crate::state::Cmd::EnvironmentsChanged(updated))
@@ -2186,7 +2186,7 @@ fn save_environment(s: &mut App) {
                     s.prefs.environments = environments;
                 }
                 if let Some((original_name, new_name)) = rename {
-                    rhema_desktop_backend::config::rename_model_scope(
+                    rhema_acp_client::config::rename_model_scope(
                         &mut s.prefs,
                         &original_name,
                         &new_name,
@@ -2395,7 +2395,7 @@ fn model_provider_label(entry: Option<&'static ProviderEntry>, instance: &str) -
 /// Sets the default model for new sessions in the active environment.
 /// The current conversation keeps its own model.
 fn select_default_model(s: &mut App, qualified: &str) {
-    let scope = rhema_desktop_backend::config::model_scope(s.prefs.active_environment.as_deref());
+    let scope = rhema_acp_client::config::model_scope(s.prefs.active_environment.as_deref());
     s.prefs
         .environment_models
         .insert(scope, qualified.to_owned());
@@ -5120,27 +5120,43 @@ fn rhema_command() -> String {
     std::env::var("RHEMA_DESKTOP_ACP_COMMAND").unwrap_or_else(|_| "rhema".to_owned())
 }
 
-/// Reads the version from `rhema --version`, checking it once and
-/// keeping the result so the About pane does not spawn a process every
-/// frame. `None` means the binary is missing or printed no version.
-fn rhema_version() -> Option<&'static str> {
-    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    VERSION
-        .get_or_init(|| {
-            let output = std::process::Command::new(rhema_command())
-                .arg("--version")
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            parse_rhema_version(&stdout).or_else(|| {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                parse_rhema_version(&stderr)
-            })
-        })
-        .as_deref()
+/// The version `rhema --version` prints, or `None` while the background
+/// probe has not answered yet. The probe runs once in its own thread and
+/// wakes the window when it finishes.
+fn rhema_version(waker: &crate::state::Waker) -> Option<Option<String>> {
+    static VERSION: std::sync::OnceLock<std::sync::Mutex<Option<Option<String>>>> =
+        std::sync::OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let slot = VERSION.get_or_init(|| std::sync::Mutex::new(None));
+    STARTED.call_once(|| {
+        let waker = waker.clone();
+        std::thread::spawn(move || {
+            let version = probe_rhema_version();
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(version);
+            crate::state::wake(&waker);
+        });
+    });
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Runs `rhema --version` and extracts the bare version number.
+fn probe_rhema_version() -> Option<String> {
+    let output = std::process::Command::new(rhema_command())
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_rhema_version(&stdout).or_else(|| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        parse_rhema_version(&stderr)
+    })
 }
 
 /// Turns a `rhema --version` line such as `rhema v0.6.5+1f959524` into
@@ -5159,7 +5175,6 @@ fn parse_rhema_version(output: &str) -> Option<String> {
 }
 
 fn about_pane(s: &App, t: &Theme) -> El {
-    let _ = s;
     let brand = col()
         .key("about-brand")
         .w_full()
@@ -5182,9 +5197,10 @@ fn about_pane(s: &App, t: &Theme) -> El {
                             text(format!(
                                 "v{} \u{b7} {} \u{b7} the Rune UI framework",
                                 env!("CARGO_PKG_VERSION"),
-                                match rhema_version() {
-                                    Some(version) => format!("rhema {version}"),
-                                    None => "rhema unavailable".to_owned(),
+                                match rhema_version(&s.waker) {
+                                    Some(Some(version)) => format!("rhema {version}"),
+                                    Some(None) => "rhema unavailable".to_owned(),
+                                    None => "checking the rhema version".to_owned(),
                                 }
                             ))
                             .font(crate::view::mono_ui())

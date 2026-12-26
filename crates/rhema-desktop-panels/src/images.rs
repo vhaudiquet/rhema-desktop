@@ -662,7 +662,7 @@ impl Entries {
 
 /// The local file a markdown image source names, when it names one.
 pub fn local_path(workspace: &Path, src: &str) -> Option<PathBuf> {
-    rhema_desktop_backend::files::resolve_markdown_file(workspace, src)
+    rhema_acp_client::files::resolve_markdown_file(workspace, src)
 }
 
 fn clean_source(src: &str) -> &str {
@@ -690,7 +690,7 @@ fn parse_source_in(workspace: &Path, src: &str, remote: bool) -> Option<Source> 
     if remote {
         return Some(Source::RemoteFile(src.to_owned()));
     }
-    let path = rhema_desktop_backend::files::resolve_markdown_file(workspace, src)?;
+    let path = rhema_acp_client::files::resolve_markdown_file(workspace, src)?;
     Some(Source::File(path))
 }
 

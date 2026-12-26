@@ -9,10 +9,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use rune::TextEdit;
 use rune_kit::NumberFieldState;
 
-use rhema_desktop_backend::config::Appearance;
+use rhema_acp_client::config::Appearance;
 
 use crate::palette::Palette;
-pub use rhema_desktop_backend::state::*;
+pub use rhema_acp_client::state::*;
 use rhema_provider::{LoginInstruction, LoginUpdate};
 
 /// One image attached to the next submit, picked in the composer.
@@ -308,7 +308,7 @@ impl Default for AddEnvironment {
         Self {
             original_name: None,
             name: TextEdit::default(),
-            icon: rhema_desktop_backend::remote::DEFAULT_ENVIRONMENT_ICON.to_owned(),
+            icon: rhema_acp_client::remote::DEFAULT_ENVIRONMENT_ICON.to_owned(),
             host: TextEdit::default(),
             port: TextEdit::default(),
             identity_file: TextEdit::default(),
@@ -326,13 +326,12 @@ impl AddEnvironment {
             edit
         }
 
-        let icon = if rhema_desktop_backend::remote::ENVIRONMENT_ICONS
-            .contains(&environment.icon.as_str())
-        {
-            environment.icon.clone()
-        } else {
-            rhema_desktop_backend::remote::DEFAULT_ENVIRONMENT_ICON.to_owned()
-        };
+        let icon =
+            if rhema_acp_client::remote::ENVIRONMENT_ICONS.contains(&environment.icon.as_str()) {
+                environment.icon.clone()
+            } else {
+                rhema_acp_client::remote::DEFAULT_ENVIRONMENT_ICON.to_owned()
+            };
         Self {
             original_name: Some(environment.name.clone()),
             name: field(environment.name.clone()),
@@ -833,7 +832,7 @@ pub fn is_temp_draft_key(key: &str) -> bool {
 
 /// Allocates a fresh temporary draft key.
 pub fn new_draft_key() -> String {
-    format!("draft:{:x}", rhema_desktop_backend::state::next_prompt_id())
+    format!("draft:{:x}", rhema_acp_client::state::next_prompt_id())
 }
 
 /// The whole window state. Shared fields are reached through `Deref`;
@@ -878,7 +877,7 @@ pub struct App {
     /// The draft map this window last wrote to disk, so a save merges
     /// only this window's changes into another window's drafts.
     pub saved_drafts_on_disk:
-        std::collections::BTreeMap<String, rhema_desktop_backend::config::SavedDraft>,
+        std::collections::BTreeMap<String, rhema_acp_client::config::SavedDraft>,
     pub images: Option<Arc<rune::ImageCache>>,
     /// Decoded sent-image previews, keyed by their inline base64 data.
     pub previews: HashMap<String, rune::Pixels>,

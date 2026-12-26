@@ -68,10 +68,14 @@ jobs:
         # whose version label does not name the release.
         run: |
           version="${GITHUB_REF_NAME#v}"
-          for manifest in Cargo.toml backend/Cargo.toml; do
-            declared="$(awk -F'"' '/^version =/{print $2; exit}' "$manifest")"
-            if [ "$declared" != "$version" ]; then
-              echo "$manifest declares $declared, the tag is $GITHUB_REF_NAME" >&2
+          declared="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          if [ "$declared" != "$version" ]; then
+            echo "Cargo.toml declares $declared, the tag is $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+          for manifest in crates/*/Cargo.toml; do
+            if ! grep -q '^version\.workspace = true' "$manifest"; then
+              echo "$manifest does not inherit the workspace version" >&2
               exit 1
             fi
           done
@@ -113,7 +117,7 @@ jobs:
             export "CARGO_TARGET_$(echo "$triple" | tr '[:lower:]' '[:upper:]')_LINKER=$CC_BIN"
           fi
           cargo build --locked --release --target "$TARGET" \
-            -p rhema-desktop -p rhema-desktop-backend
+            -p rhema-desktop -p rhema-broker
           # A cross-built binary cannot run here, so the label check runs
           # only on the native leg. The broker's line carries its wire
           # version after the package version, so it is matched as a

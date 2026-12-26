@@ -110,6 +110,9 @@ pub(super) struct Core {
     /// Catalog refreshes are concurrent; only the newest response may render.
     pub(super) catalog_next_id: u64,
     pub(super) catalog_applied_id: u64,
+    /// A session-list refresh is queued or running. Further requests
+    /// coalesce into it until the command loop starts the fetch.
+    pub(super) list_pending: bool,
     /// Prompts submitted from a draft that still has no agent session.
     pub(super) draft_accepted: usize,
     /// The session created for the current draft; empty-id follow-up
@@ -231,6 +234,22 @@ impl Shared {
         self.busy.store(busy, Ordering::Relaxed);
     }
 
+    /// Queues a session-list refresh unless one is already queued or
+    /// running. The command loop clears the flag when it starts the fetch,
+    /// so an update that arrives during the fetch queues one more.
+    pub(super) fn request_list(&self) {
+        {
+            let mut core = self.core();
+            if core.list_pending {
+                return;
+            }
+            core.list_pending = true;
+        }
+        if self.cmds.send(Cmd::List).is_err() {
+            self.core().list_pending = false;
+        }
+    }
+
     pub(super) fn emit(&self, event: UiEvent) {
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if !gate.active {
@@ -288,6 +307,7 @@ impl Shared {
             session.turn_automatic = false;
             session.turn_steered = 0;
         }
+        core.draft_accepted = 0;
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
     }
@@ -300,6 +320,7 @@ impl Shared {
             session.turn_automatic = false;
             session.turn_steered = 0;
         }
+        core.draft_accepted = 0;
         drop(core);
         self.busy.store(false, Ordering::Relaxed);
         self.emit(UiEvent::BackendFailed(message));

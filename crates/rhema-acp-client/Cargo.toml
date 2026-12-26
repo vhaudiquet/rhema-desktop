@@ -1,24 +1,21 @@
 [package]
-name = "rhema-desktop-backend"
-version = "0.1.0"
+name = "rhema-acp-client"
+version.workspace = true
 edition = "2024"
 license = "MIT"
 publish = false
 
 [lib]
-name = "rhema_desktop_backend"
+name = "rhema_acp_client"
 path = "src/lib.rs"
 
-[[bin]]
-name = "rhema-broker"
-path = "src/main.rs"
-
 [dependencies]
+rhema-broker-protocol = { path = "../rhema-broker-protocol" }
 anyhow = "1"
 base64 = "0.22"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-# The backend drives a `rhema acp` subprocess. v2's schema is
+# The client drives a `rhema acp` subprocess. v2's schema is
 # unstable in the SDK, gated like the agent's own adapter gates it.
 agent-client-protocol = { version = "5.6", features = [
     "process",
@@ -38,4 +35,3 @@ rhema-provider-openai-compatible = "0.6.3"
 rhema-provider-opencode = "0.6.3"
 rhema-provider-openrouter = "0.6.3"
 rhema-skills = "0.6.3"
-

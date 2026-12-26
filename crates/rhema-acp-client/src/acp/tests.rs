@@ -681,6 +681,49 @@ fn submit_marks_busy_before_the_command_is_queued() {
 }
 
 #[test]
+fn retirement_clears_draft_acceptances() {
+    let (shared, _rx) = test_shared();
+    shared.core().draft_accepted = 1;
+    shared.refresh_busy();
+    assert!(shared.busy.load(Ordering::Relaxed));
+
+    shared.retire();
+    assert_eq!(shared.core().draft_accepted, 0);
+    assert!(!shared.busy.load(Ordering::Relaxed));
+
+    shared.refresh_busy();
+    assert!(!shared.busy.load(Ordering::Relaxed));
+}
+
+#[test]
+fn session_list_requests_coalesce_until_the_loop_starts_the_fetch() {
+    let (cmds, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (events, _events_rx) = std::sync::mpsc::channel();
+    let shared = Arc::new(Shared {
+        busy: Arc::new(AtomicBool::new(false)),
+        generation: 0,
+        gate: Mutex::new(Gate::default()),
+        events,
+        waker: crate::state::Waker::default(),
+        cmds,
+        workspace: PathBuf::new(),
+        core: Mutex::new(Core::default()),
+    });
+
+    shared.request_list();
+    shared.request_list();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::List)));
+    assert!(rx.try_recv().is_err());
+
+    // The loop clears the flag before the fetch, so an update that
+    // arrives while the fetch runs queues one more refresh.
+    shared.core().list_pending = false;
+    shared.request_list();
+    assert!(matches!(rx.try_recv(), Ok(Cmd::List)));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn cancel_preserves_steered_acceptances_for_the_old_idle() {
     let (cmds, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let (events, _events_rx) = std::sync::mpsc::channel();
