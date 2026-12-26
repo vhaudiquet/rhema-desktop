@@ -134,7 +134,7 @@ pub(crate) fn status_model(s: &App, t: &Theme) -> El {
                 if s.picker.open {
                     s.picker.open = false;
                 } else {
-                    s.picker.open_all();
+                    s.picker.open_favorites();
                     if matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_)) {
                         s.catalog = CatalogState::Fetching;
                     }

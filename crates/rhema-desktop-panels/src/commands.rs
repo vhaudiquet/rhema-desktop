@@ -360,12 +360,12 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
     }
 }
 
-/// Opens the model picker on every model, or the Providers page when no
+/// Opens the model picker on favorites, or the Providers page when no
 /// agent is connected yet.
 pub(crate) fn switch_model(s: &mut App) {
     s.effort_picker = false;
     if s.backend.is_some() {
-        s.picker.open_all();
+        s.picker.open_favorites();
         if matches!(s.catalog, CatalogState::Idle | CatalogState::Failed(_)) {
             s.catalog = CatalogState::Fetching;
         }
