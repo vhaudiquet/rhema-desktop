@@ -697,7 +697,7 @@ pub struct ModelPicker {
     /// when unset.
     pub provider: Option<String>,
     /// Whether the rail's star shows only favorited models, across every
-    /// provider. The picker opens on favorites.
+    /// provider.
     pub favorites_only: bool,
 }
 
@@ -707,17 +707,17 @@ impl Default for ModelPicker {
             open: false,
             filter: rune::TextEdit::default(),
             provider: None,
-            favorites_only: true,
+            favorites_only: false,
         }
     }
 }
 
 impl ModelPicker {
-    /// Opens the picker on favorites, with no provider or search narrowing it.
-    pub fn open_favorites(&mut self) {
+    /// Opens the picker on every model, with no provider or search narrowing it.
+    pub fn open_all(&mut self) {
         self.open = true;
         self.provider = None;
-        self.favorites_only = true;
+        self.favorites_only = false;
         self.filter.replace_text("");
     }
 
@@ -1373,14 +1373,14 @@ mod model_picker_tests {
     use super::*;
 
     #[test]
-    fn the_picker_opens_on_favorites_across_all_providers() {
+    fn the_picker_opens_on_all_models_across_all_providers() {
         let mut picker = ModelPicker::default();
-        assert!(picker.favorites_only);
+        assert!(!picker.favorites_only);
         picker.provider = Some("chatgpt".to_owned());
         picker.filter.replace_text("gpt");
-        picker.open_favorites();
+        picker.open_all();
         assert!(picker.open);
-        assert!(picker.favorites_only);
+        assert!(!picker.favorites_only);
         assert_eq!(picker.provider, None);
         assert!(picker.filter.text.is_empty());
     }
@@ -1389,6 +1389,7 @@ mod model_picker_tests {
     fn rail_choices_are_mutually_exclusive() {
         let mut picker = ModelPicker {
             provider: Some("chatgpt".to_owned()),
+            favorites_only: true,
             ..Default::default()
         };
         picker.toggle_favorites();
