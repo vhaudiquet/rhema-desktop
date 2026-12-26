@@ -29,8 +29,8 @@ name = "rhema-desktop"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b", features = ["keys-overlay", "native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b", features = ["markdown"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["keys-overlay", "native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", features = ["markdown"] }
 rhema-acp-client = { path = "crates/rhema-acp-client" }
 rhema-desktop-panels = { path = "crates/rhema-desktop-panels" }
 
@@ -44,15 +44,6 @@ opt-level = 2
 [profile.dev]
 debug = "line-tables-only"
 
-# Rune is pre-release: depend on one pinned dev rev and patch every
-# forked transitive crate out of the same rev of Rune's repository (the
-# path patches inside Rune's own checkout do not reach a workspace that
-# depends on it; see crates/rune/README.md, "Depending on Rune"). Every
-# entry below must share the rev of the `rune` dependency above; bump
-# them together.
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "641a8560387019babebe70e706a8cf98a55e9b4b" }
+# Rune is pre-release: depend on one pinned dev rev. Since the Dec 23
+# rev (fe9b5cf) Rune no longer forks winit/naga/wgpu-hal & friends, so
+# no [patch.crates-io] section is needed; bump the rev pins together.

@@ -1,0 +1,4 @@
+[toolchain]
+# Rune fe9b5cf manifests require cargo >= 1.99; older cargo fails
+# to resolve the git dependency ("no matching package named rune").
+channel = "1.99.1"
