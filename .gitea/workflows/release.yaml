@@ -16,11 +16,15 @@
 # desktop connecting to a linux amd64 host installs the linux-amd64
 # broker there, downloaded from the broker channel on demand, never a
 # broker built beside the desktop. The Linux runner also cross-builds
-# windows-amd64. macOS artifacts (darwin-arm64, darwin-amd64) are not
-# built here: a Linux runner cannot link a macOS binary, so a Mac
-# publishes both with scripts/publish-binary.sh; the manifest step
-# hashes whatever platforms the version prefixes hold, so the Mac's
-# tarballs join the same channels.
+# windows-amd64. darwin-arm64 is built on the public GitHub mirror
+# (.github/workflows/darwin-arm64.yaml) on its hosted arm64 macOS
+# runners and imported into the channels by darwin-to-s3 below; the
+# mirror attaches the desktop and broker tarballs and the desktop DMG,
+# and the import lands the DMG in the desktop version prefix beside
+# the tarball. darwin-amd64 is not built in CI: a Mac publishes it
+# with scripts/publish-binary.sh; the manifest step hashes whatever
+# platforms the version prefixes hold, so extra platforms join the
+# same channels.
 name: release
 on:
   push:
@@ -175,14 +179,133 @@ jobs:
               "s3://get/desktop/$version/" --endpoint-url "$endpoint"
           fi
 
+  darwin-to-s3:
+    # darwin-arm64 is the leg this runner cannot build. The GitHub
+    # mirror builds it from the same tag and attaches the desktop and
+    # broker tarballs and the desktop DMG, plus their sha256 sidecars,
+    # to the GitHub release; this job polls that release, verifies each
+    # sidecar against the download, and lands the desktop artifacts
+    # under desktop/<version>/ and the broker tarball under
+    # broker/<version>/. The release's assets are public (the mirror
+    # repo is public), so no token reads them. A tag never pushed to
+    # the mirror fails here on the timeout, which is the runbook's
+    # "push both remotes" made mechanical.
+    if: ${{ !contains(gitea.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install the AWS CLI
+        # Ubuntu 24.04 dropped the awscli package; the official v2
+        # bundle is the source of truth. Skipped where the runner
+        # image already ships aws.
+        run: |
+          if command -v aws >/dev/null; then
+            echo "aws already present"
+          else
+            sudo apt-get update
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            sudo /tmp/aws/install
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws --version
+
+      - name: Import the darwin artifacts
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RHEMA_DIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RHEMA_DIST_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tag="${GITHUB_REF_NAME}"
+          repo="vhaudiquet/rhema-desktop"
+          endpoint="https://s3.rhema.rs"
+          desktop="rhema-desktop-darwin-arm64.tar.gz"
+          broker="rhema-broker-darwin-arm64.tar.gz"
+          dmg="rhema-desktop-darwin-arm64.dmg"
+          # The prefix is the set: assets published outside this job
+          # (a Mac running scripts/publish-binary.sh) stand already,
+          # and the mirror may never make a release for the tag (an
+          # immutable release retires its tag name for good). One HEAD
+          # per asset answers whether the import is still needed.
+          missing=""
+          if ! curl -fsI "https://get.rhema.rs/desktop/$version/$desktop" >/dev/null 2>&1; then
+            missing="$missing $desktop"
+          fi
+          if ! curl -fsI "https://get.rhema.rs/desktop/$version/$dmg" >/dev/null 2>&1; then
+            missing="$missing $dmg"
+          fi
+          if ! curl -fsI "https://get.rhema.rs/broker/$version/$broker" >/dev/null 2>&1; then
+            missing="$missing $broker"
+          fi
+          if [ -z "$missing" ]; then
+            echo "the darwin artifacts already stand under $version; nothing to import"
+            exit 0
+          fi
+          # The mirror's macOS workflow mints the release when the tag
+          # reaches it; the assets stand when its build does. The
+          # timeout covers a cold Rust toolchain on the runner.
+          json=""
+          ready=no
+          deadline=$((SECONDS + 2700))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            json="$(curl -fsSL \
+              "https://api.github.com/repos/$repo/releases/tags/$tag" 2>/dev/null || true)"
+            if [ -n "$json" ]; then
+              ready=yes
+              for asset in $missing; do
+                for suffix in "" ".sha256"; do
+                  url="$(printf '%s' "$json" | jq -r \
+                    --arg name "$asset$suffix" \
+                    '.assets[]? | select(.name == $name) | .browser_download_url' \
+                    | head -1)"
+                  if [ -z "$url" ] || [ "$url" = "null" ]; then
+                    ready=no
+                  fi
+                done
+              done
+              if [ "$ready" = yes ]; then
+                break
+              fi
+            fi
+            sleep 60
+          done
+          if [ "$ready" != yes ]; then
+            echo "no darwin assets ($missing) on the GitHub release $tag within 45 minutes" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          for asset in $missing; do
+            url="$(printf '%s' "$json" | jq -r --arg name "$asset" \
+              '.assets[]? | select(.name == $name) | .browser_download_url' \
+              | head -1)"
+            sha="$(printf '%s' "$json" | jq -r --arg name "$asset.sha256" \
+              '.assets[]? | select(.name == $name) | .browser_download_url' \
+              | head -1)"
+            curl -fsSL "$url" -o "dist/$asset"
+            curl -fsSL "$sha" -o "dist/$asset.sha256"
+            (cd dist && sha256sum -c "$asset.sha256" >/dev/null)
+          done
+          if [ -f "dist/$desktop" ]; then
+            aws s3 cp "dist/$desktop" "s3://get/desktop/$version/" --endpoint-url "$endpoint"
+          fi
+          if [ -f "dist/$dmg" ]; then
+            aws s3 cp "dist/$dmg" "s3://get/desktop/$version/" --endpoint-url "$endpoint"
+          fi
+          if [ -f "dist/$broker" ]; then
+            aws s3 cp "dist/$broker" "s3://get/broker/$version/" --endpoint-url "$endpoint"
+          fi
+
   release-manifest:
     # For each channel, hashes the tarballs as served (not as built),
     # writes the version directory's checksums.txt, and rewrites the
     # channel manifest with the stable pointer repointed. Only reached
-    # when every build leg above succeeded: by then both version
-    # directories hold every platform the release ships from CI.
+    # when every build leg above succeeded, the darwin import included:
+    # by then both version directories hold every platform the release
+    # ships from CI.
     if: ${{ !contains(gitea.ref_name, '-') }}
-    needs: release-binaries
+    needs: [release-binaries, darwin-to-s3]
     runs-on: ubuntu-latest
     steps:
       - uses: https://gitea.com/actions/checkout@v4

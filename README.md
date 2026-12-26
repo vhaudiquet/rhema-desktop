@@ -104,23 +104,29 @@ Windows) and `LICENSE`; each broker tarball carries `rhema-broker` (or
 
 The Windows leg also builds `rhema-desktop-windows-amd64-setup.exe` with
 `scripts/package-windows-installer.sh` and uploads it beside the tarball.
-`scripts/package-macos-dmg.sh` builds `rhema-desktop-darwin-<arch>.dmg` from a
-built binary on a Mac, and `scripts/publish-binary.sh` and
-`scripts/publish-edge-binary.sh` upload it beside the tarball. The installer
-scripts wrap the same built `rhema-desktop` artifact the tarballs carry.
+On a version tag, `.github/workflows/darwin-arm64.yaml` builds
+`rhema-desktop-darwin-arm64.tar.gz`, `rhema-broker-darwin-arm64.tar.gz` and
+`rhema-desktop-darwin-arm64.dmg` on the GitHub mirror's arm64 macOS runner
+and attaches them to the GitHub release. The release workflow's
+`darwin-to-s3` job imports those assets into the matching version prefixes
+and includes the DMG in the desktop version checksums. Push the tag to the
+GitHub mirror as well as the Gitea origin so the build runs.
+`scripts/package-macos-dmg.sh` builds `rhema-desktop-darwin-<arch>.dmg` from
+a built binary on a Mac. The installer scripts wrap the same built
+`rhema-desktop` artifact the tarballs carry.
 
-The macOS artifacts (`darwin-arm64` and `darwin-amd64`) are built on a Mac and
+`darwin-amd64` and the edge macOS artifacts are still built on a Mac and
 published with:
 
 ```sh
 scripts/publish-binary.sh --version 0.1.0 --upload
 ```
 
-That adds `rhema-desktop-darwin-arm64.tar.gz` and
-`rhema-broker-darwin-arm64.tar.gz` (or the `darwin-amd64` pair) to their
-version prefixes and rewrites both manifests from every tarball each prefix
-holds, keeping the stable pointers. The manifest workflow republishes the
-manifests for a version already uploaded.
+That adds the host's `rhema-desktop-darwin-<arch>.tar.gz` and
+`rhema-broker-darwin-<arch>.tar.gz` (and the DMG on macOS) to their version
+prefixes and rewrites both manifests from every tarball each prefix holds,
+keeping the stable pointers. The manifest workflow republishes the manifests
+for a version already uploaded.
 
 ### Edge channel
 

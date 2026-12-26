@@ -1,0 +1,121 @@
+# darwin-arm64, the one release leg the in-cluster runner cannot build:
+# an Apple toolchain never runs on a Linux host, so the public GitHub
+# mirror builds it on hosted arm64 macOS runners and attaches the
+# tarballs and the desktop DMG to the GitHub release, where the Gitea
+# release flow's darwin-to-s3 job imports them into the get.rhema.rs
+# channels. The trigger is the tag reaching the mirror: releases push
+# both remotes, and a tag that never arrives fails darwin-to-s3's
+# timeout instead of shipping without a platform. Rc tags build
+# nothing, same as the Gitea side.
+name: darwin-arm64
+on:
+  push:
+    tags:
+      - "v*"
+  # A tag run reads this file from the tagged commit, so a fix that
+  # lands after the tag cannot be re-run from the tag. This entry
+  # builds a named tag with the default branch's workflow and attaches
+  # the assets to that tag's release.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  darwin-binaries:
+    # Gitea reads .github/workflows too. This job is GitHub-only: it
+    # publishes to the GitHub release, and the mirror is the side with
+    # the arm64 macOS image.
+    if: ${{ github.server_url == 'https://github.com' && !contains(inputs.tag || github.ref_name, '-') }}
+    # The latest macOS image is arm64. The assertion below fails the
+    # job if a label swing ever lands it on an x64 host, so the
+    # artifact names stay true.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - name: Assert an arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          declared="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          if [ "$declared" != "$version" ]; then
+            echo "Cargo.toml declares $declared, the tag is $TAG" >&2
+            exit 1
+          fi
+          for manifest in crates/*/Cargo.toml; do
+            if ! grep -q '^version\.workspace = true' "$manifest"; then
+              echo "$manifest does not inherit the workspace version" >&2
+              exit 1
+            fi
+          done
+          cargo build --locked --release -p rhema-desktop -p rhema-broker
+          desktop_label="$(target/release/rhema-desktop --version)"
+          if [ "$desktop_label" != "rhema-desktop $version" ]; then
+            echo "the built desktop reports '$desktop_label', not 'rhema-desktop $version'" >&2
+            exit 1
+          fi
+          broker_label="$(target/release/rhema-broker --version)"
+          case "$broker_label" in
+            "rhema-broker $version "*) ;;
+            *)
+              echo "the built broker reports '$broker_label', not 'rhema-broker $version ...'" >&2
+              exit 1
+              ;;
+          esac
+          mkdir -p dist/desktop dist/broker
+          cp target/release/rhema-desktop dist/desktop/
+          cp LICENSE dist/desktop/
+          tar -czf dist/rhema-desktop-darwin-arm64.tar.gz -C dist/desktop \
+            rhema-desktop LICENSE
+          cp target/release/rhema-broker dist/broker/
+          cp LICENSE dist/broker/
+          tar -czf dist/rhema-broker-darwin-arm64.tar.gz -C dist/broker \
+            rhema-broker LICENSE
+          bash scripts/package-macos-dmg.sh \
+            --binary dist/desktop/rhema-desktop \
+            --version "$version" \
+            --output dist/rhema-desktop-darwin-arm64.dmg
+          # The sidecar names the bare artifact, so the channel's
+          # verifier checks it from inside dist. BSD shasum's
+          # "hash  filename" line is the shape GNU sha256sum -c
+          # parses, and the Gitea verifier runs GNU.
+          for f in \
+            rhema-desktop-darwin-arm64.tar.gz \
+            rhema-broker-darwin-arm64.tar.gz \
+            rhema-desktop-darwin-arm64.dmg; do
+            (cd dist && shasum -a 256 "$f" > "$f.sha256")
+          done
+
+      - name: Attach to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          tag="$TAG"
+          # A re-run of the same tag meets its own release: creation
+          # failure is tolerated, --clobber replaces the assets.
+          gh release create "$tag" --title "$tag" \
+            --notes "Binaries and the DMG for $tag. The installer channel is get.rhema.rs; these assets are its mirror." \
+            || echo "the release already stands"
+          gh release upload "$tag" \
+            dist/rhema-desktop-darwin-arm64.tar.gz \
+            dist/rhema-desktop-darwin-arm64.tar.gz.sha256 \
+            dist/rhema-broker-darwin-arm64.tar.gz \
+            dist/rhema-broker-darwin-arm64.tar.gz.sha256 \
+            dist/rhema-desktop-darwin-arm64.dmg \
+            dist/rhema-desktop-darwin-arm64.dmg.sha256 \
+            --clobber

@@ -65,7 +65,15 @@ for channel in desktop broker; do
     curl -fsSL "$base/$prefix/$version/$artifact-$name.tar.gz" \
       -o "$dir/$artifact-$name.tar.gz"
   done
-  (cd "$dir" && for f in "$artifact"-*.tar.gz; do hash_file "$f"; done > checksums.txt)
+  # Installers wrap the same built desktop binary as the tarball. They
+  # stay out of the manifest's binaries table, which the shell
+  # installer parses, but the version checksums cover them as served.
+  extras=$(aws s3 ls "s3://$bucket/$prefix/$version/" --endpoint-url "$endpoint" |
+    awk '{print $4}' | grep -E "^$artifact-.*\.(dmg|exe)$" | sort || true)
+  for extra in $extras; do
+    curl -fsSL "$base/$prefix/$version/$extra" -o "$dir/$extra"
+  done
+  (cd "$dir" && for f in "$artifact"-*.tar.gz $extras; do hash_file "$f"; done > checksums.txt)
 
   stable="$version"
   if [ "$keep_stable" = yes ]; then

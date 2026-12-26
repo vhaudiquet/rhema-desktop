@@ -64,7 +64,15 @@ for channel in desktop broker; do
     curl -fsSL "$base/$prefix/$sha/$artifact-$name.tar.gz" \
       -o "$dir/$artifact-$name.tar.gz"
   done
-  (cd "$dir" && for f in "$artifact"-*.tar.gz; do hash_file "$f"; done > checksums.txt)
+  # Installers wrap the same built desktop binary as the tarball. They
+  # stay out of the manifest's binaries table, which the shell
+  # installer parses, but the edge prefix's checksums cover them.
+  extras=$(aws s3 ls "s3://$bucket/$prefix/$sha/" --endpoint-url "$endpoint" |
+    awk '{print $4}' | grep -E "^$artifact-.*\.(dmg|exe)$" | sort || true)
+  for extra in $extras; do
+    curl -fsSL "$base/$prefix/$sha/$extra" -o "$dir/$extra"
+  done
+  (cd "$dir" && for f in "$artifact"-*.tar.gz $extras; do hash_file "$f"; done > checksums.txt)
 
   # One artifact per line, on the same line as its name: the installer
   # parses the manifest with line-wise sed, so reformatting this through
