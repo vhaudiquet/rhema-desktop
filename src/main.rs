@@ -3,6 +3,7 @@
 //! fonts, and the `root()` composition, and joins the worker on exit.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use rhema_acp_client::{agent, config, files};
 use rhema_desktop_panels::{App, WindowEnv};
@@ -114,7 +115,7 @@ fn main() {
         test_prompt,
     );
 
-    let mut spec = AppSpec::without_init("Rhema", (1180.0, 760.0), view);
+    let mut spec = AppSpec::without_init("Rhema Desktop", (1180.0, 760.0), view);
     spec.min_size = Some((760.0, 520.0));
     spec.fonts = EMBEDDED;
     spec.families = ("Inter", "JetBrains Mono");
