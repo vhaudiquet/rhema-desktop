@@ -10,10 +10,12 @@
 # The channel is keyed by the 12-character commit id the edge manifest
 # currently names (the newest green main build, published by CI). The
 # build comes from that commit in a temporary worktree, so the caller's
-# checkout stays as it was. With --upload it adds the desktop tarball
-# under desktop/edge/<sha>/ and the broker tarball under
-# broker/edge/<sha>/, then rewrites both edge manifests from every
-# platform their prefixes hold.
+# checkout stays as it was. On macOS the desktop also gets a DMG with
+# Rhema Desktop.app, and on Windows a setup executable when makensis is
+# present. With --upload it adds the desktop artifacts under
+# desktop/edge/<sha>/ and the broker tarball under broker/edge/<sha>/,
+# then rewrites both edge manifests from every platform their prefixes
+# hold.
 #
 # Run it after the main CI run has published the Linux and Windows legs
 # for that commit. The credentials are the pair the release workflow
@@ -119,6 +121,7 @@ exe=
 case $name in windows-*) exe=.exe ;; esac
 desktop_bundle="rhema-desktop-$name"
 broker_bundle="rhema-broker-$name"
+version="$(awk -F'"' '/^version =/{print $2; exit}' "$src/Cargo.toml")"
 
 # Share the checkout's target dir: dependencies, the expensive half of a
 # release build, are reused across the worktree.
@@ -143,6 +146,30 @@ tar -czf "$broker_pkg/$broker_bundle.tar.gz" -C "$broker_pkg" "rhema-broker$exe"
 say "packaged $desktop_pkg/$desktop_bundle.tar.gz"
 say "packaged $broker_pkg/$broker_bundle.tar.gz"
 
+# The app bundle and setup executable wrap the same built binary as
+# the tarball: a DMG on macOS, an NSIS setup executable on Windows.
+extra=
+case "$name" in
+  darwin-*)
+    bash "$script_repo/scripts/package-macos-dmg.sh" \
+      --binary "$target_dir/release/rhema-desktop" \
+      --version "$version" \
+      --output "$desktop_pkg/rhema-desktop-$name.dmg"
+    extra="$desktop_pkg/rhema-desktop-$name.dmg"
+    ;;
+  windows-*)
+    if command -v makensis >/dev/null 2>&1; then
+      bash "$script_repo/scripts/package-windows-installer.sh" \
+        --binary "$target_dir/release/rhema-desktop$exe" \
+        --version "$version" \
+        --output "$desktop_pkg/rhema-desktop-$name-setup.exe"
+      extra="$desktop_pkg/rhema-desktop-$name-setup.exe"
+    else
+      say "warning: makensis not found; skipped the Windows setup executable"
+    fi
+    ;;
+esac
+
 if [ "$upload" != yes ]; then
   say ""
   say "not uploaded; rerun with --upload once the credentials are exported"
@@ -164,6 +191,9 @@ if [ "$current" != "$sha" ]; then
 fi
 
 aws s3 cp "$desktop_pkg/$desktop_bundle.tar.gz" "s3://$BUCKET/desktop/edge/$sha/" --endpoint-url "$ENDPOINT"
+if [ -n "$extra" ]; then
+  aws s3 cp "$extra" "s3://$BUCKET/desktop/edge/$sha/" --endpoint-url "$ENDPOINT"
+fi
 aws s3 cp "$broker_pkg/$broker_bundle.tar.gz" "s3://$BUCKET/broker/edge/$sha/" --endpoint-url "$ENDPOINT"
 
 # Hash every platform each edge prefix holds, as served, and flip the

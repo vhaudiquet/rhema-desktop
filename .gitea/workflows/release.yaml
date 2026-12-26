@@ -2,8 +2,9 @@
 # under the desktop/ prefix of the get.rhema.rs bucket (s3.rhema.rs,
 # bucket get) and the remote broker's artifacts under the broker/
 # prefix, away from the rhema code channel at the bucket root. Each leg
-# uploads both tarballs under its channel's <version>/ directory, then
-# release-manifest hashes what each prefix holds, as served, and
+# uploads both tarballs under its channel's <version>/ directory; the
+# Windows leg also uploads the app's setup executable beside its desktop
+# tarball, then release-manifest hashes what each prefix holds, as served, and
 # repoints desktop/manifest.json and broker/manifest.json: the shapes
 # the installers at https://get.rhema.rs/desktop.sh and /broker.sh
 # resolve. Release candidates (a v* tag with a prerelease suffix,
@@ -52,7 +53,7 @@ jobs:
             cc: aarch64-linux-gnu-gcc
           - name: windows-amd64
             target: x86_64-pc-windows-gnu
-            packages: gcc-mingw-w64-x86-64
+            packages: gcc-mingw-w64-x86-64 nsis
             cc: x86_64-w64-mingw32-gcc
     steps:
       - uses: https://gitea.com/actions/checkout@v4
@@ -150,6 +151,11 @@ jobs:
           cp LICENSE dist/broker/
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
             "rhema-broker$exe" LICENSE
+          if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
+            bash scripts/package-windows-installer.sh \
+              --binary "dist/desktop/rhema-desktop.exe" \
+              --output "dist/rhema-desktop-$NAME-setup.exe"
+          fi
 
       - name: Upload the tarballs
         env:
@@ -164,6 +170,10 @@ jobs:
             "s3://get/desktop/$version/" --endpoint-url "$endpoint"
           aws s3 cp "dist/rhema-broker-${{ matrix.name }}.tar.gz" \
             "s3://get/broker/$version/" --endpoint-url "$endpoint"
+          if [ -f "dist/rhema-desktop-${{ matrix.name }}-setup.exe" ]; then
+            aws s3 cp "dist/rhema-desktop-${{ matrix.name }}-setup.exe" \
+              "s3://get/desktop/$version/" --endpoint-url "$endpoint"
+          fi
 
   release-manifest:
     # For each channel, hashes the tarballs as served (not as built),

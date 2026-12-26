@@ -49,6 +49,8 @@ jobs:
           bash -n .gitea/scripts/publish-edge-manifest.sh
           sh -n scripts/publish-binary.sh
           sh -n scripts/publish-edge-binary.sh
+          bash -n scripts/package-macos-dmg.sh
+          bash -n scripts/package-windows-installer.sh
 
       - name: Build the standalone broker without GUI crates
         run: |
@@ -60,8 +62,9 @@ jobs:
 
   # The edge channel: a main push that passed every check above ships
   # the desktop and broker release binaries under desktop/edge/<sha>/
-  # and broker/edge/<sha>/, then repoints the edge manifests at that
-  # commit. Release publishing (exact versions, the stable pointers)
+  # and broker/edge/<sha>/, with the Windows desktop setup executable,
+  # then repoints the edge manifests at that commit. Release publishing
+  # (exact versions, the stable pointers)
   # lives in release.yaml, like the rhema repo's split. The Linux
   # runner cannot build macOS; a Mac runs scripts/publish-edge-binary.sh
   # to add its platform to the same prefix.
@@ -84,7 +87,7 @@ jobs:
             cc: aarch64-linux-gnu-gcc
           - name: windows-amd64
             target: x86_64-pc-windows-gnu
-            packages: gcc-mingw-w64-x86-64
+            packages: gcc-mingw-w64-x86-64 nsis
             cc: x86_64-w64-mingw32-gcc
     steps:
       - uses: https://gitea.com/actions/checkout@v4
@@ -144,6 +147,11 @@ jobs:
           cp LICENSE dist/broker/
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
             "rhema-broker$exe" LICENSE
+          if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
+            bash scripts/package-windows-installer.sh \
+              --binary "dist/desktop/rhema-desktop.exe" \
+              --output "dist/rhema-desktop-$NAME-setup.exe"
+          fi
 
       - name: Upload the tarballs
         env:
@@ -158,6 +166,10 @@ jobs:
             "s3://get/desktop/edge/$sha/" --endpoint-url "$endpoint"
           aws s3 cp "dist/rhema-broker-${{ matrix.name }}.tar.gz" \
             "s3://get/broker/edge/$sha/" --endpoint-url "$endpoint"
+          if [ -f "dist/rhema-desktop-${{ matrix.name }}-setup.exe" ]; then
+            aws s3 cp "dist/rhema-desktop-${{ matrix.name }}-setup.exe" \
+              "s3://get/desktop/edge/$sha/" --endpoint-url "$endpoint"
+          fi
 
   edge-manifest:
     if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}

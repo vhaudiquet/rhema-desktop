@@ -60,6 +60,11 @@ directory to the user PATH. Both installers also install `rhema` through the
 code channel when it is missing, since the desktop runs `rhema acp`. Run
 `rhema-desktop` inside a project directory.
 
+Release artifacts also include a macOS DMG (`Rhema Desktop.app` with an
+Applications shortcut) and a Windows setup executable. The setup installs per
+user into `%LOCALAPPDATA%\Programs\rhema`, adds a Start Menu entry and an
+uninstaller, and installs `rhema` from the code channel when it is missing.
+
 The broker is a separate artifact for the machine it runs on: a macOS arm64
 desktop connecting to a linux amd64 host needs the linux amd64 broker there,
 not a copy built beside the desktop. When the remote host has no broker (or
@@ -96,6 +101,13 @@ pointer. Tags with a prerelease suffix publish nothing.
 Each desktop tarball carries `rhema-desktop` (or `rhema-desktop.exe` on
 Windows) and `LICENSE`; each broker tarball carries `rhema-broker` (or
 `rhema-broker.exe`) and `LICENSE`.
+
+The Windows leg also builds `rhema-desktop-windows-amd64-setup.exe` with
+`scripts/package-windows-installer.sh` and uploads it beside the tarball.
+`scripts/package-macos-dmg.sh` builds `rhema-desktop-darwin-<arch>.dmg` from a
+built binary on a Mac, and `scripts/publish-binary.sh` and
+`scripts/publish-edge-binary.sh` upload it beside the tarball. The installer
+scripts wrap the same built `rhema-desktop` artifact the tarballs carry.
 
 The macOS artifacts (`darwin-arm64` and `darwin-amd64`) are built on a Mac and
 published with:

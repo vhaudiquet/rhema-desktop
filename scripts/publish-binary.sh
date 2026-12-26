@@ -46,10 +46,12 @@ Builds with the host toolchain (native: no cross flags) from a
 temporary worktree at the version's tag, leaving the caller's checkout
 as it was. Packages rhema-desktop-<platform>.tar.gz with rhema-desktop
 and LICENSE, and rhema-broker-<platform>.tar.gz with rhema-broker and
-LICENSE. With --upload adds the desktop tarball under desktop/<version>/,
-the broker tarball under broker/<version>/, and rewrites both channel
-manifests from every tarball each prefix holds, keeping each channel's
-stable pointer where it was.
+LICENSE. On macOS also builds rhema-desktop-<platform>.dmg; on Windows,
+when makensis is installed, rhema-desktop-<platform>-setup.exe. With
+--upload adds the desktop artifacts under desktop/<version>/, the broker
+tarball under broker/<version>/, and rewrites both channel manifests from
+every tarball each prefix holds, keeping each channel's stable pointer
+where it was.
 USAGE
 }
 
@@ -172,6 +174,30 @@ tar -czf "$broker_pkg/$broker_bundle.tar.gz" -C "$broker_pkg" "rhema-broker$exe"
 say "packaged $desktop_pkg/$desktop_bundle.tar.gz"
 say "packaged $broker_pkg/$broker_bundle.tar.gz"
 
+# The app bundle and setup executable wrap the same built binary as
+# the tarball: a DMG on macOS, an NSIS setup executable on Windows.
+extra=
+case "$name" in
+  darwin-*)
+    bash "$script_repo/scripts/package-macos-dmg.sh" \
+      --binary "$target_dir/release/rhema-desktop" \
+      --version "$version" \
+      --output "$desktop_pkg/rhema-desktop-$name.dmg"
+    extra="$desktop_pkg/rhema-desktop-$name.dmg"
+    ;;
+  windows-*)
+    if command -v makensis >/dev/null 2>&1; then
+      bash "$script_repo/scripts/package-windows-installer.sh" \
+        --binary "$target_dir/release/rhema-desktop$exe" \
+        --version "$version" \
+        --output "$desktop_pkg/rhema-desktop-$name-setup.exe"
+      extra="$desktop_pkg/rhema-desktop-$name-setup.exe"
+    else
+      say "warning: makensis not found; skipped the Windows setup executable"
+    fi
+    ;;
+esac
+
 if [ "$upload" != yes ]; then
   say ""
   say "not uploaded; rerun with --upload once the credentials are exported"
@@ -183,6 +209,9 @@ command -v aws >/dev/null 2>&1 || die "the aws CLI is required to upload (brew i
 [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || die "AWS_SECRET_ACCESS_KEY is not set"
 
 aws s3 cp "$desktop_pkg/$desktop_bundle.tar.gz" "s3://$BUCKET/desktop/$version/" --endpoint-url "$ENDPOINT"
+if [ -n "$extra" ]; then
+  aws s3 cp "$extra" "s3://$BUCKET/desktop/$version/" --endpoint-url "$ENDPOINT"
+fi
 aws s3 cp "$broker_pkg/$broker_bundle.tar.gz" "s3://$BUCKET/broker/$version/" --endpoint-url "$ENDPOINT"
 
 # The manifest script hashes every platform each channel's version

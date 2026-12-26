@@ -2,3 +2,4 @@ target
 Cargo.lock.orig
 *.log
 .rhema
+dist
