@@ -109,3 +109,36 @@ That adds `rhema-desktop-darwin-arm64.tar.gz` and
 version prefixes and rewrites both manifests from every tarball each prefix
 holds, keeping the stable pointers. The manifest workflow republishes the
 manifests for a version already uploaded.
+
+### Edge channel
+
+Every push to `main` that passes CI also publishes the edge channel:
+linux-amd64, linux-arm64, and windows-amd64 desktop and broker
+artifacts under `desktop/edge/<commit>/` and `broker/edge/<commit>/`,
+and repoints `desktop/edge/manifest.json` and `broker/edge/manifest.json`
+at the 12-character commit id. Install the edge build with:
+
+```sh
+curl -fsSL https://get.rhema.rs/desktop.sh | sh -s -- --edge
+curl -fsSL https://get.rhema.rs/broker.sh | sh -s -- --edge
+```
+
+On Windows:
+
+```powershell
+& ([scriptblock]::Create((irm https://get.rhema.rs/desktop.ps1))) -Edge
+& ([scriptblock]::Create((irm https://get.rhema.rs/broker.ps1))) -Edge
+```
+
+The macOS edge artifacts are built on a Mac from the commit the edge
+manifest currently names and added to the same prefix:
+
+```sh
+scripts/publish-edge-binary.sh --upload
+```
+
+That packages the desktop and broker tarballs for the host platform,
+uploads them under `desktop/edge/<commit>/` and `broker/edge/<commit>/`,
+and rewrites both edge manifests from every platform each prefix holds.
+It refuses to repoint the manifest if `main` moved while it was
+building, so rerun it if that happens.

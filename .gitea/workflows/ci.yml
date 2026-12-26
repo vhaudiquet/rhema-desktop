@@ -20,10 +20,8 @@ jobs:
     steps:
       - uses: https://gitea.com/actions/checkout@v4
 
+      # Installs the toolchain pinned in rust-toolchain.toml.
       - uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          toolchain: 1.98.1
-          components: rustfmt, clippy
 
       # Rune loads XKB and Wayland at runtime. Lavapipe gives headless
       # GPU tests a Vulkan driver without requiring a display server.
@@ -48,7 +46,9 @@ jobs:
       - name: Syntax-check the release scripts
         run: |
           bash -n .gitea/scripts/publish-manifest.sh
+          bash -n .gitea/scripts/publish-edge-manifest.sh
           sh -n scripts/publish-binary.sh
+          sh -n scripts/publish-edge-binary.sh
 
       - name: Build the standalone broker without GUI crates
         run: |
@@ -57,3 +57,134 @@ jobs:
             echo "the broker dependency tree contains a GUI crate" >&2
             exit 1
           fi
+
+  # The edge channel: a main push that passed every check above ships
+  # the desktop and broker release binaries under desktop/edge/<sha>/
+  # and broker/edge/<sha>/, then repoints the edge manifests at that
+  # commit. Release publishing (exact versions, the stable pointers)
+  # lives in release.yaml, like the rhema repo's split. The Linux
+  # runner cannot build macOS; a Mac runs scripts/publish-edge-binary.sh
+  # to add its platform to the same prefix.
+  edge-binaries:
+    if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: linux-amd64
+            target: x86_64-unknown-linux-gnu
+            packages: ""
+            cc: ""
+          - name: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            packages: gcc-aarch64-linux-gnu
+            cc: aarch64-linux-gnu-gcc
+          - name: windows-amd64
+            target: x86_64-pc-windows-gnu
+            packages: gcc-mingw-w64-x86-64
+            cc: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: https://gitea.com/actions/checkout@v4
+
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Install build dependencies
+        if: matrix.packages != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.packages }}
+
+      - name: Add the target
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Install the AWS CLI
+        # Ubuntu 24.04 dropped the awscli package; the official v2
+        # bundle is the source of truth. Skipped where the runner
+        # image already ships aws.
+        run: |
+          if command -v aws >/dev/null; then
+            echo "aws already present"
+          else
+            sudo apt-get update
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            sudo /tmp/aws/install
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws --version
+
+      - name: Build
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_BIN: ${{ matrix.cc }}
+          NAME: ${{ matrix.name }}
+        run: |
+          # The cc crate reads CC_<triple>, and cargo the linker
+          # through CARGO_TARGET_<TRIPLE>_LINKER; aws-lc-sys (through
+          # rustls and jsonwebtoken) is the one C dependency.
+          if [ -n "$CC_BIN" ]; then
+            triple="${TARGET//-/_}"
+            export "CC_${triple}=$CC_BIN"
+            export "AR_${triple}=${CC_BIN%gcc}ar"
+            export "CARGO_TARGET_$(echo "$triple" | tr '[:lower:]' '[:upper:]')_LINKER=$CC_BIN"
+          fi
+          cargo build --locked --release --target "$TARGET" \
+            -p rhema-desktop -p rhema-broker
+          exe=
+          case "$TARGET" in *windows*) exe=.exe ;; esac
+          mkdir -p dist/desktop dist/broker
+          cp "target/$TARGET/release/rhema-desktop$exe" dist/desktop/
+          cp LICENSE dist/desktop/
+          tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
+            "rhema-desktop$exe" LICENSE
+          cp "target/$TARGET/release/rhema-broker$exe" dist/broker/
+          cp LICENSE dist/broker/
+          tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
+            "rhema-broker$exe" LICENSE
+
+      - name: Upload the tarballs
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RHEMA_DIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RHEMA_DIST_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          sha="$(echo "$GITHUB_SHA" | cut -c1-12)"
+          endpoint="https://s3.rhema.rs"
+          aws s3 cp "dist/rhema-desktop-${{ matrix.name }}.tar.gz" \
+            "s3://get/desktop/edge/$sha/" --endpoint-url "$endpoint"
+          aws s3 cp "dist/rhema-broker-${{ matrix.name }}.tar.gz" \
+            "s3://get/broker/edge/$sha/" --endpoint-url "$endpoint"
+
+  edge-manifest:
+    if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}
+    needs: edge-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://gitea.com/actions/checkout@v4
+
+      - name: Install the AWS CLI
+        run: |
+          if command -v aws >/dev/null; then
+            echo "aws already present"
+          else
+            sudo apt-get update
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscliv2.zip
+            unzip -q /tmp/awscliv2.zip -d /tmp
+            sudo /tmp/aws/install
+            rm -rf /tmp/aws /tmp/awscliv2.zip
+          fi
+          aws --version
+
+      - name: Publish the edge manifests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RHEMA_DIST_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RHEMA_DIST_SECRET_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          bash .gitea/scripts/publish-edge-manifest.sh \
+            "$(echo "$GITHUB_SHA" | cut -c1-12)"

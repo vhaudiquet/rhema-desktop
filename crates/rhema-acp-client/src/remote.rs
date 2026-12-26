@@ -58,7 +58,7 @@ use clock::*;
 use connection::spawn_writer;
 #[cfg(test)]
 use environment::default_environment_icon;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use folders::list_folders_using;
 use forward::*;
 use launcher::{broker_installer_script, install_script, launcher_script};
