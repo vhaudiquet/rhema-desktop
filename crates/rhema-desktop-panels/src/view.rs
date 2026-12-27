@@ -51,19 +51,10 @@ pub fn view(s: &App, env: &WindowEnv) -> (El, Vec<El>) {
     // buttons at the trailing edge, so the bar clears both. Nothing sits
     // over the bar on Linux. The title bar floats over both columns so
     // the sidebar surface reaches the window top.
-    let mut titlebar_overlays = Vec::new();
-    let titlebar = chrome_titlebar(
-        s,
-        &t,
-        &k,
-        env.inset_leading,
-        env.inset_trailing,
-        &mut titlebar_overlays,
-    )
-    .absolute(0.0, env.inset_top)
-    .w_full();
+    let titlebar = chrome_titlebar(s, &t, env.inset_leading, env.inset_trailing)
+        .absolute(0.0, env.inset_top)
+        .w_full();
     overlays.push(titlebar);
-    overlays.extend(titlebar_overlays);
     let main_column = col()
         .key("main-column")
         .grow(1.0)
@@ -153,14 +144,11 @@ pub fn status_bar_panel(s: &App) -> El {
     status_bar(s, &t)
 }
 
-/// The titlebar panel positioned by the host's platform insets, plus
-/// the menus it contributes as overlays.
+/// The titlebar panel positioned by the host's platform insets.
 pub fn titlebar_panel(s: &App, leading: f32, trailing: f32) -> (El, Vec<El>) {
     let t = theme_of(s);
-    let k = palette::kit(t);
-    let mut overlays = Vec::new();
-    let el = chrome_titlebar(s, &t, &k, leading, trailing, &mut overlays);
-    (el, overlays)
+    let el = chrome_titlebar(s, &t, leading, trailing);
+    (el, Vec::new())
 }
 
 /// One decoded copy of the rhema mark, shared by every frame.

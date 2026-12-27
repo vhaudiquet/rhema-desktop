@@ -501,10 +501,6 @@ pub fn scenes() -> &'static [PanelScene] {
             session_workspaces_scene(s);
             s.workspace_picker.open = true;
         }),
-        ("new-session-menu", |s: &mut App| {
-            session_workspaces_scene(s);
-            s.new_session_menu = true;
-        }),
         ("remote-project", |s: &mut App| {
             remote_settings_scene(s);
             let mut path = rune::TextEdit::default();

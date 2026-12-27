@@ -52,7 +52,6 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.workspace_picker.open = false;
                 s.environment_picker = false;
                 s.session_menu = None;
-                s.new_session_menu = false;
             }
             true
         }

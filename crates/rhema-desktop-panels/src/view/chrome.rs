@@ -7,10 +7,8 @@ use super::*;
 pub(crate) fn chrome_titlebar(
     s: &App,
     t: &Theme,
-    k: &rune_kit::Kit,
     leading_controls: f32,
     trailing_controls: f32,
-    layer: &mut Vec<El>,
 ) -> El {
     let (prefix, parents, folder) = footer_folder(&s.cfg.workspace, s.workspace_home.as_deref());
     let folder = folder_label(&prefix, &parents, &folder);
@@ -93,7 +91,7 @@ pub(crate) fn chrome_titlebar(
             .w(SIDEBAR_W)
             .child(sidebar_active_button(s, t))
             .child(spacer())
-            .child(new_session_button(s, t, k, layer));
+            .child(new_session_button(s, t));
     }
 
     let mut bar = row()
@@ -154,39 +152,16 @@ pub(crate) fn title_button(
         .child(icon(glyph, 16.0).color(t.text2))
 }
 
-/// The sidebar + button and its menu: start here, or pick another folder.
-pub(crate) fn new_session_button(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
-    let trigger = title_button(
+/// The sidebar + button: start a new conversation in the current project.
+pub(crate) fn new_session_button(s: &App, t: &Theme) -> El {
+    title_button(
         s,
         "tb-new",
         "New conversation (Ctrl+N)",
         &icons::PLUS,
         t,
-        |s: &mut App| s.new_session_menu = !s.new_session_menu,
-    );
-    rune_kit::Menu::new("new-session-menu")
-        .label("New conversation")
-        .trigger(trigger)
-        .open(s.new_session_menu)
-        .min_width(212.0)
-        .on_close(|s: &mut App| s.new_session_menu = false)
-        .item(
-            rune_kit::MenuItem::new("In current project")
-                .key("new-session-current")
-                .on_select(|s: &mut App| {
-                    s.new_session_menu = false;
-                    crate::open_new_session(s, None);
-                }),
-        )
-        .item(
-            rune_kit::MenuItem::new("Open a new project")
-                .key("new-session-project")
-                .on_select_tx(|s: &mut App, tx: &mut Tx| {
-                    s.new_session_menu = false;
-                    crate::open_new_project(s, tx);
-                }),
-        )
-        .build(k, layer)
+        |s: &mut App| crate::open_new_session(s, None),
+    )
 }
 
 pub(crate) fn sidebar_active_button(s: &App, t: &Theme) -> El {

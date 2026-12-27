@@ -327,7 +327,6 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
             s.sidebar_open = !s.sidebar_open;
             if !s.sidebar_open {
                 s.session_menu = None;
-                s.new_session_menu = false;
             }
             s.prefs.sidebar_open = Some(s.sidebar_open);
             crate::save_ui_prefs(s);

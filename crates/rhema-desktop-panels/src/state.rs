@@ -855,8 +855,6 @@ pub struct App {
     /// Whether the status bar's thinking-effort dropdown is open.
     pub effort_picker: bool,
     pub workspace_picker: WorkspacePicker,
-    /// Whether the title bar's new-conversation menu is open.
-    pub new_session_menu: bool,
     /// Whether the title bar's environment dropdown is open.
     pub environment_picker: bool,
     pub palette: CommandPalette,
