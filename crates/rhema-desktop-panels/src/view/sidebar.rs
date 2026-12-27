@@ -297,6 +297,14 @@ pub(crate) fn workspace_options(
     }
     options
 }
+
+/// Eight folder suggestion rows show at once; the list scrolls past that.
+const REMOTE_FOLDER_VISIBLE_ROWS: usize = 8;
+const REMOTE_FOLDER_ROW_H: f32 = 30.0;
+const REMOTE_FOLDER_ROW_GAP: f32 = 2.0;
+const REMOTE_FOLDER_LIST_H: f32 = REMOTE_FOLDER_VISIBLE_ROWS as f32 * REMOTE_FOLDER_ROW_H
+    + (REMOTE_FOLDER_VISIBLE_ROWS - 1) as f32 * REMOTE_FOLDER_ROW_GAP;
+
 /// The dialog for opening a project on the active SSH environment. Remote
 /// folders cannot go through the local native picker, so the path is typed.
 pub(crate) fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {
@@ -330,11 +338,12 @@ pub(crate) fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer
                 .expect("the remote project dialog is open")
                 .path
         })
-        .on_change(|s: &mut App, _tx: &mut Tx| {
+        .on_change(|s: &mut App, tx: &mut Tx| {
             if let Some(dialog) = s.remote_project.as_mut() {
                 dialog.active = None;
                 dialog.error = None;
             }
+            tx.scroll_to_instant("remote-project-suggestion-list", 0.0, 0.0);
         })
         .on_submit(|s: &mut App, _: &mut Tx| crate::open_remote_project(s))
         .build(k)
@@ -344,6 +353,8 @@ pub(crate) fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer
     let mut path_block = col()
         .key("remote-project-path-block")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .gap(space::S2)
         .child(field);
     if let Some(error) = &dialog.error {
@@ -356,12 +367,14 @@ pub(crate) fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer
                 .w_full(),
         );
     }
-    if let Some(suggestions) = folder_suggestions_box(&assist, active, t) {
+    if let Some(suggestions) = folder_suggestions_box(&assist, active, t, k) {
         path_block = path_block.child(suggestions);
     }
     let mut form = col()
         .key("remote-project-form")
         .w_full()
+        .shrink()
+        .min_h(0.0)
         .padding(space::S3)
         .gap(space::S3)
         .child(path_block);
@@ -402,15 +415,25 @@ pub(crate) fn remote_project_dialog(s: &App, t: &Theme, k: &rune_kit::Kit, layer
         .build(k, layer);
 }
 
-/// The folder suggestion list under the remote path field.
+/// The folder suggestion list under the remote path field. The rows sit in a
+/// bounded scroll view so every matching folder stays reachable.
 pub(crate) fn folder_suggestions_box(
     assist: &crate::RemoteProjectAssist,
     active: Option<usize>,
     t: &Theme,
+    k: &rune_kit::Kit,
 ) -> Option<El> {
-    let mut body = Vec::new();
+    let mut hints = None;
+    let mut list = col()
+        .key("remote-project-suggestion-list")
+        .role("listbox")
+        .w_full()
+        .max_h(REMOTE_FOLDER_LIST_H)
+        .shrink()
+        .min_h(0.0)
+        .gap(REMOTE_FOLDER_ROW_GAP);
     if assist.loading {
-        body.push(
+        list = list.child(
             text("Looking for folders…")
                 .key("remote-folder-loading")
                 .w_full()
@@ -420,7 +443,7 @@ pub(crate) fn folder_suggestions_box(
                 .color(t.text3),
         );
     } else if let Some(error) = &assist.error {
-        body.push(
+        list = list.child(
             text(format!("Folder suggestions unavailable: {error}"))
                 .key("remote-folder-error")
                 .w_full()
@@ -431,7 +454,7 @@ pub(crate) fn folder_suggestions_box(
                 .wrap(),
         );
     } else if assist.unmatched {
-        body.push(
+        list = list.child(
             text("No matching folders.")
                 .key("remote-folder-unmatched")
                 .w_full()
@@ -450,7 +473,7 @@ pub(crate) fn folder_suggestions_box(
                 .label(suggestion.completion.clone())
                 .a11y_selected(selected)
                 .w_full()
-                .h(30.0)
+                .h(REMOTE_FOLDER_ROW_H)
                 .px(space::S2)
                 .gap(space::S2)
                 .center_y()
@@ -474,6 +497,7 @@ pub(crate) fn folder_suggestions_box(
                 })
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     crate::complete_remote_project(s, &completion);
+                    tx.scroll_to_instant("remote-project-suggestion-list", 0.0, 0.0);
                     tx.focus("remote-project-path", false);
                 })
                 .child(icon(&icons::FOLDER, 14.0).color(t.text3))
@@ -485,9 +509,9 @@ pub(crate) fn folder_suggestions_box(
                         .grow(1.0)
                         .min_w(0.0),
                 );
-            body.push(row);
+            list = list.child(row);
         }
-        body.push(
+        hints = Some(
             row()
                 .key("remote-folder-hints")
                 .w_full()
@@ -501,22 +525,28 @@ pub(crate) fn folder_suggestions_box(
                 .child(text("Tab complete").font(type_::SECTION).color(t.text3))
                 .child(text("Enter open").font(type_::SECTION).color(t.text3)),
         );
-    }
-    if body.is_empty() {
+    } else {
         return None;
     }
-    Some(
-        col()
-            .key("remote-project-suggestions")
-            .role("listbox")
-            .w_full()
-            .fill(t.elevated)
-            .border(1.0, t.border)
-            .radius(radius::SM)
-            .padding(space::S1)
-            .gap(2.0)
-            .children(body),
-    )
+    // The scroll bar wraps the viewport as built, so attach it after the rows.
+    let list = list
+        .scroll(ScrollSpec::default())
+        .scroll_bar_styled(rune_kit::ScrollBarStyle::from_kit(k).always_visible());
+    let mut surface = col()
+        .key("remote-project-suggestions")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .fill(t.elevated)
+        .border(1.0, t.border)
+        .radius(radius::SM)
+        .padding(space::S1)
+        .gap(REMOTE_FOLDER_ROW_GAP)
+        .child(list);
+    if let Some(hints) = hints {
+        surface = surface.child(hints);
+    }
+    Some(surface)
 }
 
 pub(crate) fn workspace_popover(s: &App, t: &Theme, k: &rune_kit::Kit, layer: &mut Vec<El>) {

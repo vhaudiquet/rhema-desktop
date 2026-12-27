@@ -659,6 +659,16 @@ mod tests {
     }
 
     #[test]
+    fn remote_folder_suggestions_keep_every_match() {
+        let home = std::path::Path::new("/home/dev");
+        let names: Vec<String> = (0..12).map(|index| format!("project-{index:02}")).collect();
+        let query = remote_folder_query("~/", Some(home)).unwrap();
+        let suggestions = filter_remote_suggestions(&names, &query);
+        assert_eq!(suggestions.len(), names.len());
+        assert_eq!(suggestions[11].name, "project-11");
+    }
+
+    #[test]
     fn remote_project_paths_expand_the_remote_home() {
         let home = std::path::Path::new("/home/dev");
         assert_eq!(

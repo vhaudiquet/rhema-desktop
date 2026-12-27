@@ -99,9 +99,6 @@ pub(crate) fn remote_folders_cache_key(environment: &str, directory: &str) -> St
     format!("{environment}\0{directory}")
 }
 
-/// At most this many folder suggestions show under the path field.
-pub(crate) const REMOTE_FOLDER_SUGGESTIONS: usize = 8;
-
 /// One folder suggestion and the path text it completes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteSuggestion {
@@ -127,7 +124,6 @@ pub(crate) fn filter_remote_suggestions(
         .iter()
         .filter(|name| show_hidden || !name.starts_with('.'))
         .filter(|name| name.starts_with(&query.prefix))
-        .take(REMOTE_FOLDER_SUGGESTIONS)
         .map(|name| RemoteSuggestion {
             name: name.clone(),
             completion: format!("{}{name}/", query.raw_parent),
@@ -197,6 +193,7 @@ pub(crate) fn remote_project_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> boo
             if let Some(dialog) = s.remote_project.as_mut() {
                 dialog.active = Some(next);
             }
+            tx.scroll_into_view(format!("remote-project-suggestion-{next}"));
             true
         }
         Key::Down => {
@@ -207,6 +204,7 @@ pub(crate) fn remote_project_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> boo
             if let Some(dialog) = s.remote_project.as_mut() {
                 dialog.active = Some(next);
             }
+            tx.scroll_into_view(format!("remote-project-suggestion-{next}"));
             true
         }
         Key::Tab => {
@@ -218,6 +216,7 @@ pub(crate) fn remote_project_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> boo
                 .min(count - 1);
             let completion = assist.suggestions[index].completion.clone();
             complete_remote_project(s, &completion);
+            tx.scroll_to_instant("remote-project-suggestion-list", 0.0, 0.0);
             tx.focus("remote-project-path", false);
             true
         }
