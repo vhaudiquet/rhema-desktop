@@ -387,7 +387,7 @@ pub fn profile_can_serve(
     match kind.as_str() {
         // Local servers need no key; their URL is the instance's, the
         // environment's, or the default.
-        "llama-cpp" | "strata" => Some(kind),
+        "llama-cpp" | "strata" | "qengine" => Some(kind),
         _ => {
             profile.api_key(&kind, secrets)?;
             Some(kind)
@@ -837,6 +837,18 @@ mod prefs_tests {
             ..Profile::default()
         };
         assert_eq!(profile_can_serve(&profile, None).as_deref(), Some("strata"));
+    }
+
+    #[test]
+    fn qengine_can_serve_without_a_key() {
+        let profile = Profile {
+            provider: Some("qengine".to_owned()),
+            ..Profile::default()
+        };
+        assert_eq!(
+            profile_can_serve(&profile, None).as_deref(),
+            Some("qengine")
+        );
     }
 
     #[test]

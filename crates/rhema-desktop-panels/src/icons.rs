@@ -96,6 +96,7 @@ provider!(DEEPSEEK, "deepseek");
 provider!(SUBQ, "subq");
 provider!(LLAMA, "llama");
 provider!(STRATA, "strata");
+provider!(QENGINE, "qengine");
 provider!(FIREWORKS, "fireworks");
 
 /// Looks up one of the icons offered by the environment editor.
@@ -148,6 +149,7 @@ mod tests {
             &SUBQ,
             &LLAMA,
             &STRATA,
+            &QENGINE,
             &FIREWORKS,
         ] {
             assert!(

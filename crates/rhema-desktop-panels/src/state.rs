@@ -516,7 +516,7 @@ pub const KIND_TAKES_BASE_URL: &[&str] = &["openai", "anthropic"];
 /// Local server kinds: their server URL is optional and their bearer
 /// key, when the server asks for one, is optional too.
 pub fn provider_is_local_server(kind: &str) -> bool {
-    matches!(kind, "llama-cpp" | "strata")
+    matches!(kind, "llama-cpp" | "strata" | "qengine")
 }
 
 /// The placeholder for a local server kind's optional URL field.
@@ -524,6 +524,7 @@ pub fn local_server_placeholder(kind: &str) -> Option<&'static str> {
     match kind {
         "llama-cpp" => Some("http://localhost:8080"),
         "strata" => Some("http://127.0.0.1:8080"),
+        "qengine" => Some("http://127.0.0.1:8080"),
         _ => None,
     }
 }
@@ -629,6 +630,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         label: "Strata",
         access: ProviderAccess::Local,
         icon: &crate::icons::STRATA,
+    },
+    ProviderEntry {
+        kind: "qengine",
+        label: "QEngine",
+        access: ProviderAccess::Local,
+        icon: &crate::icons::QENGINE,
     },
 ];
 
@@ -1500,6 +1507,14 @@ mod settings_section_tests {
             instance_provider_icon("fireworks-eu").unwrap(),
             &crate::icons::FIREWORKS
         ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("qengine").unwrap(),
+            &crate::icons::QENGINE
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("qengine-2").unwrap(),
+            &crate::icons::QENGINE
+        ));
         assert!(instance_provider_icon("personal").is_none());
     }
 
@@ -1551,9 +1566,22 @@ mod settings_section_tests {
     }
 
     #[test]
+    fn qengine_is_listed_as_a_local_server() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "qengine")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "QEngine");
+        assert_eq!(rows[0].access, ProviderAccess::Local);
+        assert!(std::ptr::eq(rows[0].icon, &crate::icons::QENGINE));
+    }
+
+    #[test]
     fn local_servers_take_an_optional_key_and_server_url() {
         assert!(provider_is_local_server("llama-cpp"));
         assert!(provider_is_local_server("strata"));
+        assert!(provider_is_local_server("qengine"));
         assert!(!provider_is_local_server("openai"));
         assert_eq!(
             local_server_placeholder("llama-cpp"),
@@ -1561,6 +1589,10 @@ mod settings_section_tests {
         );
         assert_eq!(
             local_server_placeholder("strata"),
+            Some("http://127.0.0.1:8080")
+        );
+        assert_eq!(
+            local_server_placeholder("qengine"),
             Some("http://127.0.0.1:8080")
         );
         assert_eq!(local_server_placeholder("openai"), None);

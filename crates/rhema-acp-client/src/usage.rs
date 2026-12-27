@@ -29,9 +29,9 @@ pub struct UsageTarget {
 }
 
 /// Whether `kind` has an account endpoint to ask. API-key OpenAI,
-/// Anthropic, Google, ChatGPT, Fireworks, and local llama.cpp and Strata
-/// servers report no plan or balance. OpenCode reports usage only on its
-/// Go route.
+/// Anthropic, Google, ChatGPT, and Fireworks, and local llama.cpp, Strata,
+/// and QEngine servers report no plan or balance. OpenCode reports usage
+/// only on its Go route.
 pub fn supports_allowance(kind: &str) -> bool {
     matches!(
         kind,
@@ -204,5 +204,6 @@ mod tests {
         assert!(!supports_allowance("llama-cpp"));
         assert!(!supports_allowance("strata"));
         assert!(!supports_allowance("fireworks"));
+        assert!(!supports_allowance("qengine"));
     }
 }

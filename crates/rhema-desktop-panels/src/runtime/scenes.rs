@@ -1010,5 +1010,17 @@ pub fn scenes() -> &'static [PanelScene] {
                 .expect("the catalog lists Strata");
             s.settings.add = Some(add);
         }),
+        ("provider-form-qengine", |s: &mut App| {
+            demo_rows(s);
+            s.settings_open = true;
+            s.settings.section = crate::state::SettingsSection::Providers;
+            let mut add = crate::state::AddProvider::open();
+            add.picking = false;
+            add.kind = crate::state::PROVIDER_CATALOG
+                .iter()
+                .position(|entry| entry.kind == "qengine")
+                .expect("the catalog lists QEngine");
+            s.settings.add = Some(add);
+        }),
     ]
 }
