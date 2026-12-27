@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rhema Desktop
+Comment=Interact with an AI agent that acts on your computer
+Exec=@EXEC@
+Icon=rs.rhema.desktop
+Terminal=false
+StartupNotify=true
+StartupWMClass=rs.rhema.desktop
+Categories=Development;

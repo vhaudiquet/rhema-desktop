@@ -44,9 +44,10 @@ artifacts and publish them.
 
 Builds with the host toolchain (native: no cross flags) from a
 temporary worktree at the version's tag, leaving the caller's checkout
-as it was. Packages rhema-desktop-<platform>.tar.gz with rhema-desktop
-and LICENSE, and rhema-broker-<platform>.tar.gz with rhema-broker and
-LICENSE. On macOS also builds rhema-desktop-<platform>.dmg; on Windows,
+as it was. Packages rhema-desktop-<platform>.tar.gz with rhema-desktop,
+LICENSE, and on Linux the desktop launcher and icons under share/, and
+rhema-broker-<platform>.tar.gz with rhema-broker and LICENSE. On macOS
+also builds rhema-desktop-<platform>.dmg; on Windows,
 when makensis is installed, rhema-desktop-<platform>-setup.exe. With
 --upload adds the desktop artifacts under desktop/<version>/, the broker
 tarball under broker/<version>/, and rewrites both channel manifests from
@@ -167,7 +168,16 @@ broker_pkg="$target_dir/publish/broker/$version"
 mkdir -p "$desktop_pkg" "$broker_pkg"
 cp "$target_dir/release/rhema-desktop$exe" "$desktop_pkg/rhema-desktop$exe"
 cp "$src/LICENSE" "$desktop_pkg/LICENSE"
-tar -czf "$desktop_pkg/$desktop_bundle.tar.gz" -C "$desktop_pkg" "rhema-desktop$exe" LICENSE
+desktop_files="rhema-desktop$exe LICENSE"
+case "$name" in
+  linux-*)
+    if [ -d "$src/packaging/linux/share" ]; then
+      cp -R "$src/packaging/linux/share" "$desktop_pkg/"
+      desktop_files="$desktop_files share"
+    fi
+    ;;
+esac
+tar -czf "$desktop_pkg/$desktop_bundle.tar.gz" -C "$desktop_pkg" $desktop_files
 cp "$target_dir/release/rhema-broker$exe" "$broker_pkg/rhema-broker$exe"
 cp "$src/LICENSE" "$broker_pkg/LICENSE"
 tar -czf "$broker_pkg/$broker_bundle.tar.gz" -C "$broker_pkg" "rhema-broker$exe" LICENSE

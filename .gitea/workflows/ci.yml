@@ -141,8 +141,16 @@ jobs:
           mkdir -p dist/desktop dist/broker
           cp "target/$TARGET/release/rhema-desktop$exe" dist/desktop/
           cp LICENSE dist/desktop/
-          tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
-            "rhema-desktop$exe" LICENSE
+          case "$TARGET" in
+            *linux*) cp -R packaging/linux/share dist/desktop/ ;;
+          esac
+          if [ -d dist/desktop/share ]; then
+            tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
+              "rhema-desktop$exe" LICENSE share
+          else
+            tar -czf "dist/rhema-desktop-$NAME.tar.gz" -C dist/desktop \
+              "rhema-desktop$exe" LICENSE
+          fi
           cp "target/$TARGET/release/rhema-broker$exe" dist/broker/
           cp LICENSE dist/broker/
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \

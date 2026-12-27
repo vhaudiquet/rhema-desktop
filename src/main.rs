@@ -42,6 +42,9 @@ fn main() {
         return;
     }
 
+    // Matches the desktop entry, icons, and portals on Linux.
+    rune::set_app_id("rs.rhema.desktop");
+
     // A workspace arrives as a bare path argument; anything else in the
     // extras is a flag value the app does not know, and must not
     // become one.
