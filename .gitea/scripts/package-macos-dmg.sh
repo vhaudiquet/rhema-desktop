@@ -3,15 +3,15 @@
 # Rhema Desktop.app in a compressed DMG with an Applications shortcut
 # for drag-to-install. Runs on macOS, where hdiutil builds the image.
 #
-#   scripts/package-macos-dmg.sh
-#   scripts/package-macos-dmg.sh --binary target/release/rhema-desktop
+#   .gitea/scripts/package-macos-dmg.sh
+#   .gitea/scripts/package-macos-dmg.sh --binary target/release/rhema-desktop
 #
 # The app bundle carries Info.plist, assets/app-icon.icns and the
 # license. codesign signs the bundle ad hoc unless CODESIGN_IDENTITY or
 # --identity names a Developer ID identity.
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 usage() {
   cat <<'USAGE'

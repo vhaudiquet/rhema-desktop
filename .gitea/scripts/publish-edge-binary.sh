@@ -4,8 +4,8 @@
 # Mac, which builds darwin-arm64 or darwin-amd64 with the host
 # toolchain).
 #
-#   scripts/publish-edge-binary.sh
-#   scripts/publish-edge-binary.sh --upload
+#   .gitea/scripts/publish-edge-binary.sh
+#   .gitea/scripts/publish-edge-binary.sh --upload
 #
 # The channel is keyed by the 12-character commit id the edge manifest
 # currently names (the newest green main build, published by CI). The
@@ -80,7 +80,7 @@ done
 
 [ -d "$repo" ] || die "$repo is not a directory"
 repo="$(cd "$repo" && pwd)"
-script_repo="$(cd "$(dirname "$0")/.." && pwd)"
+script_repo="$(cd "$(dirname "$0")/../.." && pwd)"
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 ||
   die "$repo is not a git checkout (point --repo at one)"
 
@@ -161,7 +161,7 @@ say "packaged $broker_pkg/$broker_bundle.tar.gz"
 extra=
 case "$name" in
   darwin-*)
-    bash "$script_repo/scripts/package-macos-dmg.sh" \
+    bash "$script_repo/.gitea/scripts/package-macos-dmg.sh" \
       --binary "$target_dir/release/rhema-desktop" \
       --version "$version" \
       --output "$desktop_pkg/rhema-desktop-$name.dmg"
@@ -169,7 +169,7 @@ case "$name" in
     ;;
   windows-*)
     if command -v makensis >/dev/null 2>&1; then
-      bash "$script_repo/scripts/package-windows-installer.sh" \
+      bash "$script_repo/.gitea/scripts/package-windows-installer.sh" \
         --binary "$target_dir/release/rhema-desktop$exe" \
         --version "$version" \
         --output "$desktop_pkg/rhema-desktop-$name-setup.exe"

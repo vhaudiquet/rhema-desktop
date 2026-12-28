@@ -12,7 +12,7 @@
 # root. The release-manifest job calls this without flags to repoint
 # each stable pointer at VERSION; the manifest workflow (workflow_dispatch)
 # calls it to recover a release whose legs cannot be re-run. A platform
-# published outside the matrix (a Mac running scripts/publish-binary.sh)
+# published outside the matrix (a Mac running .gitea/scripts/publish-binary.sh)
 # passes --keep-stable so publishing an older version's platform never
 # moves stable back from a newer release.
 set -euo pipefail

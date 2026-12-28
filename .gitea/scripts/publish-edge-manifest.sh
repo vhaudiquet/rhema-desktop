@@ -8,7 +8,7 @@
 #   .gitea/scripts/publish-edge-manifest.sh <sha>
 #
 # The workflow's edge-manifest job calls this once every CI platform
-# leg has uploaded; a Mac runs it through scripts/publish-edge-binary.sh
+# leg has uploaded; a Mac runs it through .gitea/scripts/publish-edge-binary.sh
 # after adding the darwin tarballs to the same prefix.
 #
 # Retention: the newest RHEMA_EDGE_KEEP edge prefixes are kept (3 by

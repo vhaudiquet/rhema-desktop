@@ -4,8 +4,8 @@
 # reach (a Mac, which builds darwin-arm64 or darwin-amd64 with the
 # host toolchain, or a Windows machine with the MSVC/GNU toolchain).
 #
-#   scripts/publish-binary.sh --version 0.1.0
-#   scripts/publish-binary.sh --version 0.1.0 --upload
+#   .gitea/scripts/publish-binary.sh --version 0.1.0
+#   .gitea/scripts/publish-binary.sh --version 0.1.0 --upload
 #
 # The channels are the desktop/ and broker/ prefixes of the get.rhema.rs
 # bucket: a tarball under each channel's <version>/ directory, then a
@@ -83,7 +83,7 @@ done
 [ -n "$version" ] || die "--version is required"
 [ -d "$repo" ] || die "$repo is not a directory"
 repo="$(cd "$repo" && pwd)"
-script_repo="$(cd "$(dirname "$0")/.." && pwd)"
+script_repo="$(cd "$(dirname "$0")/../.." && pwd)"
 git -C "$repo" rev-parse --git-dir >/dev/null 2>&1 ||
   die "$repo is not a git checkout (point --repo at one)"
 
@@ -189,7 +189,7 @@ say "packaged $broker_pkg/$broker_bundle.tar.gz"
 extra=
 case "$name" in
   darwin-*)
-    bash "$script_repo/scripts/package-macos-dmg.sh" \
+    bash "$script_repo/.gitea/scripts/package-macos-dmg.sh" \
       --binary "$target_dir/release/rhema-desktop" \
       --version "$version" \
       --output "$desktop_pkg/rhema-desktop-$name.dmg"
@@ -197,7 +197,7 @@ case "$name" in
     ;;
   windows-*)
     if command -v makensis >/dev/null 2>&1; then
-      bash "$script_repo/scripts/package-windows-installer.sh" \
+      bash "$script_repo/.gitea/scripts/package-windows-installer.sh" \
         --binary "$target_dir/release/rhema-desktop$exe" \
         --version "$version" \
         --output "$desktop_pkg/rhema-desktop-$name-setup.exe"

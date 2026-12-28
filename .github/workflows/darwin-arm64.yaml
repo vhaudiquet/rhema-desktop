@@ -85,7 +85,7 @@ jobs:
           cp LICENSE dist/broker/
           tar -czf dist/rhema-broker-darwin-arm64.tar.gz -C dist/broker \
             rhema-broker LICENSE
-          bash scripts/package-macos-dmg.sh \
+          bash .gitea/scripts/package-macos-dmg.sh \
             --binary dist/desktop/rhema-desktop \
             --version "$version" \
             --output dist/rhema-desktop-darwin-arm64.dmg

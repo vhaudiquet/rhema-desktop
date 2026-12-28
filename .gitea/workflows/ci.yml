@@ -47,10 +47,10 @@ jobs:
         run: |
           bash -n .gitea/scripts/publish-manifest.sh
           bash -n .gitea/scripts/publish-edge-manifest.sh
-          sh -n scripts/publish-binary.sh
-          sh -n scripts/publish-edge-binary.sh
-          bash -n scripts/package-macos-dmg.sh
-          bash -n scripts/package-windows-installer.sh
+          sh -n .gitea/scripts/publish-binary.sh
+          sh -n .gitea/scripts/publish-edge-binary.sh
+          bash -n .gitea/scripts/package-macos-dmg.sh
+          bash -n .gitea/scripts/package-windows-installer.sh
 
       - name: Build the standalone broker without GUI crates
         run: |
@@ -66,7 +66,7 @@ jobs:
   # then repoints the edge manifests at that commit. Release publishing
   # (exact versions, the stable pointers)
   # lives in release.yaml, like the rhema repo's split. The Linux
-  # runner cannot build macOS; a Mac runs scripts/publish-edge-binary.sh
+  # runner cannot build macOS; a Mac runs .gitea/scripts/publish-edge-binary.sh
   # to add its platform to the same prefix.
   edge-binaries:
     if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}
@@ -156,7 +156,7 @@ jobs:
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
             "rhema-broker$exe" LICENSE
           if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
-            bash scripts/package-windows-installer.sh \
+            bash .gitea/scripts/package-windows-installer.sh \
               --binary "dist/desktop/rhema-desktop.exe" \
               --output "dist/rhema-desktop-$NAME-setup.exe"
           fi

@@ -22,7 +22,7 @@
 # mirror attaches the desktop and broker tarballs and the desktop DMG,
 # and the import lands the DMG in the desktop version prefix beside
 # the tarball. darwin-amd64 is not built in CI: a Mac publishes it
-# with scripts/publish-binary.sh; the manifest step hashes whatever
+# with .gitea/scripts/publish-binary.sh; the manifest step hashes whatever
 # platforms the version prefixes hold, so extra platforms join the
 # same channels.
 name: release
@@ -164,7 +164,7 @@ jobs:
           tar -czf "dist/rhema-broker-$NAME.tar.gz" -C dist/broker \
             "rhema-broker$exe" LICENSE
           if [ "$TARGET" = "x86_64-pc-windows-gnu" ]; then
-            bash scripts/package-windows-installer.sh \
+            bash .gitea/scripts/package-windows-installer.sh \
               --binary "dist/desktop/rhema-desktop.exe" \
               --output "dist/rhema-desktop-$NAME-setup.exe"
           fi
@@ -233,7 +233,7 @@ jobs:
           broker="rhema-broker-darwin-arm64.tar.gz"
           dmg="rhema-desktop-darwin-arm64.dmg"
           # The prefix is the set: assets published outside this job
-          # (a Mac running scripts/publish-binary.sh) stand already,
+          # (a Mac running .gitea/scripts/publish-binary.sh) stand already,
           # and the mirror may never make a release for the tag (an
           # immutable release retires its tag name for good). One HEAD
           # per asset answers whether the import is still needed.

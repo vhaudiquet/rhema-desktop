@@ -5,14 +5,14 @@
 # Start Menu entry and an uninstaller, and runs the code channel
 # installer when the rhema CLI is missing.
 #
-#   scripts/package-windows-installer.sh
-#   scripts/package-windows-installer.sh --binary target/x86_64-pc-windows-gnu/release/rhema-desktop.exe
+#   .gitea/scripts/package-windows-installer.sh
+#   .gitea/scripts/package-windows-installer.sh --binary target/x86_64-pc-windows-gnu/release/rhema-desktop.exe
 #
 # Needs makensis (the nsis package on Debian/Ubuntu, brew install
 # makensis on macOS, or the NSIS installer on Windows).
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 usage() {
   cat <<'USAGE'

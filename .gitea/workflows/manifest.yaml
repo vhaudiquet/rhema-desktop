@@ -1,7 +1,7 @@
 # Re-publish the desktop and broker channel manifests for a version
 # that is already in both the desktop/ and broker/ prefixes. The
 # release run cannot get here when a build leg failed, or when a
-# platform was published by hand (a Mac running scripts/publish-binary.sh
+# platform was published by hand (a Mac running .gitea/scripts/publish-binary.sh
 # keeps the stable pointers where they were), so this entry runs the
 # same script on the default branch and takes the version as an input.
 name: manifest
