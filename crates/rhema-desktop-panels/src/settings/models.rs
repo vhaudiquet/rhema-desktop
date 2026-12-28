@@ -193,7 +193,13 @@ pub(super) fn select_default_model(s: &mut App, qualified: &str) {
             text: "The agent connection is closed.".to_owned(),
             kind: crate::state::NoticeKind::Error,
         });
+        return;
     }
+    // The agent's answer (Booted locally, a fresh snapshot over a remote
+    // environment) trails the click by a round trip, so reflect the choice
+    // now. A rejected save answers with a Notice, and the next snapshot or
+    // Booted carries the backend's own spelling either way.
+    s.default_model = Some(qualified.to_owned());
 }
 
 /// Switches the session's model and closes the picker.
@@ -580,4 +586,69 @@ pub fn model_popover(s: &App, t: &Theme, k: &Kit, layer: &mut Vec<El>) {
         .surface_fill(t.surface)
         .child(body.child(list))
         .build(k, layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(home: &std::path::Path) -> (App, std::sync::mpsc::Receiver<crate::state::Cmd>) {
+        let (cmds, cmds_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events) = std::sync::mpsc::channel();
+        let cfg = rhema_acp_client::config::Cfg {
+            home: rhema_acp_client::config::Home::under_home(home),
+            doc: Default::default(),
+            profile_name: String::new(),
+            workspace: home.to_path_buf(),
+        };
+        let s = crate::initial_state(
+            cfg,
+            Default::default(),
+            cmds,
+            events,
+            crate::state::Waker::default(),
+            None,
+        );
+        (s, cmds_rx)
+    }
+
+    #[test]
+    fn a_default_model_click_reflects_before_the_agent_answers() {
+        let dir = std::env::temp_dir().join(format!("rhema-models-click-{}", std::process::id()));
+        let (mut s, cmds_rx) = app(&dir);
+        s.prefs.active_environment = Some("k6".to_owned());
+
+        select_default_model(&mut s, "subq/kimi-k3");
+
+        assert_eq!(s.default_model.as_deref(), Some("subq/kimi-k3"));
+        assert_eq!(
+            s.prefs
+                .environment_models
+                .get("environment:k6")
+                .map(String::as_str),
+            Some("subq/kimi-k3")
+        );
+        // save_ui_prefs rides ahead of the click's own command.
+        assert!(matches!(
+            cmds_rx.recv(),
+            Ok(crate::state::Cmd::PrefsChanged(_))
+        ));
+        assert!(matches!(
+            cmds_rx.recv(),
+            Ok(crate::state::Cmd::SetDefaultModel(model)) if model == "subq/kimi-k3"
+        ));
+    }
+
+    #[test]
+    fn a_click_with_a_closed_agent_keeps_the_choice_unclaimed() {
+        let dir = std::env::temp_dir().join(format!("rhema-models-closed-{}", std::process::id()));
+        let (mut s, _cmds_rx) = app(&dir);
+        // Drop the sender: the agent channel is closed.
+        s.cmds = std::sync::mpsc::channel().0;
+
+        select_default_model(&mut s, "subq/kimi-k3");
+
+        assert_eq!(s.default_model, None);
+        assert!(!s.notices.is_empty());
+    }
 }
