@@ -10,7 +10,7 @@ macro_rules! lucide {
         pub static $name: Icon = Icon {
             name: stringify!($name),
             view: 24.0,
-            body: include_str!(concat!("../../../lucide/", $lucide, ".svg")),
+            body: include_str!(concat!("../../../assets/lucide/", $lucide, ".svg")),
         };
     };
 }
@@ -79,7 +79,7 @@ macro_rules! provider {
     ($name:ident, $file:literal) => {
         pub static $name: Icon = Icon::svg(
             stringify!($name),
-            include_str!(concat!("../../../providers/", $file, ".svg")),
+            include_str!(concat!("../../../assets/providers/", $file, ".svg")),
         );
     };
 }
