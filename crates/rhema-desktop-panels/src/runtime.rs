@@ -326,6 +326,63 @@ pub use scenes::{PanelScene, scenes};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rhema_acp_client::state::BackendInfo;
+
+    fn event_app(home: &std::path::Path) -> (App, std::sync::mpsc::Receiver<crate::state::Cmd>) {
+        let (cmds, cmds_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events) = std::sync::mpsc::channel();
+        let cfg = config::Cfg {
+            home: config::Home::under_home(home),
+            doc: Default::default(),
+            profile_name: String::new(),
+            workspace: home.to_path_buf(),
+        };
+        let s = crate::initial_state(
+            cfg,
+            Default::default(),
+            cmds,
+            events,
+            state::Waker::default(),
+            None,
+        );
+        (s, cmds_rx)
+    }
+
+    fn backend_ready(model: &str) -> UiEvent {
+        UiEvent::BackendReady(BackendInfo {
+            kind: "openai".to_owned(),
+            instance: None,
+            model: Some(model.to_owned()),
+            vision: None,
+            reasoning_levels: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn an_attach_seeds_a_saved_default_only_without_one() {
+        let dir = std::env::temp_dir().join(format!("rhema-restore-gate-{}", std::process::id()));
+        let (mut s, cmds_rx) = event_app(&dir);
+        s.prefs.active_environment = Some("k6".to_owned());
+        s.prefs
+            .environment_models
+            .insert("environment:k6".to_owned(), "subq/kimi-k3".to_owned());
+
+        // The backend already names a default: a click here, another
+        // window, or the remote saved it, and the memory must not revert it.
+        // Booted precedes BackendReady and carries that default.
+        s.default_model = Some("other/model".to_owned());
+        apply_event(&mut s, backend_ready("other/model"));
+        assert!(cmds_rx.try_recv().is_err(), "no restore may be sent");
+
+        // A backend without a default adopts the desktop's saved choice.
+        s.default_model = None;
+        apply_event(&mut s, backend_ready("other/model"));
+        assert!(matches!(
+            cmds_rx.try_recv(),
+            Ok(Cmd::SetDefaultModel(model)) if model == "subq/kimi-k3"
+        ));
+    }
+
     use rhema_acp_client::reduce::{
         fold_live_text, push_text_delta, resume_live_turn, reveal_user_bubble, set_qualified_model,
         steer_transcript, submit_transcript,

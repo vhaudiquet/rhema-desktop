@@ -179,7 +179,14 @@ pub(crate) fn apply_event(s: &mut App, event: UiEvent) {
             s.schedule_reconnect();
         }
     }
-    if restore_scoped_model && let Some(model) = s.saved_default_switch() {
+    // Attach restores the remembered default only onto a backend that has
+    // none. A default the snapshot or boot names was already saved by this
+    // click, another window, or the remote itself; re-sending a stale
+    // memory here would revert that choice on the next reconnect.
+    if restore_scoped_model
+        && s.default_model.is_none()
+        && let Some(model) = s.saved_default_switch()
+    {
         let _ = s.cmds.send(Cmd::SetDefaultModel(model));
     }
     if hydrate {
