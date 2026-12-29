@@ -98,6 +98,7 @@ provider!(LLAMA, "llama");
 provider!(STRATA, "strata");
 provider!(QENGINE, "qengine");
 provider!(FIREWORKS, "fireworks");
+provider!(VERCEL, "vercel");
 
 /// Looks up one of the icons offered by the environment editor.
 pub fn environment_icon(name: &str) -> Option<&'static Icon> {
@@ -151,6 +152,7 @@ mod tests {
             &STRATA,
             &QENGINE,
             &FIREWORKS,
+            &VERCEL,
         ] {
             assert!(
                 icon.view_box().is_some(),

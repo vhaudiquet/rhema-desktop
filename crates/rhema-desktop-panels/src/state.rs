@@ -572,6 +572,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         icon: &crate::icons::GITHUB_COPILOT,
     },
     ProviderEntry {
+        kind: "token-pass",
+        label: "Vercel Token Pass",
+        access: ProviderAccess::Subscription,
+        icon: &crate::icons::VERCEL,
+    },
+    ProviderEntry {
         kind: "anthropic",
         label: "Anthropic",
         access: ProviderAccess::Api,
@@ -588,6 +594,12 @@ pub const PROVIDER_CATALOG: &[ProviderEntry] = &[
         label: "OpenRouter",
         access: ProviderAccess::Api,
         icon: &crate::icons::OPENROUTER,
+    },
+    ProviderEntry {
+        kind: "vercel",
+        label: "Vercel AI Gateway",
+        access: ProviderAccess::Api,
+        icon: &crate::icons::VERCEL,
     },
     ProviderEntry {
         kind: "google",
@@ -1515,6 +1527,18 @@ mod settings_section_tests {
             instance_provider_icon("qengine-2").unwrap(),
             &crate::icons::QENGINE
         ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("vercel").unwrap(),
+            &crate::icons::VERCEL
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("vercel-eu").unwrap(),
+            &crate::icons::VERCEL
+        ));
+        assert!(std::ptr::eq(
+            instance_provider_icon("token-pass").unwrap(),
+            &crate::icons::VERCEL
+        ));
         assert!(instance_provider_icon("personal").is_none());
     }
 
@@ -1539,6 +1563,30 @@ mod settings_section_tests {
     #[test]
     fn only_openai_and_anthropic_ask_for_a_base_url() {
         assert_eq!(KIND_TAKES_BASE_URL, &["openai", "anthropic"]);
+    }
+
+    #[test]
+    fn vercel_is_listed_as_an_api_provider() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "vercel")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Vercel AI Gateway");
+        assert_eq!(rows[0].access, ProviderAccess::Api);
+        assert!(std::ptr::eq(rows[0].icon, &crate::icons::VERCEL));
+    }
+
+    #[test]
+    fn token_pass_is_listed_as_a_subscription() {
+        let rows: Vec<_> = PROVIDER_CATALOG
+            .iter()
+            .filter(|entry| entry.kind == "token-pass")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "Vercel Token Pass");
+        assert_eq!(rows[0].access, ProviderAccess::Subscription);
+        assert!(std::ptr::eq(rows[0].icon, &crate::icons::VERCEL));
     }
 
     #[test]
