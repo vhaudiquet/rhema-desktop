@@ -15,6 +15,7 @@ use rhema_provider_mistral::MistralProvider;
 use rhema_provider_openai_compatible::{DEEPSEEK_BASE_URL, OpenAiCompatibleProvider};
 use rhema_provider_opencode::OpenCodeProvider;
 use rhema_provider_openrouter::OpenRouterProvider;
+use rhema_provider_vercel::VercelProvider;
 
 use crate::state::ProviderAllowance;
 
@@ -35,7 +36,15 @@ pub struct UsageTarget {
 pub fn supports_allowance(kind: &str) -> bool {
     matches!(
         kind,
-        "openrouter" | "copilot" | "deepseek" | "zai" | "mistral" | "mistral-vibe" | "opencode"
+        "openrouter"
+            | "copilot"
+            | "deepseek"
+            | "zai"
+            | "mistral"
+            | "mistral-vibe"
+            | "opencode"
+            | "vercel"
+            | "token-pass"
     )
 }
 
@@ -98,6 +107,17 @@ pub async fn fetch_one(target: &UsageTarget) -> Option<Allowance> {
         }
         "opencode" => {
             let mut provider = OpenCodeProvider::new(target.key.clone());
+            if let Some(base_url) = target.base_url.as_deref() {
+                provider = provider.with_base_url(base_url);
+            }
+            provider.allowance().await.ok().flatten()
+        }
+        "vercel" | "token-pass" => {
+            let mut provider = if target.kind == "token-pass" {
+                VercelProvider::token_pass(target.key.clone())
+            } else {
+                VercelProvider::new(target.key.clone())
+            };
             if let Some(base_url) = target.base_url.as_deref() {
                 provider = provider.with_base_url(base_url);
             }
@@ -180,6 +200,14 @@ mod tests {
                     ),
                 ),
                 (
+                    "gateway".to_owned(),
+                    instance("vercel", Some("vgw-key"), None),
+                ),
+                (
+                    "pass".to_owned(),
+                    instance("token-pass", Some("vtp-key"), None),
+                ),
+                (
                     "plain".to_owned(),
                     instance("anthropic", Some("sk-ant"), None),
                 ),
@@ -188,18 +216,24 @@ mod tests {
         };
 
         let targets = targets(&profile, None);
-        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.len(), 4);
         assert_eq!(targets[0].name, "balance");
         assert_eq!(targets[0].kind, "deepseek");
         assert_eq!(targets[0].base_url, None);
-        assert_eq!(targets[1].name, "plan");
+        assert_eq!(targets[1].name, "gateway");
+        assert_eq!(targets[1].kind, "vercel");
+        assert_eq!(targets[2].name, "pass");
+        assert_eq!(targets[2].kind, "token-pass");
+        assert_eq!(targets[3].name, "plan");
         assert_eq!(
-            targets[1].base_url.as_deref(),
+            targets[3].base_url.as_deref(),
             Some("https://api.example/v1")
         );
         assert!(supports_allowance("openrouter"));
         assert!(supports_allowance("zai"));
         assert!(supports_allowance("opencode"));
+        assert!(supports_allowance("vercel"));
+        assert!(supports_allowance("token-pass"));
         assert!(!supports_allowance("anthropic"));
         assert!(!supports_allowance("llama-cpp"));
         assert!(!supports_allowance("strata"));
