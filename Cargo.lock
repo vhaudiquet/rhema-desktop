@@ -2625,6 +2625,7 @@ dependencies = [
  "rhema-provider-openai-compatible",
  "rhema-provider-opencode",
  "rhema-provider-openrouter",
+ "rhema-provider-vercel",
  "rhema-skills",
  "serde",
  "serde_json",
@@ -2657,9 +2658,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-config"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6ed1abedf51aeecccfdf96f8a5bd62580a2412da39739121ce8dfcdbb1cbf8"
+checksum = "3b2b9303693bfc0bc78ab71c241511e04291bc3e7b9d47ea55008339da8516f4"
 dependencies = [
  "age",
  "getrandom 0.4.4",
@@ -2674,9 +2675,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-core"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e262836374db3b4949575439264ed624b8099a7864f86daa84d3357e4270eda6"
+checksum = "b83e23e251d22bcddc2e2597772962b6743ff406cfd410283e726f6f11d105e4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2715,9 +2716,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0d22f5019aecae5e8595f6202dd09d6e11d2031d724f7d9f8bff786dc2dcb59"
+checksum = "3a09bbf790c21dc6750457bc4ab5a42fe41004f3b68ea7f3fa411c2792d6a630"
 dependencies = [
  "async-trait",
  "futures-core",
@@ -2731,9 +2732,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-anthropic"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c17b7bb06605b008dec225599f12728a763ce697ff643847a4a117a7bfb74de"
+checksum = "4c95cfc940b2e96888519bec9d3f3cf743f11af9baa7b6d2fd886a1ca6b79001"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2747,9 +2748,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-chatgpt"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "167bf8e9a931e8b7ec23d8c865bc99d1db16de8208af15b4d541e063b353f6e3"
+checksum = "f5ee59cd98621fd87d79ca3aa3b0d22f99419534ee0f4d70fcd9aac5d7e70333"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2767,9 +2768,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-copilot"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa715cc7d4fb5acd79d4c6432e8275f746127d26a11f0c44cbfee92763a60103"
+checksum = "a254426d10f0b194cf3880868e2586553b77fb5fc8a29de9fbe44ceedeca1ed3"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2786,9 +2787,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-mistral"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18930ac430e1684869a3f42179d10ae4d46378ea6461d136098ede38705e91dc"
+checksum = "6a8e3dc203d21b7c8636973ecc858dd2ebd71365dac0493acd3e792a1d744c58"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2805,9 +2806,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-openai-compatible"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdf95efb6140c99753e6acde01f6c722a66cdd96c518c839fce3734608f0cda7"
+checksum = "bb56b9b50887bd433ec47b72c287750eff0fe8107dd036514c2e3f420ce2a1df"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2821,9 +2822,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-opencode"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63d20a49d817dc732d7c34eceb419f7dee1921dfdae3736e34721364f63b605e"
+checksum = "0cf2882be20130f9869699daf66845edbe10abbeb3455f5ddbcb6fba29e93f5b"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -2836,9 +2837,9 @@ dependencies = [
 
 [[package]]
 name = "rhema-provider-openrouter"
-version = "0.6.6"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bcdaec7e6046fa13c9917fa126aa3055b408594acb075f0ae73758bee7978e4"
+checksum = "7798ee6f4ba2797c959158e540ae21c5fa4c47dbdf2d7196359d99df3ca32867"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2851,10 +2852,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "rhema-skills"
-version = "0.6.6"
+name = "rhema-provider-vercel"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95382dbea98af49f2e8ae70f5c505866d12611b1e0338904ecdfda1bc263eb92"
+checksum = "e5780e667fb12b55348f0e5ef13d7b8c20212b018012e89e2598b8b2582968f2"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "rhema-core",
+ "rhema-provider",
+ "rhema-provider-openai-compatible",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rhema-skills"
+version = "0.6.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abb2d99aec2e5afbd5e5b9a9e21da37676afac9a3b8814e12db4c395f8468ff8"
 dependencies = [
  "rhema-core",
  "serde",

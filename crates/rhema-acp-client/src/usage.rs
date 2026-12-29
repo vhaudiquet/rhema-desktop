@@ -121,7 +121,7 @@ pub async fn fetch_one(target: &UsageTarget) -> Option<Allowance> {
             if let Some(base_url) = target.base_url.as_deref() {
                 provider = provider.with_base_url(base_url);
             }
-            provider.allowance().await.ok().flatten()
+            provider.allowance().await.ok()
         }
         "mistral" | "mistral-vibe" => {
             let mut provider = if target.kind == "mistral-vibe" {
