@@ -328,8 +328,13 @@ impl Shared {
 }
 
 /// One prompt parked while its session's previous turn is open:
-/// text, inline images, and the desktop submission id.
-pub(super) type ParkedPrompt = (String, Vec<rhema_core::message::Image>, u64);
+/// text, inline images, linked files, and the desktop submission id.
+pub(super) type ParkedPrompt = (
+    String,
+    Vec<rhema_core::message::Image>,
+    Vec<crate::state::PromptFile>,
+    u64,
+);
 
 pub(super) type ParkedPrompts =
     std::collections::HashMap<String, std::collections::VecDeque<ParkedPrompt>>;

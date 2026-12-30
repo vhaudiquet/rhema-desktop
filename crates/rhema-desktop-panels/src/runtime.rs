@@ -25,7 +25,8 @@ pub fn initial_state(
         .into_iter()
         .filter_map(|(id, saved)| {
             let draft = draft_from_saved(saved);
-            has_draft_content(&draft.composer.text, &draft.pending).then_some((id, draft))
+            has_draft_content(&draft.composer.text, &draft.pending, &draft.files)
+                .then_some((id, draft))
         })
         .collect();
     let backend_state = state::BackendState::new(cfg, prefs);
@@ -56,6 +57,7 @@ pub fn initial_state(
         palette: state::CommandPalette::default(),
         slash: state::SlashMenu::default(),
         pending: Vec::new(),
+        pending_files: Vec::new(),
         drafts,
         active_draft: Some(state::new_draft_key()),
         saved_drafts_on_disk,
@@ -397,6 +399,12 @@ mod tests {
                 media: rhema_core::message::ImageMediaType::Png,
                 b64: "aGVsbG8=".to_owned(),
             }],
+            files: vec![config::SavedDraftFile {
+                name: "demo.mp4".to_owned(),
+                path: std::path::PathBuf::from("/home/u/demo.mp4"),
+                mime: "video/mp4".to_owned(),
+                size: 4_000_000,
+            }],
             workspace: None,
         };
         let draft = draft_from_saved(saved.clone());
@@ -404,10 +412,141 @@ mod tests {
         assert_eq!(draft.composer.text, "remember this");
         assert_eq!(draft.pending.len(), 1);
         assert_eq!(draft.pending[0].name, "shot.png");
+        assert_eq!(draft.files.len(), 1);
         assert_eq!(
-            saved_from_parts(&draft.composer.text, &draft.pending, None),
+            draft.files[0].path,
+            std::path::PathBuf::from("/home/u/demo.mp4")
+        );
+        assert_eq!(
+            saved_from_parts(&draft.composer.text, &draft.pending, &draft.files, None),
             saved
         );
+    }
+
+    #[test]
+    fn human_size_reads_like_a_chip() {
+        use crate::view::human_size;
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(40 * 1024), "40 KB");
+        assert_eq!(human_size(4_000_000), "3.8 MB");
+        assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0 GB");
+    }
+
+    #[test]
+    fn a_linked_file_rides_the_submit_and_the_user_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhema-file-attach-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"hello notes").unwrap();
+
+        let (mut s, cmds_rx) = event_app(&dir);
+        apply_event(&mut s, backend_ready("subq/kimi-k3"));
+        crate::view::attach_file_path(&mut s, &path);
+        assert_eq!(s.pending_files.len(), 1);
+        assert_eq!(s.pending_files[0].mime, "text/plain");
+        assert_eq!(s.pending_files[0].size, 11);
+
+        crate::view::submit_text(&mut s, "summarize this".to_owned());
+        let sent = cmds_rx
+            .try_recv()
+            .expect("the submit command reaches the worker");
+        let Cmd::Submit { files, .. } = sent else {
+            panic!("expected a submit command");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "notes.txt");
+        assert_eq!(files[0].mime, "text/plain");
+        // A local file this small embeds its bytes.
+        assert_eq!(files[0].b64.as_deref(), Some("aGVsbG8gbm90ZXM="));
+        // The strip cleared, and the user row carries the chip data.
+        assert!(s.pending_files.is_empty());
+        assert!(matches!(
+            s.active.rows.last(),
+            Some(Row::User { files, .. }) if files.len() == 1 && files[0].name == "notes.txt"
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_local_file_links_instead_of_embedding() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhema-file-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.mp4");
+        std::fs::write(
+            &path,
+            vec![0u8; rhema_acp_client::files::MAX_FILE_BYTES + 1],
+        )
+        .unwrap();
+
+        let (mut s, cmds_rx) = event_app(&dir);
+        apply_event(&mut s, backend_ready("subq/kimi-k3"));
+        crate::view::attach_file_path(&mut s, &path);
+        crate::view::submit_text(&mut s, "what is in this video".to_owned());
+        let sent = cmds_rx
+            .try_recv()
+            .expect("the submit command reaches the worker");
+        let Cmd::Submit { files, .. } = sent else {
+            panic!("expected a submit command");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].mime, "video/mp4");
+        // Over the cap the path links and no bytes ride the command.
+        assert_eq!(files[0].b64, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_remote_environment_refuses_an_oversized_file_at_attach() {
+        let dir = std::env::temp_dir().join(format!(
+            "rhema-file-remote-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.mp4");
+        std::fs::write(
+            &path,
+            vec![0u8; rhema_acp_client::files::MAX_FILE_BYTES + 1],
+        )
+        .unwrap();
+
+        let (mut s, _cmds_rx) = event_app(&dir);
+        apply_event(&mut s, backend_ready("subq/kimi-k3"));
+        let environment = crate::remote::RemoteEnvironment {
+            name: "k6".to_owned(),
+            icon: "server".to_owned(),
+            host: "dev@example.com".to_owned(),
+            ..crate::remote::RemoteEnvironment::empty()
+        };
+        s.prefs.environments = vec![environment];
+        s.prefs.active_environment = Some("k6".to_owned());
+
+        crate::view::attach_file_path(&mut s, &path);
+        // The remote strip stays empty and the notice says why.
+        assert!(s.pending_files.is_empty());
+        assert!(
+            s.notices
+                .iter()
+                .any(|notice| notice.text.contains("remote environment"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -421,6 +560,7 @@ mod tests {
             &mut queued,
             "first".into(),
             Vec::new(),
+            Vec::new(),
             false,
         );
         submit_transcript(
@@ -428,6 +568,7 @@ mod tests {
             &mut awaiting,
             &mut queued,
             "second".into(),
+            Vec::new(),
             Vec::new(),
             true,
         );
@@ -445,11 +586,13 @@ mod tests {
         let mut rows = vec![Row::User {
             text: "first".to_owned(),
             images: Vec::new(),
+            files: Vec::new(),
         }];
         let mut awaiting = true;
         let mut queued = vec![state::QueuedPrompt {
             prompt: "second".to_owned(),
             sent: Vec::new(),
+            files: Vec::new(),
             id: 0,
         }];
 
@@ -478,6 +621,7 @@ mod tests {
         let mut rows = vec![Row::User {
             text: "first".to_owned(),
             images: Vec::new(),
+            files: Vec::new(),
         }];
         let mut live = Some(LiveTurn {
             text: "first answer".to_owned(),
@@ -488,11 +632,13 @@ mod tests {
             state::QueuedPrompt {
                 prompt: "steer".to_owned(),
                 sent: Vec::new(),
+                files: Vec::new(),
                 id: 0,
             },
             state::QueuedPrompt {
                 prompt: "parked".to_owned(),
                 sent: Vec::new(),
+                files: Vec::new(),
                 id: 0,
             },
         ];
@@ -545,6 +691,7 @@ mod tests {
             Row::User {
                 text: "question".to_owned(),
                 images: Vec::new(),
+                files: Vec::new(),
             },
             Row::Assistant {
                 text: "hel".to_owned(),

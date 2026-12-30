@@ -66,6 +66,7 @@ pub(crate) fn transcript_row(
         k,
         &queued.prompt,
         &queued.sent,
+        &queued.files,
         s.rows.len() + queued_index,
     )
 }
@@ -73,7 +74,11 @@ pub(crate) fn transcript_row(
 pub(crate) fn row_view(s: &App, t: &Theme, k: &rune_kit::Kit, row_data: &Row, index: usize) -> El {
     let _ = s;
     match row_data {
-        Row::User { text, images } => user_row(s, t, k, text, images, index),
+        Row::User {
+            text,
+            images,
+            files,
+        } => user_row(s, t, k, text, images, files, index),
         Row::Assistant { text, .. } => col()
             .key(format!("assistant-{index}"))
             .w_full()
@@ -131,12 +136,65 @@ pub(crate) fn attachment_tile_size(pixel_size: (u32, u32)) -> (f32, f32) {
     (width as f32 * scale, height as f32 * scale)
 }
 
+/// A byte count the way an attachment chip reads it: whole units, one
+/// decimal only past 10.
+pub(crate) fn human_size(size: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let size = size as f64;
+    if size >= GB {
+        format!("{:.1} GB", size / GB)
+    } else if size >= MB {
+        format!("{:.1} MB", size / MB)
+    } else if size >= KB {
+        format!("{:.0} KB", size / KB)
+    } else {
+        format!("{size} B")
+    }
+}
+
+/// One linked file in a sent prompt: its icon, name, and size.
+pub(crate) fn sent_file_chip(
+    t: &Theme,
+    file: &crate::state::SentFile,
+    n: usize,
+    index: usize,
+) -> El {
+    row()
+        .key(format!("user-file-{index}-{n}"))
+        .items_center()
+        .gap(space::S2)
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .px(space::S2)
+        .py(space::S1)
+        .max_w(300.0)
+        .child(icon(&icons::FILE_TEXT, 13.0).shrink().color(t.text2))
+        .child(
+            text(file.name.clone())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(t.text)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere(),
+        )
+        .child(
+            text(human_size(file.size))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(t.text3)
+                .shrink(),
+        )
+}
+
 pub(crate) fn user_row(
     s: &App,
     t: &Theme,
     k: &rune_kit::Kit,
     prompt: &str,
     images: &[crate::state::SentImage],
+    files: &[crate::state::SentFile],
     index: usize,
 ) -> El {
     let mut bubble = col()
@@ -146,6 +204,13 @@ pub(crate) fn user_row(
         .self_end()
         .radius(14.0)
         .fill(t.bubble);
+    if !files.is_empty() {
+        let mut strip = col().key(format!("user-files-{index}")).gap(space::S2);
+        for (n, file) in files.iter().enumerate() {
+            strip = strip.child(sent_file_chip(t, file, n, index));
+        }
+        bubble = bubble.child(strip.px(space::S3).pt(space::S2));
+    }
     if !images.is_empty() {
         const IMAGES_PER_ROW: usize = 3;
         let mut strip = col().key(format!("user-images-{index}")).gap(space::S2);

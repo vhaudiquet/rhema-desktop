@@ -201,6 +201,7 @@ impl RemoteConnection {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
         prompt_id: u64,
     ) {
         let id = match session.as_deref() {
@@ -228,6 +229,7 @@ impl RemoteConnection {
         if !self.send(crate::state::Cmd::Submit {
             prompt,
             images,
+            files,
             session: Some(id.clone()),
             prompt_id,
             generation: None,

@@ -341,6 +341,7 @@ fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
         Cmd::Submit {
             prompt,
             images,
+            files,
             prompt_id,
             ..
         } => {
@@ -350,9 +351,18 @@ fn command_event(turn_pending: bool, command: &Cmd) -> Option<UiEvent> {
                 .iter()
                 .filter_map(|image| rhema_acp_client::state::SentImage::from_image(image).ok())
                 .collect();
+            let files = files
+                .iter()
+                .map(|file| rhema_acp_client::state::SentFile {
+                    name: file.name.clone(),
+                    mime: file.mime.clone(),
+                    size: file.size,
+                })
+                .collect();
             Some(UiEvent::PromptSubmitted {
                 prompt: prompt.clone(),
                 sent,
+                files,
                 defer: turn_pending,
                 id: *prompt_id,
             })
@@ -661,6 +671,7 @@ mod tests {
         let message = WireMessage::Command(Cmd::Submit {
             prompt: "look".into(),
             images: vec![image],
+            files: Vec::new(),
             session: None,
             prompt_id: 0,
             generation: Some(42),
@@ -688,6 +699,66 @@ mod tests {
     }
 
     #[test]
+    fn wire_round_trip_preserves_file_attachments() {
+        let message = WireMessage::Command(Cmd::Submit {
+            prompt: "watch".into(),
+            images: Vec::new(),
+            files: vec![rhema_acp_client::state::PromptFile {
+                name: "demo.mp4".to_owned(),
+                path: "/home/u/demo.mp4".to_owned(),
+                mime: "video/mp4".to_owned(),
+                size: 4_000_000,
+                b64: Some("aGVsbG8=".to_owned()),
+            }],
+            session: None,
+            prompt_id: 7,
+            generation: None,
+        });
+        let mut bytes = Vec::new();
+        write_wire(&mut bytes, &message).unwrap();
+        let mut reader = Cursor::new(bytes);
+        let WireMessage::Command(Cmd::Submit {
+            files, prompt_id, ..
+        }) = read_wire(&mut reader).unwrap()
+        else {
+            panic!("expected a submit command");
+        };
+        assert_eq!(prompt_id, 7);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "demo.mp4");
+        assert_eq!(files[0].b64.as_deref(), Some("aGVsbG8="));
+    }
+
+    #[test]
+    fn submit_event_carries_the_file_chips() {
+        let event = command_event(
+            false,
+            &Cmd::Submit {
+                prompt: "look".into(),
+                images: Vec::new(),
+                files: vec![rhema_acp_client::state::PromptFile {
+                    name: "report.pdf".to_owned(),
+                    path: "/report.pdf".to_owned(),
+                    mime: "application/pdf".to_owned(),
+                    size: 12,
+                    b64: None,
+                }],
+                session: None,
+                prompt_id: 3,
+                generation: None,
+            },
+        )
+        .unwrap();
+        let UiEvent::PromptSubmitted { files, id, .. } = event else {
+            panic!("expected a submit event");
+        };
+        assert_eq!(id, 3);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "report.pdf");
+        assert_eq!(files[0].size, 12);
+    }
+
+    #[test]
     fn submit_event_preserves_the_prompt_and_inline_image() {
         let image =
             rhema_core::message::Image::new(rhema_core::message::ImageMediaType::Png, "aGVsbG8=");
@@ -696,6 +767,7 @@ mod tests {
             &Cmd::Submit {
                 prompt: "look".into(),
                 images: vec![image],
+                files: Vec::new(),
                 session: None,
                 prompt_id: 0,
                 generation: None,

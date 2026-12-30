@@ -574,7 +574,7 @@ fn replay_keeps_user_images_in_their_message_bubble() {
     let rows = shared.core().replay.take().unwrap_or_default();
     assert_eq!(rows.len(), 1);
     match &rows[0] {
-        Row::User { text, images } => {
+        Row::User { text, images, .. } => {
             assert_eq!(text, "look at this");
             assert_eq!(images.len(), 1);
             assert_eq!(images[0].b64, "aGVsbG8=");
@@ -672,11 +672,11 @@ fn submit_marks_busy_before_the_command_is_queued() {
         stopped: Mutex::new(None),
         shutdown_lock: Mutex::new(()),
     };
-    acp.submit("hi".to_owned(), Vec::new());
+    acp.submit("hi".to_owned(), Vec::new(), Vec::new());
     assert!(busy.load(Ordering::Relaxed));
     assert!(matches!(rx.try_recv(), Ok(Cmd::Submit { .. })));
     drop(rx);
-    acp.submit("again".to_owned(), Vec::new());
+    acp.submit("again".to_owned(), Vec::new(), Vec::new());
     assert!(!busy.load(Ordering::Relaxed));
 }
 
@@ -764,7 +764,7 @@ fn cancel_preserves_steered_acceptances_for_the_old_idle() {
     assert_eq!(shared.core().sessions["s"].accepted, 3);
 
     // A new prompt can arrive before the cancelled chain's Idle.
-    acp.submit("new prompt".to_owned(), Vec::new());
+    acp.submit("new prompt".to_owned(), Vec::new(), Vec::new());
     assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::Submit { .. })));
     assert_eq!(shared.core().sessions["s"].accepted, 4);
     on_update(
@@ -1545,7 +1545,7 @@ async fn a_missing_mcp_method_disables_settings_without_closing_the_connection()
             .any(|event| matches!(event, UiEvent::McpFailed { .. }))
     );
 
-    acp.submit("hi".to_owned(), Vec::new());
+    acp.submit("hi".to_owned(), Vec::new(), Vec::new());
     assert!(
         wait_for(&rx, &mut seen, |seen| {
             seen.iter()
@@ -1757,7 +1757,7 @@ async fn the_client_runs_a_v2_session_end_to_end() {
     assert_eq!(listed[1].workspace.as_deref(), Some(Path::new("/other")));
 
     // One turn: the stream brackets the turn, the text lands.
-    acp.submit("hi".to_owned(), Vec::new());
+    acp.submit("hi".to_owned(), Vec::new(), Vec::new());
     assert!(
         wait_for(&rx, &mut seen, |seen| {
             acp.busy.load(Ordering::Relaxed)
@@ -1785,7 +1785,7 @@ async fn the_client_runs_a_v2_session_end_to_end() {
     );
 
     // A second turn on the same session.
-    acp.submit("more".to_owned(), Vec::new());
+    acp.submit("more".to_owned(), Vec::new(), Vec::new());
     assert!(
         wait_for(&rx, &mut seen, |seen| {
             seen.iter().any(|event| {
@@ -1917,7 +1917,7 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
     assert!(!acp.shared.core().images_supported);
     let session = SessionId::new("plain-1");
 
-    acp.submit("first".to_owned(), Vec::new());
+    acp.submit("first".to_owned(), Vec::new(), Vec::new());
     let (text, responder, cx) = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
         .await
         .expect("the first prompt arrived")
@@ -1937,7 +1937,7 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
         )),
     );
 
-    acp.submit("second".to_owned(), Vec::new());
+    acp.submit("second".to_owned(), Vec::new(), Vec::new());
     assert!(
         tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
             .await
@@ -2009,7 +2009,7 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
     );
 
     // Cancel drops the local parked queue as well as the active turn.
-    acp.submit("third".to_owned(), Vec::new());
+    acp.submit("third".to_owned(), Vec::new(), Vec::new());
     let (text, responder, cx) = tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
         .await
         .expect("the third prompt arrived")
@@ -2020,7 +2020,7 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
         &session,
         SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new())),
     );
-    acp.submit("cancelled".to_owned(), Vec::new());
+    acp.submit("cancelled".to_owned(), Vec::new(), Vec::new());
     assert!(
         tokio::time::timeout(Duration::from_millis(100), prompt_rx.recv())
             .await
@@ -2062,6 +2062,7 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
             rhema_core::message::ImageMediaType::Png,
             "aGVsbG8=".to_owned(),
         )],
+        Vec::new(),
     );
     let mut image_seen = Vec::new();
     assert!(wait_for(&ui_rx, &mut image_seen, |seen| {
@@ -2412,7 +2413,7 @@ async fn new_session_and_other_session_prompts_run_during_a_pending_turn() {
     assert_eq!(next_session.load(Ordering::Relaxed), 2);
 
     // The draft creates its session when the first prompt arrives.
-    acp.submit("first".to_owned(), Vec::new());
+    acp.submit("first".to_owned(), Vec::new(), Vec::new());
     let (session_one, text_one, responder_one, cx_one) =
         tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
             .await
@@ -2443,7 +2444,7 @@ async fn new_session_and_other_session_prompts_run_during_a_pending_turn() {
 
     // A prompt on the new draft creates its session concurrently
     // with the first turn.
-    acp.submit("second".to_owned(), Vec::new());
+    acp.submit("second".to_owned(), Vec::new(), Vec::new());
     let (session_two, text_two, responder_two, cx_two) =
         tokio::time::timeout(Duration::from_secs(2), prompt_rx.recv())
             .await

@@ -498,6 +498,8 @@ pub struct SavedDraft {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SavedDraftImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SavedDraftFile>,
     /// The project a temporary new-conversation draft belongs to. Saved
     /// session drafts leave it empty and use their session's workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,6 +512,16 @@ pub struct SavedDraftImage {
     pub name: String,
     pub media: rhema_core::message::ImageMediaType,
     pub b64: String,
+}
+
+/// One pending composer file as saved on disk: its path only, so a
+/// linked video never doubles on disk.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedDraftFile {
+    pub name: String,
+    pub path: PathBuf,
+    pub mime: String,
+    pub size: u64,
 }
 
 /// Reads the prefs file; missing or unreadable is default.
@@ -974,6 +986,7 @@ mod prefs_tests {
             SavedDraft {
                 text: "one".into(),
                 images: Vec::new(),
+                files: Vec::new(),
                 workspace: None,
             },
         );
@@ -983,6 +996,7 @@ mod prefs_tests {
             SavedDraft {
                 text: "two".into(),
                 images: Vec::new(),
+                files: Vec::new(),
                 workspace: None,
             },
         );
@@ -1063,6 +1077,7 @@ mod prefs_tests {
                     media: rhema_core::message::ImageMediaType::Png,
                     b64: "aGVsbG8=".to_owned(),
                 }],
+                files: Vec::new(),
                 workspace: None,
             },
         )]);
@@ -1140,23 +1155,26 @@ mod profile_tests {
     fn adding_an_instance_of_another_kind_drops_the_saved_model() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config_in(dir.path());
-        cfg.doc
-            .settings
-            .set_for_profile(None, |profile| {
-                profile.instances
-                    .insert("GLM".to_owned(), instance("zai"));
-                profile.provider = Some("zai".to_owned());
-                profile.instance = Some("GLM".to_owned());
-                profile.model = Some("glm-5.3-flash".to_owned());
-            });
+        cfg.doc.settings.set_for_profile(None, |profile| {
+            profile.instances.insert("GLM".to_owned(), instance("zai"));
+            profile.provider = Some("zai".to_owned());
+            profile.instance = Some("GLM".to_owned());
+            profile.model = Some("glm-5.3-flash".to_owned());
+        });
         cfg.save_locked().unwrap();
         cfg.add_instance("ChatGPT", "chatgpt", "", "").unwrap();
 
         let profile = cfg.profile();
         assert_eq!(profile.instance.as_deref(), Some("ChatGPT"));
         assert_eq!(profile.provider.as_deref(), Some("chatgpt"));
-        assert_eq!(profile.model, None, "the zai model cannot resolve on chatgpt");
-        assert!(profile.instances.contains_key("GLM"), "the old instance stays");
+        assert_eq!(
+            profile.model, None,
+            "the zai model cannot resolve on chatgpt"
+        );
+        assert!(
+            profile.instances.contains_key("GLM"),
+            "the old instance stays"
+        );
         assert_eq!(cfg.default_model(), None);
     }
 
@@ -1164,15 +1182,12 @@ mod profile_tests {
     fn adding_an_instance_of_the_same_kind_keeps_the_model() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config_in(dir.path());
-        cfg.doc
-            .settings
-            .set_for_profile(None, |profile| {
-                profile.instances
-                    .insert("GLM".to_owned(), instance("zai"));
-                profile.provider = Some("zai".to_owned());
-                profile.instance = Some("GLM".to_owned());
-                profile.model = Some("glm-5.3-flash".to_owned());
-            });
+        cfg.doc.settings.set_for_profile(None, |profile| {
+            profile.instances.insert("GLM".to_owned(), instance("zai"));
+            profile.provider = Some("zai".to_owned());
+            profile.instance = Some("GLM".to_owned());
+            profile.model = Some("glm-5.3-flash".to_owned());
+        });
         cfg.save_locked().unwrap();
         cfg.add_instance("GLM Backup", "zai", "", "").unwrap();
 
@@ -1185,17 +1200,15 @@ mod profile_tests {
     fn removing_the_active_instance_drops_its_kind_and_model() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config_in(dir.path());
-        cfg.doc
-            .settings
-            .set_for_profile(None, |profile| {
-                profile.instances
-                    .insert("ChatGPT".to_owned(), instance("chatgpt"));
-                profile.instances
-                    .insert("GLM".to_owned(), instance("zai"));
-                profile.provider = Some("chatgpt".to_owned());
-                profile.instance = Some("ChatGPT".to_owned());
-                profile.model = Some("gpt-5.1-codex".to_owned());
-            });
+        cfg.doc.settings.set_for_profile(None, |profile| {
+            profile
+                .instances
+                .insert("ChatGPT".to_owned(), instance("chatgpt"));
+            profile.instances.insert("GLM".to_owned(), instance("zai"));
+            profile.provider = Some("chatgpt".to_owned());
+            profile.instance = Some("ChatGPT".to_owned());
+            profile.model = Some("gpt-5.1-codex".to_owned());
+        });
         cfg.save_locked().unwrap();
         cfg.remove_instance("ChatGPT").unwrap();
 
@@ -1210,17 +1223,15 @@ mod profile_tests {
     fn removing_an_inactive_instance_keeps_the_active_provider() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config_in(dir.path());
-        cfg.doc
-            .settings
-            .set_for_profile(None, |profile| {
-                profile.instances
-                    .insert("ChatGPT".to_owned(), instance("chatgpt"));
-                profile.instances
-                    .insert("GLM".to_owned(), instance("zai"));
-                profile.provider = Some("zai".to_owned());
-                profile.instance = Some("GLM".to_owned());
-                profile.model = Some("glm-5.3-flash".to_owned());
-            });
+        cfg.doc.settings.set_for_profile(None, |profile| {
+            profile
+                .instances
+                .insert("ChatGPT".to_owned(), instance("chatgpt"));
+            profile.instances.insert("GLM".to_owned(), instance("zai"));
+            profile.provider = Some("zai".to_owned());
+            profile.instance = Some("GLM".to_owned());
+            profile.model = Some("glm-5.3-flash".to_owned());
+        });
         cfg.save_locked().unwrap();
         cfg.remove_instance("ChatGPT").unwrap();
 

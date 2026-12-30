@@ -67,7 +67,7 @@ pub(crate) fn main_pane(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(t.ground)
-        // A dropped image file attaches, same as the paperclip pick.
+        // A dropped file attaches, same as the paperclip pick.
         .on_drop_files(|s: &mut App, paths: &[std::path::PathBuf], _tx: &mut Tx| {
             attach_dropped_paths(s, paths);
         })

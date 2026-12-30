@@ -75,6 +75,7 @@ pub fn reveal_user_bubble(
         rows.push(Row::User {
             text: next.prompt,
             images: next.sent,
+            files: next.files,
         });
     }
 }
@@ -114,6 +115,7 @@ pub fn steer_transcript(
         rows.push(Row::User {
             text: next.prompt,
             images: next.sent,
+            files: next.files,
         });
     }
     *live = Some(LiveTurn {
@@ -242,16 +244,18 @@ pub fn record_submission(
     s: &mut BackendState,
     prompt: String,
     sent: Vec<state::SentImage>,
+    files: Vec<state::SentFile>,
     defer: bool,
 ) {
     let id = state::next_prompt_id();
-    record_submission_with_id(s, prompt, sent, defer, id);
+    record_submission_with_id(s, prompt, sent, files, defer, id);
 }
 
 pub fn record_submission_with_id(
     s: &mut BackendState,
     prompt: String,
     sent: Vec<state::SentImage>,
+    files: Vec<state::SentFile>,
     defer: bool,
     id: u64,
 ) {
@@ -266,6 +270,7 @@ pub fn record_submission_with_id(
         &mut active.queued,
         prompt,
         sent,
+        files,
         defer,
         id,
     );
@@ -277,6 +282,7 @@ pub fn submit_transcript(
     queued: &mut Vec<state::QueuedPrompt>,
     prompt: String,
     sent: Vec<state::SentImage>,
+    files: Vec<state::SentFile>,
     defer: bool,
 ) {
     let mut awaiting_id = 0;
@@ -287,6 +293,7 @@ pub fn submit_transcript(
         queued,
         prompt,
         sent,
+        files,
         defer,
         0,
     );
@@ -300,16 +307,23 @@ pub fn submit_transcript_with_id(
     queued: &mut Vec<state::QueuedPrompt>,
     prompt: String,
     sent: Vec<state::SentImage>,
+    files: Vec<state::SentFile>,
     defer: bool,
     id: u64,
 ) {
-    let next = state::QueuedPrompt { prompt, sent, id };
+    let next = state::QueuedPrompt {
+        prompt,
+        sent,
+        files,
+        id,
+    };
     if defer {
         queued.push(next);
     } else {
         rows.push(Row::User {
             text: next.prompt,
             images: next.sent,
+            files: next.files,
         });
         *awaiting_turn = true;
         *awaiting_prompt_id = id;
@@ -487,6 +501,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
         UiEvent::PromptSubmitted {
             prompt,
             sent,
+            files,
             defer,
             id,
         } => {
@@ -497,6 +512,7 @@ pub fn apply_view_event(v: &mut SessionView, event: UiEvent) {
                 &mut v.queued,
                 prompt,
                 sent,
+                files,
                 defer,
                 id,
             );
@@ -1185,6 +1201,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         UiEvent::PromptSubmitted {
             prompt,
             sent,
+            files,
             defer,
             id,
         } => {
@@ -1193,6 +1210,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
                 UiEvent::PromptSubmitted {
                     prompt,
                     sent,
+                    files,
                     defer,
                     id,
                 },
@@ -1607,6 +1625,7 @@ mod tests {
         state.rows.push(Row::User {
             text: "old prompt".into(),
             images: Vec::new(),
+            files: Vec::new(),
         });
         state.live = Some(LiveTurn::default());
         state.running = true;
@@ -1614,6 +1633,7 @@ mod tests {
         state.queued.push(state::QueuedPrompt {
             prompt: "parked".into(),
             sent: Vec::new(),
+            files: Vec::new(),
             id: 0,
         });
         state.notices.push(Notice {
@@ -1679,6 +1699,7 @@ mod tests {
                             vec![Row::User {
                                 text: "first line\nsecond line".into(),
                                 images: Vec::new(),
+                                files: Vec::new(),
                             }]
                         } else {
                             Vec::new()
@@ -1700,7 +1721,7 @@ mod tests {
         assert_eq!(rows[0].title, "first line");
 
         // A fresh conversation appears once its first prompt gives it content.
-        record_submission(&mut state, "hello".into(), Vec::new(), false);
+        record_submission(&mut state, "hello".into(), Vec::new(), Vec::new(), false);
         let rows = state.sidebar_sessions();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].path, std::path::PathBuf::from("new"));
@@ -1728,6 +1749,7 @@ mod tests {
         let first_rows = vec![Row::User {
             text: "first".into(),
             images: Vec::new(),
+            files: Vec::new(),
         }];
 
         apply_event(
@@ -1978,6 +2000,7 @@ mod tests {
                 rows: vec![Row::User {
                     text: "old prompt".into(),
                     images: Vec::new(),
+                    files: Vec::new(),
                 }],
                 checkpoint: Some(path.clone()),
                 cost: 0.0,
@@ -1998,7 +2021,7 @@ mod tests {
 
         // Sending a prompt is a write and moves the date.
         let before = crate::reduce::now_ms();
-        record_submission(&mut state, "next".into(), Vec::new(), false);
+        record_submission(&mut state, "next".into(), Vec::new(), Vec::new(), false);
         assert!(state.active.saved_ms >= before);
         let rows = state.sidebar_sessions();
         assert!(rows[0].saved_ms >= before);
@@ -2020,6 +2043,7 @@ mod tests {
                     rows: vec![Row::User {
                         text: "started".into(),
                         images: Vec::new(),
+                        files: Vec::new(),
                     }],
                     checkpoint: None,
                     cost: 0.0,
@@ -2051,8 +2075,8 @@ mod tests {
     fn prompt_failure_pops_the_awaited_bubble_before_a_same_text_queue_entry() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
-        record_submission(&mut state, "same".into(), Vec::new(), false);
-        record_submission(&mut state, "same".into(), Vec::new(), true);
+        record_submission(&mut state, "same".into(), Vec::new(), Vec::new(), false);
+        record_submission(&mut state, "same".into(), Vec::new(), Vec::new(), true);
         assert!(state.awaiting_turn);
         assert_eq!(state.queued.len(), 1);
         apply_event(
@@ -2072,8 +2096,8 @@ mod tests {
     fn first_prompt_session_loaded_keeps_the_drafts_queued_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = state(dir.path());
-        record_submission(&mut state, "first".into(), Vec::new(), false);
-        record_submission(&mut state, "second".into(), Vec::new(), true);
+        record_submission(&mut state, "first".into(), Vec::new(), Vec::new(), false);
+        record_submission(&mut state, "second".into(), Vec::new(), Vec::new(), true);
         apply_event(
             &mut state,
             UiEvent::SessionEvent {
@@ -2082,6 +2106,7 @@ mod tests {
                     rows: vec![Row::User {
                         text: "first".into(),
                         images: Vec::new(),
+                        files: Vec::new(),
                     }],
                     checkpoint: None,
                     cost: 0.0,
@@ -2110,6 +2135,7 @@ mod tests {
                     rows: vec![Row::User {
                         text: "shown".into(),
                         images: Vec::new(),
+                        files: Vec::new(),
                     }],
                     checkpoint: None,
                     cost: 0.0,
@@ -2128,6 +2154,7 @@ mod tests {
                     rows: vec![Row::User {
                         text: "background".into(),
                         images: Vec::new(),
+                        files: Vec::new(),
                     }],
                     checkpoint: None,
                     cost: 0.0,
@@ -2192,6 +2219,7 @@ mod tests {
                     rows: vec![Row::User {
                         text: "first prompt".into(),
                         images: Vec::new(),
+                        files: Vec::new(),
                     }],
                     checkpoint: None,
                     cost: 0.0,

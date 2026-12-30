@@ -267,13 +267,16 @@ impl Connection {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
         prompt_id: u64,
     ) {
         match self {
             Self::Acp(connection) => {
-                connection.submit_in_with_id(session, prompt, images, prompt_id)
+                connection.submit_in_with_id(session, prompt, images, files, prompt_id)
             }
-            Self::Remote(connection) => connection.submit(session, prompt, images, prompt_id),
+            Self::Remote(connection) => {
+                connection.submit(session, prompt, images, files, prompt_id)
+            }
         }
     }
 
@@ -616,9 +619,10 @@ impl Worker {
                 session,
                 prompt,
                 images,
+                files,
                 prompt_id,
                 ..
-            } => acp.submit(session, prompt, images, prompt_id),
+            } => acp.submit(session, prompt, images, files, prompt_id),
             Cmd::Cancel => acp.cancel(),
             Cmd::SelectSession(session) => acp.select_session(session),
             Cmd::Resume(path) => acp.resume(path.to_string_lossy().into_owned()),

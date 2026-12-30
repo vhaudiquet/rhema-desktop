@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 /// Largest local markdown image accepted from a remote environment.
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Largest file a prompt embeds as base64 bytes, matching the composer's
+/// image cap. Larger files only link their path, which a remote
+/// environment cannot follow, so the composer refuses them there.
+pub const MAX_FILE_BYTES: usize = 15 * 1024 * 1024;
+
 /// A canonical path without Windows' verbatim prefix. `canonicalize`
 /// returns `\\?\C:\...` on Windows, which many tools the agent runs
 /// do not accept, so the ordinary spelling is restored.
@@ -143,6 +148,108 @@ fn file_url_path(path: &str) -> String {
     path.to_owned()
 }
 
+/// A `file://` URI for a local path, with the characters a URI parser
+/// would misread percent-encoded. Non-ASCII bytes ride as UTF-8. On
+/// Windows the path becomes the canonical `file:///C:/dir/file` form.
+pub fn file_uri(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut uri = String::with_capacity(text.len() + 10);
+    uri.push_str("file://");
+    #[cfg(windows)]
+    {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            uri.push('/');
+        }
+    }
+    for byte in text.as_bytes() {
+        // A Windows separator becomes the slash a URI reader expects.
+        #[cfg(windows)]
+        if *byte == b'\\' {
+            uri.push('/');
+            continue;
+        }
+        match byte {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'/'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b'!'
+            | b'$'
+            | b'&'
+            | b'\''
+            | b'('
+            | b')'
+            | b'*'
+            | b'+'
+            | b','
+            | b';'
+            | b'='
+            | b'@'
+            | b':' => uri.push(*byte as char),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    uri
+}
+
+/// The MIME type a file's extension suggests, defaulting to the octet
+/// stream agents save and re-open. The common document, media, data, and
+/// code types cover what an attachment picker offers.
+pub fn mime_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        Some("json") => "application/json",
+        Some("xml") => "application/xml",
+        Some("yaml" | "yml") => "application/yaml",
+        Some("toml") => "application/toml",
+        Some("js" | "mjs" | "cjs") => "text/javascript",
+        Some("ts" | "mts" | "cts") => "text/typescript",
+        Some("css") => "text/css",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log" | "rs" | "py" | "go" | "c" | "h" | "cpp" | "sh" | "rb" | "java") => {
+            "text/plain"
+        }
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("doc") => "application/msword",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("bmp") => "image/bmp",
+        Some("ico") => "image/x-icon",
+        Some("mp4" | "m4v" | "mov") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("wav") => "audio/wav",
+        Some("ogg") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        _ => "application/octet-stream",
+    }
+}
+
 fn clean_source(src: &str) -> &str {
     let src = src.trim();
     src.strip_prefix('<')
@@ -202,6 +309,44 @@ fn hex(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_uri_encodes_the_characters_a_parser_misreads() {
+        assert_eq!(
+            crate::files::file_uri(Path::new("/tmp/report draft.pdf")),
+            "file:///tmp/report%20draft.pdf"
+        );
+        assert_eq!(
+            crate::files::file_uri(Path::new("/tmp/notes+v2.txt")),
+            "file:///tmp/notes+v2.txt"
+        );
+    }
+
+    #[test]
+    fn mime_follows_the_extension() {
+        use std::ffi::OsStr;
+        let mime = |ext: &str| crate::files::mime_for_path(Path::new(&format!("a.{ext}")));
+        assert_eq!(mime("pdf"), "application/pdf");
+        assert_eq!(mime("mp4"), "video/mp4");
+        assert_eq!(mime("CSV"), "text/csv");
+        assert_eq!(
+            mime("docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            mime(OsStr::new("unknownzz").to_str().unwrap()),
+            "application/octet-stream"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_becomes_the_canonical_file_uri() {
+        assert_eq!(
+            crate::files::file_uri(Path::new(r"C:\Users\u\report.pdf")),
+            "file:///C:/Users/u/report.pdf"
+        );
+    }
 
     #[test]
     fn relative_and_absolute_sources_resolve() {

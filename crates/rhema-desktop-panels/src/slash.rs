@@ -962,6 +962,7 @@ mod tests {
         s.active.rows.push(crate::state::Row::User {
             text: "run the parser tests".to_owned(),
             images: Vec::new(),
+            files: Vec::new(),
         });
         dispatch(&mut s, "/retry", &mut tx);
         assert!(matches!(

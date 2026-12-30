@@ -864,6 +864,7 @@ fn another_windows_submit_and_cancel_update_busy_accounting() {
     shared.observe(&UiEvent::PromptSubmitted {
         prompt: "first".into(),
         sent: Vec::new(),
+        files: Vec::new(),
         defer: false,
         id: 0,
     });
@@ -871,6 +872,7 @@ fn another_windows_submit_and_cancel_update_busy_accounting() {
     shared.observe(&UiEvent::PromptSubmitted {
         prompt: "parked".into(),
         sent: Vec::new(),
+        files: Vec::new(),
         defer: true,
         id: 0,
     });
@@ -1067,6 +1069,7 @@ fn close_interrupts_a_queued_writer_to_a_peer_that_is_not_reading() {
                 images: Vec::new(),
                 session: None,
                 prompt_id: 0,
+                files: Vec::new(),
                 generation: None,
             });
             sent_tx.send(sent).unwrap();
@@ -1116,6 +1119,7 @@ fn a_write_failure_and_reader_wakeup_emit_one_failure() {
             images: Vec::new(),
             session: None,
             prompt_id: 0,
+            files: Vec::new(),
             generation: None,
         });
         if let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {

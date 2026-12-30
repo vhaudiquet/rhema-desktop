@@ -27,13 +27,15 @@ use transport::Stream;
 /// that lost the selection race uses SessionLoadedBackground. Wire 8:
 /// a new conversation stays a draft until its first prompt creates its
 /// session. Wire 7: capabilities settings join the snapshot and capability
-/// commands cross the wire. Wire 6 adds NewSessionIn, which starts a
+/// commands cross the wire. Wire 11 carries non-image file attachments in
+/// Submit, so an older broker would silently drop them; bumping retires it
+/// instead. Wire 6 adds NewSessionIn, which starts a
 /// conversation in a project other than the active one. Wire 5 made
 /// profiles join the snapshot and profile commands cross the wire. Wire 4
 /// made FetchCatalog refresh the agent's provider catalogs instead of
 /// re-emitting the model select cached at session start. Bumping the wire
 /// also retires a persistent broker built before that behaviour.
-pub const WIRE_VERSION: u32 = 10;
+pub const WIRE_VERSION: u32 = 11;
 
 /// Six 15 MiB attachments become about 120 MiB after base64 encoding.
 /// Leave room for the rest of a command and for a snapshot carrying them.

@@ -20,7 +20,7 @@ pub enum Action {
     OpenSettingsSection(SettingsSection),
     CancelTurn,
     RefreshConnection,
-    AttachImages,
+    AttachFiles,
     SwitchModel,
     SetEffort(rhema_core::request::ThinkingEffort),
     SetAppearance(Appearance),
@@ -75,13 +75,13 @@ pub fn commands(s: &App) -> Vec<Command> {
     }
     out.push(Command {
         group: "Session",
-        label: "Attach images…".into(),
-        keywords: "attach image file paperclip upload",
+        label: "Attach files…".into(),
+        keywords: "attach image file paperclip upload pdf video document",
         icon: &icons::PAPERCLIP,
         shortcut: None,
         hint: None,
         checked: false,
-        action: Action::AttachImages,
+        action: Action::AttachFiles,
     });
     if s.active_environment().is_some() && !s.environment_connecting {
         out.push(Command {
@@ -342,7 +342,7 @@ pub fn run(s: &mut App, action: Action, tx: &mut Tx) {
             crate::view::cancel(s);
         }
         Action::RefreshConnection => s.refresh_connection(),
-        Action::AttachImages => crate::view::pick_images(s, tx),
+        Action::AttachFiles => crate::view::pick_files(s, tx),
         Action::SwitchModel => switch_model(s),
         Action::SetEffort(effort) => crate::view::select_effort(s, effort),
         Action::SetAppearance(choice) => set_appearance(s, choice),

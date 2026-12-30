@@ -148,7 +148,7 @@ pub(crate) fn composer_cancels(turn_pending: bool, has_prompt: bool) -> bool {
 
 pub(crate) fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let running = s.running;
-    let has_prompt = !s.composer.text.trim().is_empty() || !s.pending.is_empty();
+    let has_prompt = !s.composer.text.trim().is_empty() || s.has_attachments();
     let cancelling = composer_cancels(s.turn_pending(), has_prompt);
     let border = if running { t.border_strong } else { t.accent };
     let placeholder = if s.backend.is_some() {
@@ -200,11 +200,11 @@ pub(crate) fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
     let attach = el()
         .key("attach")
         .role("button")
-        .label("Attach images")
+        .label("Attach files")
         .size(28.0, 28.0)
         .center()
         .radius(radius::SM)
-        .on_press(pick_images)
+        .on_press(pick_files)
         .child(icon(&icons::PAPERCLIP, 14.0).color(if can_attach { t.text2 } else { t.text3 }));
 
     let send_button = el()
@@ -264,12 +264,18 @@ pub(crate) fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                 .border(1.0, border)
                 // The slash completion list opens upward out of the input.
                 .children(crate::slash::popup(s, t, k))
-                .children((!s.pending.is_empty()).then(|| {
+                .children((s.has_attachments()).then(|| {
                     row().key("pending-strip").w_full().gap(space::S2).children(
                         s.pending
                             .iter()
                             .enumerate()
-                            .map(|(n, image)| pending_chip(t, image, n)),
+                            .map(|(n, image)| pending_chip(t, image, n))
+                            .chain(
+                                s.pending_files
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(n, file)| pending_file_chip(t, file, n)),
+                            ),
                     )
                 }))
                 .child(
@@ -283,6 +289,45 @@ pub(crate) fn composer(s: &App, t: &Theme, k: &rune_kit::Kit) -> El {
                         .child(send_button.pb(1.0)),
                 ),
         )
+}
+
+/// One linked file waiting in the composer: its name and size on a
+/// removable chip.
+pub(crate) fn pending_file_chip(t: &Theme, file: &crate::state::PendingFile, n: usize) -> El {
+    let label = format!("Remove {}", file.name);
+    row()
+        .key(format!("pending-file-{n}"))
+        .role("button")
+        .label(label)
+        .items_center()
+        .gap(space::S2)
+        .radius(radius::SM)
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .hover(t.border_strong)
+        .px(space::S2)
+        .py(space::S1)
+        .max_w(240.0)
+        .on_press(move |s: &mut App| {
+            s.pending_files.remove(n);
+            crate::persist_drafts(s);
+        })
+        .child(icon(&icons::FILE_TEXT, 13.0).shrink().color(t.text2))
+        .child(
+            text(file.name.clone())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(t.text)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere(),
+        )
+        .child(
+            text(crate::view::rows::human_size(file.size))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(t.text3)
+                .shrink(),
+        )
+        .child(icon(&icons::X, 9.0).shrink().color(t.text3))
 }
 
 /// One picked image waiting in the composer: its thumbnail with a

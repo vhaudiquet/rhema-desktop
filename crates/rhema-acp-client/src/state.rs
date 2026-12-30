@@ -15,10 +15,15 @@ use crate::config::Cfg;
 /// folds them in here. History rows come from a resumed session.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Row {
-    /// A prompt the user sent, with any images the turn carries.
+    /// A prompt the user sent, with any images and linked files the turn
+    /// carries.
     User {
         text: String,
         images: Vec<SentImage>,
+        /// Non-image files the prompt links or embeds. Older peers omit
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<SentFile>,
     },
     /// The model's markdown.
     Assistant { text: String, streaming: bool },
@@ -39,6 +44,9 @@ pub enum Row {
 pub struct QueuedPrompt {
     pub prompt: String,
     pub sent: Vec<SentImage>,
+    /// Non-image files the prompt links or embeds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SentFile>,
     /// The desktop submission this queued bubble belongs to. Older peers
     /// omit it; matching then falls back to the prompt text.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -259,6 +267,15 @@ impl SentImage {
     }
 }
 
+/// One non-image file a sent prompt carries, for the transcript chip.
+/// Files display by name, type, and size; no bytes ride back.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SentFile {
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
 /// The inline base64 for one message image, reading a stored image from
 /// its store. Missing bytes are an error instead of an empty image.
 pub fn image_base64(image: &rhema_core::message::Image) -> Result<String, String> {
@@ -266,6 +283,21 @@ pub fn image_base64(image: &rhema_core::message::Image) -> Result<String, String
         .base64()
         .map(|data| data.to_string())
         .map_err(|err| format!("the image attachment is unavailable: {err}"))
+}
+
+/// One non-image file a prompt carries. Small files embed their base64
+/// bytes as an ACP `resource` blob; large local files only reference the
+/// path as a `resource_link`, and the agent reads the file itself.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PromptFile {
+    pub name: String,
+    /// Absolute path on the machine that attached the file.
+    pub path: String,
+    pub mime: String,
+    pub size: u64,
+    /// Base64-encoded bytes, present when the file embeds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b64: Option<String>,
 }
 
 /// Pending previews for a prompt's images.
@@ -990,6 +1022,10 @@ pub enum Cmd {
         prompt: String,
         #[serde(with = "image_vec")]
         images: Vec<rhema_core::message::Image>,
+        /// Non-image files the prompt links or embeds. Older peers omit
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<PromptFile>,
         /// The session the prompt targets. Older windows and brokers omit
         /// it, and the connection falls back to its selected session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1079,6 +1115,10 @@ pub enum UiEvent {
     PromptSubmitted {
         prompt: String,
         sent: Vec<SentImage>,
+        /// Non-image files the prompt links or embeds. Older peers omit
+        /// them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<SentFile>,
         defer: bool,
         /// The desktop submission id, when the sender generated one.
         #[serde(default, skip_serializing_if = "is_zero_u64")]

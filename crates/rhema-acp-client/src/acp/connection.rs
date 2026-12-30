@@ -72,6 +72,7 @@ pub(super) enum Cmd {
         session: String,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
         prompt_id: u64,
     },
     Cancel(String),
@@ -259,17 +260,23 @@ impl Acp {
     /// it into a running turn; otherwise the connection parks it until
     /// Idle. The UI renders its bubble below the live answer until its
     /// own Running update arrives.
-    pub fn submit(&self, prompt: String, images: Vec<rhema_core::message::Image>) {
-        self.submit_with_id(prompt, images, crate::state::next_prompt_id());
+    pub fn submit(
+        &self,
+        prompt: String,
+        images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
+    ) {
+        self.submit_with_id(prompt, images, files, crate::state::next_prompt_id());
     }
 
     pub fn submit_with_id(
         &self,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
         prompt_id: u64,
     ) {
-        self.submit_in_with_id(None, prompt, images, prompt_id);
+        self.submit_in_with_id(None, prompt, images, files, prompt_id);
     }
 
     /// Sends a prompt to a named session, or the selected one when the
@@ -279,8 +286,15 @@ impl Acp {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
     ) {
-        self.submit_in_with_id(session, prompt, images, crate::state::next_prompt_id());
+        self.submit_in_with_id(
+            session,
+            prompt,
+            images,
+            files,
+            crate::state::next_prompt_id(),
+        );
     }
 
     pub fn submit_in_with_id(
@@ -288,6 +302,7 @@ impl Acp {
         session: Option<String>,
         prompt: String,
         images: Vec<rhema_core::message::Image>,
+        files: Vec<crate::state::PromptFile>,
         prompt_id: u64,
     ) {
         let id = session.or_else(|| self.session_id()).unwrap_or_default();
@@ -305,6 +320,7 @@ impl Acp {
                     session: String::new(),
                     prompt,
                     images,
+                    files,
                     prompt_id,
                 })
                 .is_err()
@@ -332,6 +348,7 @@ impl Acp {
                 session: id.clone(),
                 prompt,
                 images,
+                files,
                 prompt_id,
             })
             .is_err()
@@ -926,6 +943,7 @@ pub(super) async fn run_loop(
                         session,
                         prompt,
                         images,
+                        files,
                         prompt_id,
                     } => {
                         let session = if session.is_empty() {
@@ -954,7 +972,7 @@ pub(super) async fn run_loop(
                                 }
                                 Ok(None) => {
                                     match start_session_for_prompt(
-                                        cx, shared, &prompt, &images, prompt_id,
+                                        cx, shared, &prompt, &images, &files, prompt_id,
                                     )
                                     .await
                                     {
@@ -989,7 +1007,7 @@ pub(super) async fn run_loop(
                             parked
                                 .entry(session)
                                 .or_default()
-                                .push_back((prompt, images, prompt_id));
+                                .push_back((prompt, images, files, prompt_id));
                         } else {
                             if !steering_supported {
                                 prompt_active.insert(session.clone());
@@ -1001,6 +1019,7 @@ pub(super) async fn run_loop(
                                 session,
                                 prompt,
                                 images,
+                                files,
                                 prompt_id,
                                 &prompt_done_tx,
                             );

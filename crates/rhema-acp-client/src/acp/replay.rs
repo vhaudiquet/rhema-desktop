@@ -32,6 +32,7 @@ pub(super) fn replay_row(core: &mut Core, id: &str, user: bool) -> Option<usize>
         Row::User {
             text: String::new(),
             images: Vec::new(),
+            files: Vec::new(),
         }
     } else {
         Row::Assistant {
@@ -124,7 +125,11 @@ pub(super) fn replay_user_message(
         let Some(rows) = core.replay.as_mut() else {
             return;
         };
-        rows[index] = Row::User { text, images };
+        rows[index] = Row::User {
+            text,
+            images,
+            files: Vec::new(),
+        };
     }
 }
 

@@ -34,11 +34,25 @@ impl PendingImage {
     }
 }
 
+/// One non-image file waiting in the composer. Only the reference is
+/// held: the path is read when the prompt sends, so a linked video or
+/// spreadsheet never sits in memory.
+#[derive(Debug, Clone)]
+pub struct PendingFile {
+    pub name: String,
+    /// Absolute path on this machine.
+    pub path: std::path::PathBuf,
+    pub mime: String,
+    pub size: u64,
+}
+
 /// The composer's per-session draft, saved while a session is hidden.
 #[derive(Debug, Clone, Default)]
 pub struct ComposerDraft {
     pub composer: TextEdit,
     pub pending: Vec<PendingImage>,
+    /// Non-image files, referenced by path.
+    pub files: Vec<PendingFile>,
     /// The project a temporary draft belongs to; session drafts use their
     /// session's workspace and leave this empty.
     pub workspace: Option<std::path::PathBuf>,
@@ -883,6 +897,8 @@ pub struct App {
     pub focused_once: bool,
     pub test_prompt: Option<String>,
     pub pending: Vec<PendingImage>,
+    /// Non-image files waiting beside `pending`, referenced by path.
+    pub pending_files: Vec<PendingFile>,
     /// Unsent composer text and attachments, keyed by session id. Temporary
     /// new-conversation drafts use `draft:` keys and vanish when emptied.
     pub drafts: HashMap<String, ComposerDraft>,
@@ -976,6 +992,11 @@ impl DerefMut for App {
 }
 
 impl App {
+    /// Whether the composer holds any attachment: images or files.
+    pub fn has_attachments(&self) -> bool {
+        !self.pending.is_empty() || !self.pending_files.is_empty()
+    }
+
     /// The draft key or session id this window currently shows.
     pub fn view_key(&self) -> Option<String> {
         self.active_session
@@ -991,8 +1012,8 @@ impl App {
         let has_row = |rows: &[SessionRow], key: &str| {
             rows.iter().any(|row| row.path.to_string_lossy() == key)
         };
-        let has_content = |composer: &TextEdit, pending: &[PendingImage]| {
-            !composer.text.trim().is_empty() || !pending.is_empty()
+        let has_content = |composer: &TextEdit, pending: &[PendingImage], files: &[PendingFile]| {
+            !composer.text.trim().is_empty() || !pending.is_empty() || !files.is_empty()
         };
         let title = |text: &str| {
             text.lines()
@@ -1008,7 +1029,7 @@ impl App {
         let mut extra = Vec::new();
         if self.active_session.is_none()
             && let Some(key) = self.active_draft.as_deref()
-            && has_content(&self.composer, &self.pending)
+            && has_content(&self.composer, &self.pending, &self.pending_files)
             && !has_row(&rows, key)
         {
             extra.push(SessionRow {
@@ -1023,7 +1044,7 @@ impl App {
             .drafts
             .iter()
             .filter(|(key, draft)| {
-                is_temp_draft_key(key) && has_content(&draft.composer, &draft.pending)
+                is_temp_draft_key(key) && has_content(&draft.composer, &draft.pending, &draft.files)
             })
             .map(|(key, _)| key)
             .collect();
@@ -1070,10 +1091,12 @@ impl App {
         let active = self.active_session.as_deref() == Some(id)
             || (self.active_session.is_none() && self.active_draft.as_deref() == Some(id));
         if active {
-            return !self.composer.text.trim().is_empty() || !self.pending.is_empty();
+            return !self.composer.text.trim().is_empty() || self.has_attachments();
         }
         self.drafts.get(id).is_some_and(|draft| {
-            !draft.composer.text.trim().is_empty() || !draft.pending.is_empty()
+            !draft.composer.text.trim().is_empty()
+                || !draft.pending.is_empty()
+                || !draft.files.is_empty()
         })
     }
 

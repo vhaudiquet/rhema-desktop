@@ -7,11 +7,12 @@ use std::sync::Arc;
 use agent_client_protocol::ErrorCode as AcpErrorCode;
 use agent_client_protocol::v2::ConnectionTo;
 use agent_client_protocol::v2::schema::{
-    ContentBlock, ImageContent, ListSessionsRequest, ListSessionsResponse, NewSessionRequest,
-    NewSessionResponse, PromptRequest, ResumeSessionRequest, ResumeSessionResponse,
-    SessionConfigId, SessionConfigOption, SessionConfigOptionValue, SessionConfigValueId,
-    SessionInfo, SessionStatusRequest, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, TextContent,
+    BlobResourceContents, ContentBlock, EmbeddedResource, EmbeddedResourceResource, ImageContent,
+    ListSessionsRequest, ListSessionsResponse, NewSessionRequest, NewSessionResponse,
+    PromptRequest, ResourceLink, ResumeSessionRequest, ResumeSessionResponse, SessionConfigId,
+    SessionConfigOption, SessionConfigOptionValue, SessionConfigValueId, SessionInfo,
+    SessionStatusRequest, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse,
+    TextContent,
 };
 use anyhow::Result;
 use rhema_core::request::ThinkingEffort;
@@ -29,15 +30,29 @@ use super::state::{
 };
 use super::updates::{emit_backend, emit_catalog_rows, publish_activity};
 
+/// The transcript chips for a prompt's files.
+fn sent_files(files: &[crate::state::PromptFile]) -> Vec<crate::state::SentFile> {
+    files
+        .iter()
+        .map(|file| crate::state::SentFile {
+            name: file.name.clone(),
+            mime: file.mime.clone(),
+            size: file.size,
+        })
+        .collect()
+}
+
 /// Runs one prompt request off the command loop, so session changes,
 /// cancellation, and other sessions' prompts are handled while a turn
 /// streams. The outcome comes back through `done`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_prompt(
     cx: &ConnectionTo<agent_client_protocol::Agent>,
     shared: &Arc<Shared>,
     session: String,
     prompt: String,
     images: Vec<rhema_core::message::Image>,
+    files: Vec<crate::state::PromptFile>,
     prompt_id: u64,
     done: &tokio::sync::mpsc::UnboundedSender<(String, bool)>,
 ) {
@@ -52,7 +67,7 @@ pub(super) fn spawn_prompt(
     {
         Err(error.to_owned())
     } else {
-        match prompt_blocks(&prompt, &images) {
+        match prompt_blocks(&prompt, &images, &files) {
             Ok(blocks) => Ok(cx
                 .send_request(PromptRequest::new(session.clone(), blocks))
                 .block_task()),
@@ -88,10 +103,14 @@ pub(super) fn spawn_prompt(
 }
 
 /// The content blocks for one prompt. An image whose bytes cannot be read
-/// fails the prompt instead of sending an empty image.
+/// fails the prompt instead of sending an empty image. A file with bytes
+/// embeds as a `resource` blob, which agents turn into their native
+/// document or text form; a file without bytes only links its path as a
+/// `resource_link`, and an agent sharing the filesystem reads it.
 fn prompt_blocks(
     prompt: &str,
     images: &[rhema_core::message::Image],
+    files: &[crate::state::PromptFile],
 ) -> std::result::Result<Vec<ContentBlock>, String> {
     let mut blocks = Vec::new();
     if !prompt.is_empty() {
@@ -102,6 +121,27 @@ fn prompt_blocks(
             crate::state::image_base64(image)?,
             image.media_type.as_str(),
         )));
+    }
+    for file in files {
+        match &file.b64 {
+            Some(b64) => blocks.push(ContentBlock::Resource(EmbeddedResource::new(
+                EmbeddedResourceResource::BlobResourceContents(
+                    BlobResourceContents::new(
+                        b64.clone(),
+                        crate::files::file_uri(std::path::Path::new(&file.path)),
+                    )
+                    .mime_type(file.mime.clone()),
+                ),
+            ))),
+            None => blocks.push(ContentBlock::ResourceLink(
+                ResourceLink::new(
+                    file.name.clone(),
+                    crate::files::file_uri(std::path::Path::new(&file.path)),
+                )
+                .mime_type(file.mime.clone())
+                .size(file.size),
+            )),
+        }
     }
     Ok(blocks)
 }
@@ -124,7 +164,7 @@ pub(super) fn start_parked_prompt(
     let next = parked
         .get_mut(session)
         .and_then(std::collections::VecDeque::pop_front);
-    let Some((prompt, images, prompt_id)) = next else {
+    let Some((prompt, images, files, prompt_id)) = next else {
         return;
     };
     prompt_active.insert(session.to_owned());
@@ -135,6 +175,7 @@ pub(super) fn start_parked_prompt(
         session.to_owned(),
         prompt,
         images,
+        files,
         prompt_id,
         done,
     );
@@ -489,6 +530,7 @@ pub(super) async fn start_session_for_prompt(
     shared: &Shared,
     prompt: &str,
     images: &[rhema_core::message::Image],
+    files: &[crate::state::PromptFile],
     prompt_id: u64,
 ) -> Option<String> {
     if !images.is_empty() && !shared.core().images_supported {
@@ -647,6 +689,7 @@ pub(super) async fn start_session_for_prompt(
     let rows = vec![Row::User {
         text: prompt.to_owned(),
         images: sent,
+        files: sent_files(files),
     }];
     let checkpoint = Some(PathBuf::from(&id));
     let event = if still_selected {
@@ -1069,5 +1112,75 @@ pub(super) async fn switch_effort(
                 NoticeKind::Error,
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod file_blocks_tests {
+    use super::*;
+
+    #[test]
+    fn an_embedded_file_becomes_a_resource_blob() {
+        let files = vec![crate::state::PromptFile {
+            name: "report.pdf".to_owned(),
+            path: "/home/u/report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            size: 4,
+            b64: Some("aGVsbG8=".to_owned()),
+        }];
+        let blocks = prompt_blocks("summarize", &[], &files).unwrap();
+        assert_eq!(blocks.len(), 2, "the text and the file");
+        let ContentBlock::Resource(resource) = &blocks[1] else {
+            panic!("expected an embedded resource, got {:?}", blocks[1]);
+        };
+        let EmbeddedResourceResource::BlobResourceContents(blob) = &resource.resource else {
+            panic!("expected blob contents");
+        };
+        assert_eq!(blob.blob, "aGVsbG8=");
+        assert_eq!(
+            blob.mime_type.as_ref().map(AsRef::as_ref),
+            Some("application/pdf")
+        );
+        assert_eq!(blob.uri, "file:///home/u/report.pdf");
+    }
+
+    #[test]
+    fn a_path_only_file_becomes_a_resource_link() {
+        let files = vec![crate::state::PromptFile {
+            name: "demo.mp4".to_owned(),
+            path: "/home/u/demo.mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            size: 4_000_000,
+            b64: None,
+        }];
+        let blocks = prompt_blocks("", &[], &files).unwrap();
+        assert_eq!(blocks.len(), 1);
+        let ContentBlock::ResourceLink(link) = &blocks[0] else {
+            panic!("expected a resource link");
+        };
+        assert_eq!(link.name, "demo.mp4");
+        assert_eq!(link.uri, "file:///home/u/demo.mp4");
+        assert_eq!(
+            link.mime_type.as_ref().map(AsRef::as_ref),
+            Some("video/mp4")
+        );
+        assert_eq!(link.size, Some(4_000_000));
+    }
+
+    #[test]
+    fn file_blocks_follow_the_text_and_images() {
+        let image =
+            rhema_core::message::Image::new(rhema_core::message::ImageMediaType::Png, "aGVsbG8=");
+        let files = vec![crate::state::PromptFile {
+            name: "notes.txt".to_owned(),
+            path: "/notes.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            size: 4,
+            b64: Some("aGVsbG8=".to_owned()),
+        }];
+        let blocks = prompt_blocks("look", &[image], &files).unwrap();
+        assert!(matches!(&blocks[0], ContentBlock::Text(_)));
+        assert!(matches!(&blocks[1], ContentBlock::Image(_)));
+        assert!(matches!(&blocks[2], ContentBlock::Resource(_)));
     }
 }

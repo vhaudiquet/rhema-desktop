@@ -316,7 +316,8 @@ pub(crate) fn demo_rows(s: &mut App) {
         Row::User {
             text: "The parser test flakes on CI about one run in five, and it only shows up when the runner is slow enough that the retry countdown reaches zero before the assertion lands. Find it and fix it.".into(),
             images: demo_images(),
-        },
+            files: Vec::new(),
+            },
         Row::Assistant {
             text: "Looking at the retry ladder first, then the test itself.".into(),
             streaming: false,
@@ -388,7 +389,8 @@ pub(crate) fn demo_rows(s: &mut App) {
         Row::User {
             text: "Ship it.".into(),
             images: Vec::new(),
-        },
+            files: Vec::new(),
+            },
         Row::Assistant {
             text: "Committed as `parser: hold the retry attempt across re-entry` \u{2014} the flake was the stale attempt, the fix one line.".into(),
             streaming: false,
@@ -587,6 +589,7 @@ pub fn scenes() -> &'static [PanelScene] {
             hidden.rows.push(Row::User {
                 text: "Keep the remote broker alive across reconnects".into(),
                 images: Vec::new(),
+                files: Vec::new(),
             });
             s.open_sessions.insert("remote-running".into(), hidden);
         }),
@@ -695,6 +698,7 @@ pub fn scenes() -> &'static [PanelScene] {
             s.queued.push(state::QueuedPrompt {
                 prompt: "Now run the parser tests and show me the result.".into(),
                 sent: Vec::new(),
+                files: Vec::new(),
                 id: 1,
             });
         }),
@@ -855,6 +859,39 @@ pub fn scenes() -> &'static [PanelScene] {
             s.palette.show();
             s.palette.filter.replace_text("settings");
         }),
+        ("file-chips", |s: &mut App| {
+            demo_rows(s);
+            // The last turn links files, the way a prompt carrying a
+            // report and a recording reads. The demo's closing answer
+            // makes way for the pair.
+            let _ = s.rows.pop();
+            s.rows.push(Row::Assistant {
+                text: "Resumed with three files linked.".into(),
+                streaming: false,
+            });
+            s.rows.push(Row::User {
+                text: "Read the report and the CI log, then watch the recording of the flake."
+                    .into(),
+                images: Vec::new(),
+                files: vec![
+                    state::SentFile {
+                        name: "retry-analysis.pdf".into(),
+                        mime: "application/pdf".into(),
+                        size: 1_284_112,
+                    },
+                    state::SentFile {
+                        name: "ci-run-4482.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 18_422,
+                    },
+                    state::SentFile {
+                        name: "retry-trace.mp4".into(),
+                        mime: "video/mp4".into(),
+                        size: 41_620_000,
+                    },
+                ],
+            });
+        }),
         ("attachments", |s: &mut App| {
             demo_rows(s);
             // A picked image waiting in the composer's strip.
@@ -867,6 +904,13 @@ pub fn scenes() -> &'static [PanelScene] {
                 b64: b64.clone(),
                 preview: rune::Pixels::new(),
             });
+            // A linked file waits beside it, named rather than thumbnailed.
+            s.pending_files.push(crate::state::PendingFile {
+                name: "retry-trace.mp4".into(),
+                path: "/home/dev/recordings/retry-trace.mp4".into(),
+                mime: "video/mp4".into(),
+                size: 41_620_000,
+            });
             // The sent turn's own image renders in the bubble once
             // setup hydrates previews.
             s.rows.insert(
@@ -874,7 +918,12 @@ pub fn scenes() -> &'static [PanelScene] {
                 Row::User {
                     text: "Here is the screenshot. The dark strip under the title bar should not be there.".into(),
                     images: vec![crate::state::SentImage::pending(b64)],
-                },
+                    files: vec![state::SentFile {
+                        name: "ci-log.txt".into(),
+                        mime: "text/plain".into(),
+                        size: 18_422,
+                    }],
+                    },
             );
             // A multi-line command shows as one ellipsized line.
             s.rows.insert(

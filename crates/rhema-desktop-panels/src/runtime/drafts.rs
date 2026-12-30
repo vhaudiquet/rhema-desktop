@@ -2,8 +2,12 @@
 
 use super::*;
 
-pub(crate) fn has_draft_content(text: &str, pending: &[state::PendingImage]) -> bool {
-    !text.trim().is_empty() || !pending.is_empty()
+pub(crate) fn has_draft_content(
+    text: &str,
+    pending: &[state::PendingImage],
+    files: &[state::PendingFile],
+) -> bool {
+    !text.trim().is_empty() || !pending.is_empty() || !files.is_empty()
 }
 
 /// Converts one saved draft into the window's composer state.
@@ -20,9 +24,20 @@ pub(crate) fn draft_from_saved(saved: config::SavedDraft) -> state::ComposerDraf
             preview: rune::Pixels::new(),
         })
         .collect();
+    let files = saved
+        .files
+        .into_iter()
+        .map(|file| state::PendingFile {
+            name: file.name,
+            path: file.path,
+            mime: file.mime,
+            size: file.size,
+        })
+        .collect();
     state::ComposerDraft {
         composer,
         pending,
+        files,
         workspace: saved.workspace,
     }
 }
@@ -31,6 +46,7 @@ pub(crate) fn draft_from_saved(saved: config::SavedDraft) -> state::ComposerDraf
 pub(crate) fn saved_from_parts(
     text: &str,
     pending: &[state::PendingImage],
+    files: &[state::PendingFile],
     workspace: Option<std::path::PathBuf>,
 ) -> config::SavedDraft {
     config::SavedDraft {
@@ -43,6 +59,15 @@ pub(crate) fn saved_from_parts(
                 b64: image.b64.clone(),
             })
             .collect(),
+        files: files
+            .iter()
+            .map(|file| config::SavedDraftFile {
+                name: file.name.clone(),
+                path: file.path.clone(),
+                mime: file.mime.clone(),
+                size: file.size,
+            })
+            .collect(),
         workspace,
     }
 }
@@ -52,18 +77,19 @@ pub(crate) fn saved_from_parts(
 pub(crate) fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config::SavedDraft> {
     let mut drafts = std::collections::BTreeMap::new();
     for (id, draft) in &s.drafts {
-        if has_draft_content(&draft.composer.text, &draft.pending) {
+        if has_draft_content(&draft.composer.text, &draft.pending, &draft.files) {
             drafts.insert(
                 id.clone(),
                 saved_from_parts(
                     &draft.composer.text,
                     &draft.pending,
+                    &draft.files,
                     draft.workspace.clone(),
                 ),
             );
         }
     }
-    if has_draft_content(&s.composer.text, &s.pending) {
+    if has_draft_content(&s.composer.text, &s.pending, &s.pending_files) {
         let key = s.active_session.clone().or_else(|| s.active_draft.clone());
         if let Some(id) = key {
             let workspace = state::is_temp_draft_key(&id).then(|| {
@@ -75,7 +101,7 @@ pub(crate) fn saved_drafts(s: &App) -> std::collections::BTreeMap<String, config
             });
             drafts.insert(
                 id,
-                saved_from_parts(&s.composer.text, &s.pending, workspace),
+                saved_from_parts(&s.composer.text, &s.pending, &s.pending_files, workspace),
             );
         }
     }
@@ -130,6 +156,7 @@ pub(crate) fn record_submission(
     s: &mut App,
     prompt: String,
     sent: Vec<state::SentImage>,
+    files: Vec<state::SentFile>,
     defer: bool,
     id: u64,
 ) {
@@ -137,6 +164,7 @@ pub(crate) fn record_submission(
         &mut s.backend_state,
         prompt,
         sent,
+        files,
         defer,
         id,
     );
@@ -145,7 +173,7 @@ pub(crate) fn stash_draft(s: &mut App, id: Option<&str>, current_workspace: &std
     let Some(id) = id else {
         return;
     };
-    if !has_draft_content(&s.composer.text, &s.pending) {
+    if !has_draft_content(&s.composer.text, &s.pending, &s.pending_files) {
         s.drafts.remove(id);
         return;
     }
@@ -160,6 +188,7 @@ pub(crate) fn stash_draft(s: &mut App, id: Option<&str>, current_workspace: &std
         state::ComposerDraft {
             composer: std::mem::take(&mut s.composer),
             pending: std::mem::take(&mut s.pending),
+            files: std::mem::take(&mut s.pending_files),
             workspace,
         },
     );
@@ -169,5 +198,6 @@ pub(crate) fn restore_draft(s: &mut App, id: Option<&str>) {
     let draft = id.and_then(|id| s.drafts.remove(id)).unwrap_or_default();
     s.composer = draft.composer;
     s.pending = draft.pending;
+    s.pending_files = draft.files;
     crate::view::hydrate_pending_previews(s);
 }
