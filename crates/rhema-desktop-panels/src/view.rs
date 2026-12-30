@@ -218,13 +218,28 @@ fn content_kit(s: &App, k: &rune_kit::Kit) -> rune_kit::Kit {
 }
 
 /// A message's markdown, with its pictures resolved from the session's
-/// workspace and a press opening the full-window preview.
+/// workspace, a press on a picture opening the full-window preview, and
+/// a press on a link copying its URL (http(s) links also open in the
+/// browser).
 fn markdown(s: &App, text: &str, reference: &str) -> Markdown {
     let text = crate::gallery::link_images(text);
     let mut m = Markdown::new(text)
         .selectable(true)
         .wrap_code(true)
-        .wrap_anywhere(true);
+        .wrap_anywhere(true)
+        // A press copies the link's destination, and an http(s) link
+        // also opens in the browser; other schemes stay copy-only.
+        .on_link_tx(|s: &mut App, url: &str, tx: &mut Tx| {
+            tx.copy(url);
+            if (url.starts_with("http://") || url.starts_with("https://"))
+                && let Err(err) = tx.open_url(url)
+            {
+                s.notices.push(crate::state::Notice {
+                    text: format!("Could not open the browser: {err}"),
+                    kind: crate::state::NoticeKind::Error,
+                });
+            }
+        });
     if let Some(cache) = s.images.clone() {
         let images = s.markdown_images.clone();
         let workspace = s.cfg.workspace.clone();
