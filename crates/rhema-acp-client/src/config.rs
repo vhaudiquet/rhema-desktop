@@ -268,9 +268,17 @@ impl Cfg {
                 .context("cannot store the API key in the secret store")?;
             instance.secret_ref = Some(id);
         }
+        // The added instance becomes the active provider. A model saved
+        // for the previous kind cannot resolve on the new one ("ChatGPT/
+        // glm-5.3-flash"), so drop it and let the picker offer the new
+        // instance's catalog. The same kind keeps its model.
+        let previous_kind = self.profile().provider;
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |profile| {
+                if previous_kind.as_deref() != Some(kind) {
+                    profile.model = None;
+                }
                 profile.instances.insert(name.to_owned(), instance);
                 profile.provider = Some(kind.to_owned());
                 profile.instance = Some(name.to_owned());
@@ -284,9 +292,16 @@ impl Cfg {
         let _guard = self.lock_and_reload()?;
         let secrets = self.home.secret_store();
         let mut profile = self.profile();
+        let was_active = profile.instance.as_deref() == Some(name);
         let removed_secret = profile
             .remove_instance(name)
             .and_then(|instance| instance.secret_ref);
+        // Losing the active instance loses the active provider: its kind
+        // and saved model must not outlive it.
+        if was_active {
+            profile.provider = None;
+            profile.model = None;
+        }
         self.doc
             .settings
             .set_for_profile(Some(&self.profile_name), |stored| {
@@ -1108,6 +1123,111 @@ mod profile_tests {
             cfg.default_model().as_deref(),
             Some("anthropic/claude-sonnet")
         );
+    }
+
+    fn instance(kind: &str) -> ProviderInstance {
+        ProviderInstance {
+            provider: kind.to_owned(),
+            api_key: None,
+            secret_ref: None,
+            base_url: None,
+            api: None,
+            upstream: None,
+        }
+    }
+
+    #[test]
+    fn adding_an_instance_of_another_kind_drops_the_saved_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.doc
+            .settings
+            .set_for_profile(None, |profile| {
+                profile.instances
+                    .insert("GLM".to_owned(), instance("zai"));
+                profile.provider = Some("zai".to_owned());
+                profile.instance = Some("GLM".to_owned());
+                profile.model = Some("glm-5.3-flash".to_owned());
+            });
+        cfg.save_locked().unwrap();
+        cfg.add_instance("ChatGPT", "chatgpt", "", "").unwrap();
+
+        let profile = cfg.profile();
+        assert_eq!(profile.instance.as_deref(), Some("ChatGPT"));
+        assert_eq!(profile.provider.as_deref(), Some("chatgpt"));
+        assert_eq!(profile.model, None, "the zai model cannot resolve on chatgpt");
+        assert!(profile.instances.contains_key("GLM"), "the old instance stays");
+        assert_eq!(cfg.default_model(), None);
+    }
+
+    #[test]
+    fn adding_an_instance_of_the_same_kind_keeps_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.doc
+            .settings
+            .set_for_profile(None, |profile| {
+                profile.instances
+                    .insert("GLM".to_owned(), instance("zai"));
+                profile.provider = Some("zai".to_owned());
+                profile.instance = Some("GLM".to_owned());
+                profile.model = Some("glm-5.3-flash".to_owned());
+            });
+        cfg.save_locked().unwrap();
+        cfg.add_instance("GLM Backup", "zai", "", "").unwrap();
+
+        let profile = cfg.profile();
+        assert_eq!(profile.instance.as_deref(), Some("GLM Backup"));
+        assert_eq!(profile.model.as_deref(), Some("glm-5.3-flash"));
+    }
+
+    #[test]
+    fn removing_the_active_instance_drops_its_kind_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.doc
+            .settings
+            .set_for_profile(None, |profile| {
+                profile.instances
+                    .insert("ChatGPT".to_owned(), instance("chatgpt"));
+                profile.instances
+                    .insert("GLM".to_owned(), instance("zai"));
+                profile.provider = Some("chatgpt".to_owned());
+                profile.instance = Some("ChatGPT".to_owned());
+                profile.model = Some("gpt-5.1-codex".to_owned());
+            });
+        cfg.save_locked().unwrap();
+        cfg.remove_instance("ChatGPT").unwrap();
+
+        let profile = cfg.profile();
+        assert_eq!(profile.instance, None);
+        assert_eq!(profile.provider, None, "the active provider is gone");
+        assert_eq!(profile.model, None);
+        assert!(profile.instances.contains_key("GLM"));
+    }
+
+    #[test]
+    fn removing_an_inactive_instance_keeps_the_active_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_in(dir.path());
+        cfg.doc
+            .settings
+            .set_for_profile(None, |profile| {
+                profile.instances
+                    .insert("ChatGPT".to_owned(), instance("chatgpt"));
+                profile.instances
+                    .insert("GLM".to_owned(), instance("zai"));
+                profile.provider = Some("zai".to_owned());
+                profile.instance = Some("GLM".to_owned());
+                profile.model = Some("glm-5.3-flash".to_owned());
+            });
+        cfg.save_locked().unwrap();
+        cfg.remove_instance("ChatGPT").unwrap();
+
+        let profile = cfg.profile();
+        assert_eq!(profile.instance.as_deref(), Some("GLM"));
+        assert_eq!(profile.provider.as_deref(), Some("zai"));
+        assert_eq!(profile.model.as_deref(), Some("glm-5.3-flash"));
     }
 
     #[test]
