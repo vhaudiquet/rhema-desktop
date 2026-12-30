@@ -13,10 +13,10 @@
 Unicode True
 
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !define VERSION "0.1.1"
 !endif
 !ifndef VERSIONQUAD
-  !define VERSIONQUAD "0.1.0.0"
+  !define VERSIONQUAD "0.1.1.0"
 !endif
 !ifndef BINARY
   !error "BINARY must name the built rhema-desktop.exe"
