@@ -730,9 +730,8 @@ pub(super) async fn handshake(
     resume_on_start: Option<&str>,
     draft_seed: Option<&DraftSeed>,
 ) -> std::result::Result<(), String> {
-    let client_capabilities = agent_client_protocol::v2::schema::ClientCapabilities::new().meta(
-        super::air::air_client_meta(),
-    );
+    let client_capabilities = agent_client_protocol::v2::schema::ClientCapabilities::new()
+        .meta(super::air::air_client_meta());
     let initialize: InitializeResponse = cx
         .send_request(
             InitializeRequest::new(

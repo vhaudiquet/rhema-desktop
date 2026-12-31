@@ -14,8 +14,8 @@ use crate::state::{LiveActivity, ModelRow, NoticeKind, Row, UiEvent};
 use super::connection::Cmd;
 use super::parsing::{
     FieldPatch, agent_commands, air_content_text, air_tool_badge, effort_from_options,
-    effort_options, exit_code, id_string, into_value, is_automatic_notice, model_card,
-    model_parts, patch, select_of, select_options, text_of,
+    effort_options, exit_code, id_string, into_value, is_automatic_notice, model_card, model_parts,
+    patch, select_of, select_options, text_of,
 };
 use super::replay::{replay_chunk, replay_tool, replay_user_message};
 use super::state::{Shared, model_value, session};

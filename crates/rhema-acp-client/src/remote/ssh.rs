@@ -183,4 +183,3 @@ pub(crate) fn upload_broker(environment: &RemoteEnvironment, bytes: &[u8]) -> Re
     }
     Ok(())
 }
-

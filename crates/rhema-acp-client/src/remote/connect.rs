@@ -13,6 +13,13 @@ pub fn connect(
 ) -> Result<(RemoteConnection, String, PathBuf)> {
     environment.validate()?;
     let (remote_socket, remote_home) = launch_broker(environment)?;
-    let transport = forward(handle, environment, &remote_socket, events, waker, generation)?;
+    let transport = forward(
+        handle,
+        environment,
+        &remote_socket,
+        events,
+        waker,
+        generation,
+    )?;
     Ok((transport, remote_socket, remote_home))
 }

@@ -43,10 +43,7 @@ pub(super) fn air_client_meta() -> serde_json::Map<String, serde_json::Value> {
         "version": 1,
         "capabilities": AIR_CLIENT_CAPABILITIES,
     });
-    serde_json::Map::from_iter([(
-        "jetbrains".to_owned(),
-        serde_json::json!({ "air": air }),
-    )])
+    serde_json::Map::from_iter([("jetbrains".to_owned(), serde_json::json!({ "air": air }))])
 }
 
 /// Reads the agent's `_meta.jetbrains.air` from the initialize response.
@@ -71,8 +68,10 @@ pub(super) fn air_capabilities(
     else {
         return AirCapabilities::default();
     };
-    let served: std::collections::HashSet<&str> =
-        served.iter().filter_map(serde_json::Value::as_str).collect();
+    let served: std::collections::HashSet<&str> = served
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
     let declared: std::collections::HashSet<&str> =
         AIR_CLIENT_CAPABILITIES.iter().copied().collect();
     let active = |name: &str| served.contains(name) && declared.contains(name);
@@ -220,7 +219,10 @@ mod tests {
             .and_then(|j| j.get("air"))
             .and_then(serde_json::Value::as_object)
             .unwrap();
-        assert_eq!(air.get("version").and_then(serde_json::Value::as_u64), Some(1));
+        assert_eq!(
+            air.get("version").and_then(serde_json::Value::as_u64),
+            Some(1)
+        );
         let caps: Vec<&str> = air
             .get("capabilities")
             .and_then(serde_json::Value::as_array)
@@ -385,9 +387,7 @@ mod tests {
         });
         let report = parse_file_change_report(&value).unwrap();
         assert_eq!(report.files, vec!["src/main.rs", "src/lib.rs"]);
-        assert!(
-            parse_file_change_report(&serde_json::json!({"files": "not-an-array"})).is_none()
-        );
+        assert!(parse_file_change_report(&serde_json::json!({"files": "not-an-array"})).is_none());
     }
 
     #[test]
@@ -399,9 +399,7 @@ mod tests {
         let failure = parse_session_failure(&value).unwrap();
         assert_eq!(failure.severity, "error");
         assert_eq!(failure.message, "model overloaded");
-        assert!(
-            parse_session_failure(&serde_json::json!({"severity": "error"})).is_none()
-        );
+        assert!(parse_session_failure(&serde_json::json!({"severity": "error"})).is_none());
     }
 
     #[test]

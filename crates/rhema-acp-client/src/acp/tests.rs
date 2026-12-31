@@ -262,7 +262,8 @@ fn air_diff_patch_extracted_when_capability_active() {
     };
     let (shared, rx) = test_shared_with_air(air);
 
-    let patch_text = "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ b/foo.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let patch_text =
+        "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ b/foo.txt\n@@ -1 +1 @@\n-old\n+new\n";
     let diff_meta = air_meta_map(serde_json::json!({
         "version": 1,
         "diffPatch": {
@@ -374,8 +375,14 @@ fn air_file_change_report_emitted_as_notice() {
         .expect("the file change report arrived as a notice");
     match event {
         UiEvent::Notice(title, kind) => {
-            assert!(title.contains("src/main.rs"), "notice lists changed files: {title}");
-            assert!(title.contains("src/lib.rs"), "notice lists changed files: {title}");
+            assert!(
+                title.contains("src/main.rs"),
+                "notice lists changed files: {title}"
+            );
+            assert!(
+                title.contains("src/lib.rs"),
+                "notice lists changed files: {title}"
+            );
             assert_eq!(kind, NoticeKind::Info);
         }
         other => panic!("expected Notice, got {}", event_kind(&other)),
@@ -1936,10 +1943,7 @@ fn missing_and_unknown_extension_metadata_disables_only_rhema_features() {
 fn missing_and_unknown_air_metadata_disables_air_features() {
     assert_eq!(air_capabilities(None), AirCapabilities::default());
     let meta = |value| {
-        serde_json::Map::from_iter([(
-            "jetbrains".to_owned(),
-            serde_json::json!({ "air": value }),
-        )])
+        serde_json::Map::from_iter([("jetbrains".to_owned(), serde_json::json!({ "air": value }))])
     };
     // Correct version and capabilities activate only the declared intersection.
     assert_eq!(
@@ -2635,8 +2639,7 @@ async fn the_client_declares_air_and_stores_the_negotiated_capabilities() {
     let workspace = dir.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     let (agent_end, client_end) = Channel::duplex();
-    let (init_tx, mut init_rx) =
-        tokio::sync::mpsc::unbounded_channel::<InitializeRequest>();
+    let (init_tx, mut init_rx) = tokio::sync::mpsc::unbounded_channel::<InitializeRequest>();
     tokio::spawn(async move {
         let result: Result<(), agent_client_protocol::Error> = Agent
             .v2()

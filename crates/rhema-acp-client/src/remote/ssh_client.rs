@@ -69,8 +69,7 @@ impl Destination {
 
         // Load ~/.ssh/config if present. Unreadable or missing files are
         // not errors; we fall back to defaults.
-        let config =
-            SshConfig::parse_default_file(ParseRule::ALLOW_UNKNOWN_FIELDS).ok();
+        let config = SshConfig::parse_default_file(ParseRule::ALLOW_UNKNOWN_FIELDS).ok();
         let params = config.as_ref().map(|c| c.query(host_str));
 
         let host = params
@@ -166,10 +165,7 @@ impl SshClient {
 
     /// Tries each authentication source in order: resolved identity files,
     /// the SSH agent, then default key paths.
-    async fn authenticate(
-        handle: &mut Handle<ClientHandler>,
-        dest: &Destination,
-    ) -> Result<bool> {
+    async fn authenticate(handle: &mut Handle<ClientHandler>, dest: &Destination) -> Result<bool> {
         // 1. Identity files (environment override + config IdentityFile).
         for path in &dest.identity_files {
             if let Ok(key) = keys::load_secret_key(path, None) {
@@ -225,19 +221,14 @@ impl SshClient {
     /// `AgentClient` implements `russh::Signer`, so it can be passed
     /// directly to `authenticate_publickey_with`.
     #[cfg(unix)]
-    async fn try_agent(
-        handle: &mut Handle<ClientHandler>,
-        dest: &Destination,
-    ) -> Result<bool> {
+    async fn try_agent(handle: &mut Handle<ClientHandler>, dest: &Destination) -> Result<bool> {
         use keys::agent::client::AgentClient;
 
         let mut agent = match &dest.identity_agent {
-            Some(socket) if socket != "none" => {
-                match AgentClient::connect_uds(socket).await {
-                    Ok(client) => client,
-                    Err(_) => return Ok(false),
-                }
-            }
+            Some(socket) if socket != "none" => match AgentClient::connect_uds(socket).await {
+                Ok(client) => client,
+                Err(_) => return Ok(false),
+            },
             _ => match AgentClient::connect_env().await {
                 Ok(client) => client,
                 Err(_) => return Ok(false),
@@ -258,12 +249,7 @@ impl SshClient {
             };
             let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
             if let Ok(auth) = handle
-                .authenticate_publickey_with(
-                    dest.user.clone(),
-                    public_key,
-                    hash_alg,
-                    &mut agent,
-                )
+                .authenticate_publickey_with(dest.user.clone(), public_key, hash_alg, &mut agent)
                 .await
                 && auth.success()
             {
@@ -339,10 +325,7 @@ impl SshClient {
     }
 
     /// Opens a direct-streamlocal channel to a remote Unix socket.
-    pub(crate) async fn open_streamlocal(
-        &self,
-        socket_path: &str,
-    ) -> Result<Channel<Msg>> {
+    pub(crate) async fn open_streamlocal(&self, socket_path: &str) -> Result<Channel<Msg>> {
         self.handle
             .channel_open_direct_streamlocal(socket_path)
             .await

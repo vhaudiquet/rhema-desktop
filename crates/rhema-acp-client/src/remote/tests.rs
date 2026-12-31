@@ -456,7 +456,10 @@ fn a_missing_broker_is_uploaded_to_remote_local_bin() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_ne!(installed.metadata().unwrap().permissions().mode() & 0o111, 0);
+        assert_ne!(
+            installed.metadata().unwrap().permissions().mode() & 0o111,
+            0
+        );
     }
     assert_eq!(
         std::fs::read_dir(installed.parent().unwrap())
@@ -641,7 +644,10 @@ fn private_forward_directories_are_not_shared() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(first.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            first.path().metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }
 
@@ -658,8 +664,11 @@ fn folder_listing_reads_only_remote_directories() {
     let quoted = temp.path().join("weird ' dir");
     std::fs::create_dir_all(quoted.join("child")).unwrap();
 
-    let output =
-        run_script_locally(&folder_list_script(&home.to_string_lossy()), &home, "/usr/bin:/bin");
+    let output = run_script_locally(
+        &folder_list_script(&home.to_string_lossy()),
+        &home,
+        "/usr/bin:/bin",
+    );
     assert!(output.status.success());
     let mut names: Vec<String> = output
         .stdout
