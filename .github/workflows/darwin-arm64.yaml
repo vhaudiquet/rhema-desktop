@@ -44,6 +44,25 @@ jobs:
       - name: Assert an arm64 host
         run: test "$(uname -m)" = arm64
 
+      # The hosted image carries tens of gigabytes this job never
+      # touches: a second (often third) Xcode and every simulator
+      # runtime. The v0.1.1 run died in hdiutil with "no space left on
+      # device" after the build pushed the image's remaining free disk
+      # under the DMG's working space. Reclaim the unused toolchains
+      # before building; the active Xcode stays, the toolchain's xcrun
+      # resolves through it.
+      - name: Free disk space
+        run: |
+          keep="$(xcode-select -p)"
+          keep="${keep%/Contents/Developer}"
+          for app in /Applications/Xcode*.app; do
+            if [ "$app" != "$keep" ]; then
+              rm -rf "$app"
+            fi
+          done
+          rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/*
+          df -h /
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build
@@ -85,6 +104,11 @@ jobs:
           cp LICENSE dist/broker/
           tar -czf dist/rhema-broker-darwin-arm64.tar.gz -C dist/broker \
             rhema-broker LICENSE
+          # Both tarballs carry their binaries now, and the DMG step
+          # below needs only the desktop binary. The build tree is dead
+          # weight that competes with hdiutil for disk; drop it before
+          # the image is created.
+          rm -rf target
           bash .gitea/scripts/package-macos-dmg.sh \
             --binary dist/desktop/rhema-desktop \
             --version "$version" \
