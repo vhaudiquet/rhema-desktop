@@ -1,16 +1,16 @@
-//! Remote environments reached through OpenSSH socket forwarding.
+//! Remote environments reached through a native Rust SSH client.
 //! Unix desktops forward from a local Unix socket; Windows forwards
 //! from a loopback TCP port to the remote Unix socket.
 //!
 //! A remote `rhema-broker` owns the ACP client and conversation.
 //! This module starts that broker and carries one desktop-protocol attachment.
-//! Dropping the attachment kills the local `ssh` forward, not the broker.
+//! Dropping the attachment kills the local SSH forward, not the broker.
 
 #![forbid(unsafe_code)]
 
-use std::io::{BufReader, Read as _, Write as _};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -49,6 +49,7 @@ mod folders;
 mod forward;
 mod launcher;
 mod ssh;
+mod ssh_client;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -59,7 +60,7 @@ use connection::spawn_writer;
 #[cfg(test)]
 use environment::default_environment_icon;
 #[cfg(all(test, unix))]
-use folders::list_folders_using;
+use folders::folder_list_script;
 use forward::*;
 use launcher::{broker_installer_script, install_script, launcher_script};
 use ssh::*;

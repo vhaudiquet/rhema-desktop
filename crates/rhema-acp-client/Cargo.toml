@@ -13,8 +13,11 @@ path = "src/lib.rs"
 rhema-broker-protocol = { path = "../rhema-broker-protocol" }
 anyhow = "1"
 base64 = "0.22"
+russh = "0.67"
+ssh-key = { version = "0.7", features = ["encryption", "ed25519", "rsa", "ecdsa"] }
+ssh2-config = "0.10"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 # The client drives a `rhema acp` subprocess. v2's schema is
 # unstable in the SDK, gated like the agent's own adapter gates it.
 agent-client-protocol = { version = "5.6", features = [

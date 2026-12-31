@@ -1,45 +1,11 @@
 //! SSH command execution and remote broker launch, stop and install.
+//! Uses the native russh client instead of shelling out to the ssh binary.
 
 use super::*;
+use ssh_client::{SshClient, block_on_ssh};
 
-/// The SSH executable, overridable for tests and nonstandard installations.
-pub(crate) fn ssh_binary() -> PathBuf {
-    std::env::var_os("RHEMA_DESKTOP_SSH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ssh"))
-}
-
-/// Applies the noninteractive options shared by the launcher and forward.
-pub(crate) fn ssh_command(environment: &RemoteEnvironment) -> Command {
-    ssh_command_using(&ssh_binary(), environment)
-}
-
-pub(crate) fn ssh_command_using(ssh: &Path, environment: &RemoteEnvironment) -> Command {
-    let mut command = Command::new(ssh);
-    command
-        .arg("-T")
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=10")
-        .arg("-o")
-        .arg("ExitOnForwardFailure=yes")
-        .arg("-o")
-        .arg("ServerAliveInterval=15")
-        .arg("-o")
-        .arg("ServerAliveCountMax=3");
-    if let Some(port) = environment.port {
-        command.arg("-p").arg(port.to_string());
-    }
-    if let Some(identity) = &environment.identity_file {
-        command.arg("-i").arg(identity);
-    }
-    command
-}
-
-/// Runs one remote command without letting a blocked pipe hold the worker.
-/// Optional input is streamed to stdin, which keeps the upload on the same
-/// authenticated SSH connection and avoids a separate scp dependency.
+/// Runs one remote command over a native SSH connection.
+/// Optional input is streamed to stdin on the same authenticated connection.
 pub(crate) fn run_ssh(
     environment: &RemoteEnvironment,
     script: &str,
@@ -47,91 +13,11 @@ pub(crate) fn run_ssh(
     timeout: Duration,
     operation: &str,
 ) -> Result<Output> {
-    run_ssh_using(
-        &ssh_binary(),
-        environment,
-        script,
-        input,
-        timeout,
-        operation,
-    )
-}
-
-pub(crate) fn run_ssh_using(
-    ssh: &Path,
-    environment: &RemoteEnvironment,
-    script: &str,
-    input: Option<Vec<u8>>,
-    timeout: Duration,
-    operation: &str,
-) -> Result<Output> {
-    let mut command = ssh_command_using(ssh, environment);
-    command
-        .arg("-o")
-        .arg("ClearAllForwardings=yes")
-        .arg(&environment.host)
-        .arg(script)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    let mut child = command
-        .spawn()
-        .context("cannot run ssh; install OpenSSH or set RHEMA_DESKTOP_SSH")?;
-    let input_thread = match (child.stdin.take(), input) {
-        (Some(mut stdin), Some(bytes)) => Some(std::thread::spawn(move || stdin.write_all(&bytes))),
-        (stdin, _) => {
-            drop(stdin);
-            None
-        }
-    };
-    let stdout = child
-        .stdout
-        .take()
-        .expect("the remote command pipes stdout");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("the remote command pipes stderr");
-    let out_thread = std::thread::spawn(move || read_bytes(stdout));
-    let err_thread = std::thread::spawn(move || read_bytes(stderr));
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("cannot wait for {operation}"))?
-        {
-            break status;
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_thread.join();
-            let _ = err_thread.join();
-            if let Some(thread) = input_thread {
-                let _ = thread.join();
-            }
-            bail!("{operation} timed out");
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    let input_error = input_thread
-        .and_then(|thread| thread.join().ok())
-        .and_then(|result| result.err());
-    if status.success()
-        && let Some(error) = input_error
-    {
-        bail!("{operation} could not send its input: {error}");
-    }
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
+    block_on_ssh(async {
+        let client = SshClient::connect(environment).await?;
+        let result = client.exec(script, input, timeout, operation).await;
+        let _ = client.disconnect().await;
+        result
     })
 }
 
@@ -237,6 +123,7 @@ pub(crate) fn stop_broker(environment: &RemoteEnvironment) -> Result<()> {
     }
     Ok(())
 }
+
 /// The distribution channel base remote broker installers fetch from.
 /// `RHEMA_DIST_BASE` overrides it, matching the installers, so tests,
 /// mirrors, and airgapped caches point the app at the same host.
@@ -247,17 +134,8 @@ pub(crate) fn dist_base() -> String {
         .unwrap_or_else(|| "https://get.rhema.rs".to_owned());
     base.trim_end_matches('/').to_owned()
 }
-pub(crate) fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
-    install_broker_using(&ssh_binary(), environment)
-}
 
-/// Installs the broker on the remote host. A host with no broker (or one
-/// from an incompatible wire build) is provisioned by running the broker
-/// channel's installer there, which detects the host's platform and
-/// installs `rhema` too when it is missing. `RHEMA_DESKTOP_BROKER` names
-/// an explicit file (a local build or an airgapped copy); the desktop
-/// uploads that binary instead for hosts the channel cannot reach.
-pub(crate) fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) -> Result<()> {
+pub(crate) fn install_broker(environment: &RemoteEnvironment) -> Result<()> {
     if let Some(path) = std::env::var_os("RHEMA_DESKTOP_BROKER").filter(|path| !path.is_empty()) {
         let path = PathBuf::from(path);
         let bytes = std::fs::read(&path).with_context(|| {
@@ -266,18 +144,13 @@ pub(crate) fn install_broker_using(ssh: &Path, environment: &RemoteEnvironment) 
                 path.display()
             )
         })?;
-        return upload_broker(ssh, environment, &bytes);
+        return upload_broker(environment, &bytes);
     }
-    install_broker_with(ssh, environment, &dist_base())
+    install_broker_with(environment, &dist_base())
 }
 
-pub(crate) fn install_broker_with(
-    ssh: &Path,
-    environment: &RemoteEnvironment,
-    base: &str,
-) -> Result<()> {
-    let output = run_ssh_using(
-        ssh,
+pub(crate) fn install_broker_with(environment: &RemoteEnvironment, base: &str) -> Result<()> {
+    let output = run_ssh(
         environment,
         &broker_installer_script(base),
         None,
@@ -294,13 +167,8 @@ pub(crate) fn install_broker_with(
     Ok(())
 }
 
-pub(crate) fn upload_broker(
-    ssh: &Path,
-    environment: &RemoteEnvironment,
-    bytes: &[u8],
-) -> Result<()> {
-    let output = run_ssh_using(
-        ssh,
+pub(crate) fn upload_broker(environment: &RemoteEnvironment, bytes: &[u8]) -> Result<()> {
+    let output = run_ssh(
         environment,
         &install_script(),
         Some(bytes.to_vec()),
@@ -315,8 +183,4 @@ pub(crate) fn upload_broker(
     }
     Ok(())
 }
-pub(crate) fn read_bytes(mut reader: impl std::io::Read) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let _ = reader.read_to_end(&mut bytes);
-    bytes
-}
+

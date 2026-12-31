@@ -702,6 +702,7 @@ impl Worker {
         let (acp, workspace, workspace_home, socket_path) = match environment {
             Some(environment) => {
                 let (connection, socket_path, workspace_home) = crate::remote::connect(
+                    handle,
                     &environment,
                     self.events.clone(),
                     self.waker.clone(),
