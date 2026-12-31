@@ -3,8 +3,11 @@
 //! run launcher and installer scripts locally via `sh -c`.
 
 use super::*;
+#[cfg(unix)]
 use std::io::Write as _;
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
 // Between fork and exec, a child holds its parent's socket peers open.
