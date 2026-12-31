@@ -50,6 +50,9 @@ struct Destination {
     host: String,
     port: u16,
     identity_files: Vec<PathBuf>,
+    /// SSH agent socket path. Only read by `try_agent`, which is
+    /// Unix-only (russh's agent client uses Unix domain sockets).
+    #[cfg(unix)]
     identity_agent: Option<String>,
 }
 
@@ -103,6 +106,7 @@ impl Destination {
             }
         }
 
+        #[cfg(unix)]
         let identity_agent = params
             .as_ref()
             .and_then(|p| p.identity_agent.clone())
@@ -113,6 +117,7 @@ impl Destination {
             host,
             port,
             identity_files,
+            #[cfg(unix)]
             identity_agent,
         })
     }
