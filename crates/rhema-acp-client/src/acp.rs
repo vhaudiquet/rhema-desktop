@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod air;
 mod connection;
 mod parsing;
 mod replay;

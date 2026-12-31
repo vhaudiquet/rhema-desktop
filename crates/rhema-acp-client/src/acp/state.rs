@@ -104,6 +104,8 @@ pub(super) struct Core {
     /// Negotiated Rhema extensions. Missing metadata leaves both false.
     pub(super) steering_supported: bool,
     pub(super) mcp_supported: bool,
+    /// Negotiated JetBrains AIR extensions. Missing metadata leaves all false.
+    pub(super) air: super::air::AirCapabilities,
     /// MCP requests are concurrent; only the newest response may render.
     pub(super) mcp_next_id: u64,
     pub(super) mcp_applied_id: u64,

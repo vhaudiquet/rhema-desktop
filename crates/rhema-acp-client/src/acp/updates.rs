@@ -13,9 +13,9 @@ use crate::state::{LiveActivity, ModelRow, NoticeKind, Row, UiEvent};
 
 use super::connection::Cmd;
 use super::parsing::{
-    FieldPatch, agent_commands, effort_from_options, effort_options, exit_code, id_string,
-    into_value, is_automatic_notice, model_card, model_parts, patch, select_of, select_options,
-    text_content, text_of,
+    FieldPatch, agent_commands, air_content_text, air_tool_badge, effort_from_options,
+    effort_options, exit_code, id_string, into_value, is_automatic_notice, model_card,
+    model_parts, patch, select_of, select_options, text_of,
 };
 use super::replay::{replay_chunk, replay_tool, replay_user_message};
 use super::state::{Shared, model_value, session};
@@ -336,6 +336,37 @@ pub(super) fn on_update(shared: &Shared, session: &str, update: SessionUpdate) {
                     });
                 }
             }
+
+            // AIR session-info payloads: agentFileChangeReport and
+            // sessionFailure ride on `_meta.jetbrains.air`.
+            if let MaybeUndefined::Value(meta) = &update.meta {
+                let air = shared.core().air;
+                if air.agent_file_change_report
+                    && let Some(value) = super::air::air_meta(Some(meta), "agentFileChangeReport")
+                    && let Some(report) = super::air::parse_file_change_report(value)
+                    && !report.files.is_empty()
+                {
+                    shared.emit_session(
+                        session,
+                        UiEvent::Notice(
+                            format!("changed: {}", report.files.join(", ")),
+                            NoticeKind::Info,
+                        ),
+                    );
+                }
+                if air.session_failure
+                    && let Some(value) = super::air::air_meta(Some(meta), "sessionFailure")
+                    && let Some(failure) = super::air::parse_session_failure(value)
+                {
+                    let kind = if failure.severity == "error" {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Info
+                    };
+                    shared.emit_session(session, UiEvent::Notice(failure.message, kind));
+                }
+            }
+
             // The activity stamp moved: the sidebar re-reads.
             shared.request_list();
         }
@@ -527,12 +558,52 @@ pub(super) fn tool_update(shared: &Shared, session: &str, update: ToolCallUpdate
         MaybeUndefined::Null => Some(ToolCallStatus::Pending),
         MaybeUndefined::Value(status) => Some(status.clone()),
     };
+
+    // AIR tool-call metadata: commandTitle, subagent, skill, mcp.
+    // These ride on the update's own `_meta.jetbrains.air` namespace.
+    let air_diff_patch_active = shared.core().air.diff_patch;
+    let (air_command_title, air_badge) = match &update.meta {
+        MaybeUndefined::Value(meta) => {
+            let command_title = super::air::air_meta(Some(meta), "commandTitle")
+                .and_then(super::air::parse_command_title);
+            let badge = air_tool_badge(Some(meta));
+            (command_title, badge)
+        }
+        _ => (None, None),
+    };
+
     let name = patch(update.name.clone());
-    let title = patch(update.title.clone());
+    let mut title = patch(update.title.clone());
+    // AIR commandTitle is a fallback when the standard title is absent
+    // or blank: it carries the shell command's description.
+    if let Some(command_title) = air_command_title {
+        let needs_title = match &title {
+            FieldPatch::Omitted => true,
+            FieldPatch::Value(t) => t.trim().is_empty(),
+            FieldPatch::Clear => true,
+        };
+        if needs_title {
+            title = FieldPatch::Value(command_title);
+        }
+    }
+    // AIR metadata badges (subagent, skill, mcp) are appended to the
+    // title so they surface in the existing tool row rendering without
+    // struct changes. Only applied when a title value is present or
+    // being established; an explicit clear stays clear.
+    if let Some(badge) = air_badge {
+        title = match title {
+            FieldPatch::Value(t) if !t.trim().is_empty() => {
+                FieldPatch::Value(format!("{t} {badge}"))
+            }
+            FieldPatch::Omitted => FieldPatch::Value(badge),
+            other => other,
+        };
+    }
+
     let content = patch(update.content.clone()).map(|blocks| {
         blocks
             .iter()
-            .filter_map(text_content)
+            .filter_map(|block| air_content_text(block, air_diff_patch_active))
             .collect::<Vec<String>>()
     });
     let raw_input = patch(update.raw_input.clone());

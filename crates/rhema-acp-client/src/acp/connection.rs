@@ -730,11 +730,17 @@ pub(super) async fn handshake(
     resume_on_start: Option<&str>,
     draft_seed: Option<&DraftSeed>,
 ) -> std::result::Result<(), String> {
+    let client_capabilities = agent_client_protocol::v2::schema::ClientCapabilities::new().meta(
+        super::air::air_client_meta(),
+    );
     let initialize: InitializeResponse = cx
-        .send_request(InitializeRequest::new(
-            ProtocolVersion::V2,
-            Implementation::new("rhema-desktop", env!("CARGO_PKG_VERSION")),
-        ))
+        .send_request(
+            InitializeRequest::new(
+                ProtocolVersion::V2,
+                Implementation::new("rhema-desktop", env!("CARGO_PKG_VERSION")),
+            )
+            .capabilities(client_capabilities),
+        )
         .block_task()
         .await
         .map_err(|err| format!("initialize: {err}"))?;
@@ -755,6 +761,7 @@ pub(super) async fn handshake(
         .as_ref()
         .is_some_and(|auth| auth.status.is_some());
     let extensions = rhema_capabilities(initialize.meta.as_ref());
+    let air = super::air::air_capabilities(initialize.meta.as_ref());
     if auth_status_supported {
         let auth = cx.send_request(AuthStatusRequest::new()).block_task().await;
         if let Err(err) = auth {
@@ -771,6 +778,7 @@ pub(super) async fn handshake(
         core.images_supported = images_supported;
         core.steering_supported = extensions.steering;
         core.mcp_supported = extensions.mcp;
+        core.air = air;
     }
     if let Some(id) = resume_on_start {
         let resumed = resume_session_request(cx, shared, id.to_owned())

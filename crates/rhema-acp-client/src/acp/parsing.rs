@@ -290,6 +290,76 @@ pub(super) fn text_content(content: &ToolCallContent) -> Option<String> {
     }
 }
 
+/// The text inside a tool call's content, including AIR `diffPatch`
+/// payloads from diff blocks when the capability is negotiated.
+///
+/// Standard ACP diff blocks carry structured changes and optional patch
+/// text natively; the AIR extension additionally puts a Git patch in
+/// `_meta.jetbrains.air.diffPatch` with `oldText`/`newText` as empty
+/// placeholders. When `diff_patch` is active, the AIR patch text is
+/// the payload to render.
+pub(super) fn air_content_text(
+    content: &ToolCallContent,
+    diff_patch_active: bool,
+) -> Option<String> {
+    // Standard text content always wins.
+    if let Some(text) = text_content(content) {
+        return Some(text);
+    }
+    if !diff_patch_active {
+        return None;
+    }
+    // AIR diffPatch on a diff content block.
+    if let ToolCallContent::Diff(diff) = content
+        && let Some(meta) = diff.meta.as_ref()
+        && let Some(value) = super::air::air_meta(Some(meta), "diffPatch")
+        && let Some(patch) = super::air::parse_diff_patch(value)
+    {
+        return Some(patch.text);
+    }
+    // Also check the Content wrapper's meta for diffPatch.
+    if let ToolCallContent::Content(content) = content
+        && let Some(meta) = content.meta.as_ref()
+        && let Some(value) = super::air::air_meta(Some(meta), "diffPatch")
+        && let Some(patch) = super::air::parse_diff_patch(value)
+    {
+        return Some(patch.text);
+    }
+    None
+}
+
+/// Builds a display badge from a tool call's AIR metadata: subagent
+/// delegation, skill invocation, or MCP server/tool target. Returns
+/// `None` when no AIR metadata is present. The badge is appended to
+/// the tool call title so it surfaces without struct changes.
+pub(super) fn air_tool_badge(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+
+    if let Some(value) = super::air::air_meta(meta, "subagent")
+        && super::air::parse_subagent(value) == Some(true)
+    {
+        parts.push("· subagent".to_owned());
+    }
+    if let Some(value) = super::air::air_meta(meta, "skill")
+        && let Some(skill) = super::air::parse_skill(value)
+    {
+        parts.push(format!("· skill: {}", skill.name));
+    }
+    if let Some(value) = super::air::air_meta(meta, "mcp")
+        && let Some(mcp) = super::air::parse_mcp(value)
+    {
+        parts.push(format!("· {}/{}", mcp.server, mcp.tool));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
 /// The exit code a tool call's raw output carries, the shell's
 /// `{ "exitCode": n }`.
 pub(super) fn exit_code(raw_output: Option<&serde_json::Value>) -> Option<i32> {

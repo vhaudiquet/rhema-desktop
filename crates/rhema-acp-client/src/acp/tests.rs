@@ -35,6 +35,7 @@ use rhema_core::request::ThinkingEffort;
 
 use crate::state::{LiveActivity, LiveJob, NoticeKind, Row, UiEvent};
 
+use super::air::{AirCapabilities, air_capabilities, air_client_meta};
 use super::connection::{
     Acp, Cmd, RhemaCapabilities, permission, permission_outcome, rhema_capabilities,
 };
@@ -164,6 +165,483 @@ fn a_late_title_arrives_without_a_tool_name() {
             assert_eq!(title.as_deref(), Some("Ran a command 'cargo test'"));
         }
         other => panic!("expected ToolCallName, got {}", event_kind(&other)),
+    }
+}
+
+// ─── AIR update-stream tests ─────────────────────────────────────────────
+
+/// Builds a `_meta` map carrying a `_meta.jetbrains.air` payload.
+fn air_meta_map(air_payload: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([(
+        "jetbrains".to_owned(),
+        serde_json::json!({ "air": air_payload }),
+    )])
+}
+
+/// A `Shared` whose core has the given AIR capabilities enabled.
+fn test_shared_with_air(air: AirCapabilities) -> (Shared, std::sync::mpsc::Receiver<UiEvent>) {
+    let (shared, rx) = test_shared();
+    shared.core().air = air;
+    (shared, rx)
+}
+
+#[test]
+fn air_command_title_becomes_fallback_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "commandTitle": "Run the test suite"
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("bash")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { id, name, title } => {
+            assert_eq!(id, "call");
+            assert_eq!(name, "bash");
+            assert_eq!(
+                title.as_deref(),
+                Some("Run the test suite"),
+                "AIR commandTitle fills the missing standard title"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_command_title_does_not_override_standard_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "commandTitle": "Run the test suite"
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("bash")
+            .title("cargo test")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            assert_eq!(
+                title.as_deref(),
+                Some("cargo test"),
+                "standard title wins over AIR commandTitle"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_diff_patch_extracted_when_capability_active() {
+    use agent_client_protocol::v2::schema::{AbsolutePath, Diff, DiffChange, ToolCallContent};
+
+    let air = AirCapabilities {
+        diff_patch: true,
+        ..AirCapabilities::default()
+    };
+    let (shared, rx) = test_shared_with_air(air);
+
+    let patch_text = "diff --git a/foo.txt b/foo.txt\n--- a/foo.txt\n+++ b/foo.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let diff_meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "diffPatch": {
+            "version": 1,
+            "format": "git_patch",
+            "text": patch_text
+        }
+    }));
+    let diff = Diff::new(vec![DiffChange::modify(AbsolutePath::from("/foo.txt"))]).meta(diff_meta);
+
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("edit")
+            .status(ToolCallStatus::InProgress)
+            .content(vec![ToolCallContent::Diff(Box::new(diff))]),
+    );
+
+    // Drain the ToolCallStart event first.
+    let _ = rx.try_recv();
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the diff patch text arrived as tool output");
+    match event {
+        UiEvent::ToolOutputDelta { chunk, .. } => {
+            assert_eq!(
+                chunk, patch_text,
+                "AIR diffPatch text is extracted from the diff block"
+            );
+        }
+        other => panic!("expected ToolOutputDelta, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_diff_patch_ignored_when_capability_inactive() {
+    use agent_client_protocol::v2::schema::{AbsolutePath, Diff, DiffChange, ToolCallContent};
+
+    // diff_patch is NOT active.
+    let (shared, rx) = test_shared();
+
+    let patch_text = "diff --git a/foo b/foo\n";
+    let diff_meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "diffPatch": {
+            "version": 1,
+            "format": "git_patch",
+            "text": patch_text
+        }
+    }));
+    let diff = Diff::new(vec![DiffChange::modify(AbsolutePath::from("/foo.txt"))]).meta(diff_meta);
+
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("edit")
+            .status(ToolCallStatus::InProgress)
+            .content(vec![ToolCallContent::Diff(Box::new(diff))]),
+    );
+
+    // Drain ToolCallStart.
+    let _ = rx.try_recv();
+    // The diff block yields no text without the capability: the output
+    // event carries an empty chunk, not the patch text.
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the content field was present, so an output event fires");
+    match event {
+        UiEvent::ToolOutputDelta { chunk, .. } => {
+            assert!(
+                !chunk.contains("diff --git"),
+                "patch text must not leak when diff_patch is inactive, got: {chunk:?}"
+            );
+        }
+        other => panic!("expected ToolOutputDelta, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_file_change_report_emitted_as_notice() {
+    let air = AirCapabilities {
+        agent_file_change_report: true,
+        ..AirCapabilities::default()
+    };
+    let (shared, rx) = test_shared_with_air(air);
+
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "agentFileChangeReport": {
+            "files": ["src/main.rs", "src/lib.rs"]
+        }
+    }));
+
+    on_update(
+        &shared,
+        "s",
+        SessionUpdate::SessionInfoUpdate(
+            agent_client_protocol::v2::schema::SessionInfoUpdate::new().meta(meta),
+        ),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the file change report arrived as a notice");
+    match event {
+        UiEvent::Notice(title, kind) => {
+            assert!(title.contains("src/main.rs"), "notice lists changed files: {title}");
+            assert!(title.contains("src/lib.rs"), "notice lists changed files: {title}");
+            assert_eq!(kind, NoticeKind::Info);
+        }
+        other => panic!("expected Notice, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_file_change_report_ignored_when_capability_inactive() {
+    let (shared, rx) = test_shared();
+
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "agentFileChangeReport": {
+            "files": ["src/main.rs"]
+        }
+    }));
+
+    on_update(
+        &shared,
+        "s",
+        SessionUpdate::SessionInfoUpdate(
+            agent_client_protocol::v2::schema::SessionInfoUpdate::new().meta(meta),
+        ),
+    );
+
+    // Only the sidebar list refresh is requested; no notice is emitted.
+    assert!(
+        rx.try_recv().is_err(),
+        "no notice when agentFileChangeReport capability is inactive"
+    );
+}
+
+#[test]
+fn air_session_failure_emitted_as_error_notice() {
+    let air = AirCapabilities {
+        session_failure: true,
+        ..AirCapabilities::default()
+    };
+    let (shared, rx) = test_shared_with_air(air);
+
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "sessionFailure": {
+            "severity": "error",
+            "message": "model overloaded"
+        }
+    }));
+
+    on_update(
+        &shared,
+        "s",
+        SessionUpdate::SessionInfoUpdate(
+            agent_client_protocol::v2::schema::SessionInfoUpdate::new().meta(meta),
+        ),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the session failure arrived as a notice");
+    match event {
+        UiEvent::Notice(title, kind) => {
+            assert_eq!(title, "model overloaded");
+            assert_eq!(kind, NoticeKind::Error);
+        }
+        other => panic!("expected Notice, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_session_failure_info_severity_maps_to_info_notice() {
+    let air = AirCapabilities {
+        session_failure: true,
+        ..AirCapabilities::default()
+    };
+    let (shared, rx) = test_shared_with_air(air);
+
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "sessionFailure": {
+            "severity": "warning",
+            "message": "approaching context limit"
+        }
+    }));
+
+    on_update(
+        &shared,
+        "s",
+        SessionUpdate::SessionInfoUpdate(
+            agent_client_protocol::v2::schema::SessionInfoUpdate::new().meta(meta),
+        ),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the session failure arrived as a notice");
+    match event {
+        UiEvent::Notice(title, kind) => {
+            assert_eq!(title, "approaching context limit");
+            assert_eq!(kind, NoticeKind::Info);
+        }
+        other => panic!("expected Notice, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_subagent_badge_appended_to_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "subagent": true
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("task")
+            .title("Review the diff")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            assert_eq!(
+                title.as_deref(),
+                Some("Review the diff · subagent"),
+                "subagent badge appended to title"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_skill_badge_appended_to_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "skill": { "name": "review", "path": "/sk/review/SKILL.md" }
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("skill")
+            .title("Load skill")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            assert_eq!(
+                title.as_deref(),
+                Some("Load skill · skill: review"),
+                "skill badge appended to title"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_mcp_badge_appended_to_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "mcp": { "server": "github", "tool": "create_issue" }
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("mcp__github__create_issue")
+            .title("Create an issue")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            assert_eq!(
+                title.as_deref(),
+                Some("Create an issue · github/create_issue"),
+                "MCP badge appended to title"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_combined_badges_appended_to_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "subagent": true,
+        "mcp": { "server": "github", "tool": "search" }
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("task")
+            .title("Search code")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            let title = title.as_deref().unwrap_or("");
+            assert!(title.contains("· subagent"), "has subagent badge: {title}");
+            assert!(title.contains("· github/search"), "has MCP badge: {title}");
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
+    }
+}
+
+#[test]
+fn air_badge_becomes_title_when_no_standard_title() {
+    let (shared, rx) = test_shared();
+    let meta = air_meta_map(serde_json::json!({
+        "version": 1,
+        "subagent": true
+    }));
+    tool_update(
+        &shared,
+        "s",
+        ToolCallUpdate::new(ToolCallId::new("call"))
+            .name("task")
+            .status(ToolCallStatus::Pending)
+            .meta(meta),
+    );
+
+    let event = rx
+        .try_recv()
+        .map(payload)
+        .expect("the pending call opened a row");
+    match event {
+        UiEvent::ToolCallStart { title, .. } => {
+            assert_eq!(
+                title.as_deref(),
+                Some("· subagent"),
+                "badge alone becomes the title when no standard title"
+            );
+        }
+        other => panic!("expected ToolCallStart, got {}", event_kind(&other)),
     }
 }
 
@@ -1455,6 +1933,73 @@ fn missing_and_unknown_extension_metadata_disables_only_rhema_features() {
 }
 
 #[test]
+fn missing_and_unknown_air_metadata_disables_air_features() {
+    assert_eq!(air_capabilities(None), AirCapabilities::default());
+    let meta = |value| {
+        serde_json::Map::from_iter([(
+            "jetbrains".to_owned(),
+            serde_json::json!({ "air": value }),
+        )])
+    };
+    // Correct version and capabilities activate only the declared intersection.
+    assert_eq!(
+        air_capabilities(Some(&meta(serde_json::json!({
+            "version": 1,
+            "capabilities": ["diffPatch", "agentFileChangeReport", "nativeSubagentSessions"]
+        })))),
+        AirCapabilities {
+            diff_patch: true,
+            agent_file_change_report: true,
+            recommended_value: false,
+            session_failure: false,
+        }
+    );
+    // Wrong version, malformed values, and non-objects all disable AIR.
+    for value in [
+        serde_json::json!({"version": 2, "capabilities": ["diffPatch"]}),
+        serde_json::json!({"version": 1, "capabilities": "diffPatch"}),
+        serde_json::json!({"version": "1", "capabilities": ["diffPatch"]}),
+        serde_json::json!(true),
+        serde_json::json!({"version": 1}),
+    ] {
+        assert_eq!(
+            air_capabilities(Some(&meta(value))),
+            AirCapabilities::default()
+        );
+    }
+}
+
+#[test]
+fn air_client_meta_declares_version_and_capability_list() {
+    let meta = air_client_meta();
+    let air = meta
+        .get("jetbrains")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|j| j.get("air"))
+        .and_then(serde_json::Value::as_object)
+        .expect("the client declaration carries _meta.jetbrains.air");
+    assert_eq!(
+        air.get("version").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    let caps: Vec<&str> = air
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .expect("capabilities is an array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        caps.contains(&"diffPatch"),
+        "diffPatch is declared: {caps:?}"
+    );
+    assert!(
+        caps.contains(&"agentFileChangeReport"),
+        "agentFileChangeReport is declared: {caps:?}"
+    );
+}
+
+#[test]
 fn stamps_parse_to_millis() {
     assert_eq!(rfc3339_to_ms("1970-01-01T00:00:00.000Z"), Some(0));
     assert_eq!(
@@ -2081,6 +2626,126 @@ async fn an_agent_without_extensions_gets_local_prompt_queuing() {
         "an unsupported image reached the agent"
     );
     assert_eq!(total_accepted(&acp.shared), 0);
+    acp.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_declares_air_and_stores_the_negotiated_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (agent_end, client_end) = Channel::duplex();
+    let (init_tx, mut init_rx) =
+        tokio::sync::mpsc::unbounded_channel::<InitializeRequest>();
+    tokio::spawn(async move {
+        let result: Result<(), agent_client_protocol::Error> = Agent
+            .v2()
+            .name("air-mock")
+            .on_receive_request(
+                async move |request: InitializeRequest, responder, _cx| {
+                    let _ = init_tx.send(request);
+                    let air_meta = serde_json::Map::from_iter([(
+                        "jetbrains".to_owned(),
+                        serde_json::json!({
+                            "air": {
+                                "version": 1,
+                                "capabilities": [
+                                    "diffPatch",
+                                    "agentFileChangeReport",
+                                    "nativeSubagentSessions"
+                                ]
+                            }
+                        }),
+                    )]);
+                    let mut meta = negotiated_meta();
+                    meta.extend(air_meta);
+                    let _ = responder.respond(
+                        InitializeResponse::new(
+                            ProtocolVersion::V2,
+                            Implementation::new("air-mock", "0.0.0"),
+                        )
+                        .meta(meta),
+                    );
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_request: NewSessionRequest, responder, _cx| {
+                    let _ = responder.respond(NewSessionResponse::new(SessionId::new("air-1")));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |_request: ListSessionsRequest, responder, _cx| {
+                    let _ = responder.respond(ListSessionsResponse::new(Vec::new()));
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(agent_end)
+            .await;
+        let _ = result;
+    });
+
+    let (events, _rx) = std::sync::mpsc::channel();
+    let acp = Acp::start_with_transport(
+        &tokio::runtime::Handle::current(),
+        workspace,
+        events,
+        crate::state::Waker::default(),
+        client_end,
+        0,
+    )
+    .expect("the AIR mock agent handshakes");
+
+    // The client declared its AIR capabilities in the initialize request.
+    let request = tokio::time::timeout(Duration::from_secs(2), init_rx.recv())
+        .await
+        .expect("the initialize request arrived")
+        .expect("the initialize channel stayed open");
+    let decl = request
+        .capabilities
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("jetbrains"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|j| j.get("air"))
+        .and_then(serde_json::Value::as_object)
+        .expect("the client declared _meta.jetbrains.air");
+    assert_eq!(
+        decl.get("version").and_then(serde_json::Value::as_u64),
+        Some(1)
+    );
+    let declared: Vec<&str> = decl
+        .get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .expect("capabilities is an array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(declared.contains(&"diffPatch"));
+    assert!(declared.contains(&"agentFileChangeReport"));
+
+    // The negotiated capabilities are the intersection: the agent served
+    // diffPatch, agentFileChangeReport, and nativeSubagentSessions, but
+    // the desktop only declared the first two of those three.
+    let air = acp.shared.core().air;
+    assert!(air.diff_patch, "diffPatch was declared and served");
+    assert!(
+        air.agent_file_change_report,
+        "agentFileChangeReport was declared and served"
+    );
+    assert!(
+        !air.recommended_value,
+        "recommendedValue was not served by the agent"
+    );
+    assert!(
+        !air.session_failure,
+        "sessionFailure was not served by the agent"
+    );
+
     acp.shutdown();
 }
 
