@@ -22,7 +22,7 @@ pub(crate) fn folder_list_script(directory: &str) -> String {
 pub fn list_folders(environment: &RemoteEnvironment, directory: &str) -> Result<Vec<String>> {
     environment.validate()?;
     block_on_ssh(async {
-        let client = SshClient::connect(environment).await?;
+        let client = SshClient::connect_bounded(environment).await?;
         let output = client
             .exec(
                 &folder_list_script(directory),

@@ -1094,3 +1094,28 @@ fn a_write_failure_and_reader_wakeup_emit_one_failure() {
     assert!(rx.try_recv().is_err(), "duplicate BackendFailed event");
     connection.close();
 }
+
+#[test]
+fn ssh_connect_gives_up_instead_of_stalling_the_worker() {
+    // TEST-NET-1 (RFC 5737) never routes, so the dial black-holes the way
+    // a home connection does with no internet. The bounded connect must
+    // fail inside its deadline instead of holding the agent worker for
+    // the OS-level SYN timeout — minutes, during which every environment
+    // switch is queued behind the reconnect attempt.
+    let mut environment = environment();
+    environment.host = "vhaudiquet@192.0.2.1".to_owned();
+    let started = Instant::now();
+    let result = run_ssh(
+        &environment,
+        "true",
+        None,
+        Duration::from_secs(5),
+        "the probe",
+    );
+    assert!(result.is_err(), "an unreachable host cannot run commands");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the SSH connect gave up after {:?}",
+        started.elapsed()
+    );
+}

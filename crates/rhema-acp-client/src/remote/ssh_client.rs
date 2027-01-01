@@ -176,6 +176,20 @@ impl SshClient {
         Ok(Self { handle })
     }
 
+    /// Connects with [`SSH_CONNECT_TIMEOUT`] on the whole dial: resolution,
+    /// TCP, banner, and auth round trips. A dead route must fail the attach
+    /// or reconnect attempt in seconds so the agent worker — which runs
+    /// those attempts on its command thread — never stalls on it.
+    pub(crate) async fn connect_bounded(environment: &RemoteEnvironment) -> Result<Self> {
+        match tokio::time::timeout(SSH_CONNECT_TIMEOUT, Self::connect(environment)).await {
+            Ok(result) => result,
+            Err(_) => bail!(
+                "cannot reach {} within {SSH_CONNECT_TIMEOUT:?}; check the network and the SSH host",
+                environment.host
+            ),
+        }
+    }
+
     /// Tries each authentication source in order: resolved identity files,
     /// the SSH agent, then default key paths.
     async fn authenticate(handle: &mut Handle<ClientHandler>, dest: &Destination) -> Result<bool> {

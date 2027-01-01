@@ -125,7 +125,7 @@ pub(crate) fn forward(
     let error = Arc::new(Mutex::new(String::new()));
 
     handle.block_on(async {
-        let client = Arc::new(SshClient::connect(environment).await?);
+        let client = Arc::new(SshClient::connect_bounded(environment).await?);
 
         // Bind the local listener.
         #[cfg(unix)]

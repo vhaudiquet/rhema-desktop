@@ -14,7 +14,7 @@ pub(crate) fn run_ssh(
     operation: &str,
 ) -> Result<Output> {
     block_on_ssh(async {
-        let client = SshClient::connect(environment).await?;
+        let client = SshClient::connect_bounded(environment).await?;
         let result = client.exec(script, input, timeout, operation).await;
         let _ = client.disconnect().await;
         result
