@@ -232,6 +232,7 @@ pub fn apply_backend_snapshot(s: &mut BackendState, snapshot: BackendSnapshot) {
     s.loading_session = false;
     s.loading_session_target = None;
     s.environment_connecting = false;
+    s.environment_connecting_target = None;
     if s.multi_session {
         s.sync_session_rows();
     }
@@ -980,6 +981,9 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         }
         UiEvent::EnvironmentConnecting(connecting) => {
             s.environment_connecting = connecting;
+            if !connecting {
+                s.environment_connecting_target = None;
+            }
         }
         UiEvent::EnvironmentChanged {
             active,
@@ -1055,6 +1059,7 @@ fn apply_active_event(s: &mut BackendState, event: UiEvent, preserve_catalog: bo
         }
         UiEvent::EnvironmentFailed { target, error } => {
             s.environment_connecting = false;
+            s.environment_connecting_target = None;
             let label = target.unwrap_or_else(|| "this machine".to_owned());
             s.notices.push(Notice {
                 text: format!("cannot attach to {label}: {error}"),

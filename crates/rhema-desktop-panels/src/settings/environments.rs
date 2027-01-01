@@ -158,18 +158,25 @@ pub(super) fn environment_row(
 }
 
 pub(crate) fn select_environment(s: &mut App, target: Option<String>) {
-    if s.environment_connecting {
+    if s.environment_connecting && s.environment_connecting_target == target {
+        // The same switch is already in flight; a second click must not
+        // restart the attach under it.
         return;
     }
+    // A different target while connecting supersedes: the worker starts
+    // this attach at once and the attach in flight retires in the
+    // background, so a dead dial never holds the next click hostage.
     s.reconnect_attempt = 0;
     s.reconnect_due = None;
     s.environment_connecting = true;
+    s.environment_connecting_target = target.clone();
     s.settings.environment_error = None;
     if s.cmds
         .send(crate::state::Cmd::SelectEnvironment(target))
         .is_err()
     {
         s.environment_connecting = false;
+        s.environment_connecting_target = None;
         s.settings.environment_error = Some("The agent connection is closed.".to_owned());
     }
 }

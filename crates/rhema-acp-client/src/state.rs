@@ -524,6 +524,9 @@ pub struct BackendState {
     /// field-level delta into the shared prefs file.
     pub prefs_base: crate::config::Prefs,
     pub environment_connecting: bool,
+    /// The environment a connecting window switched to. A second click on
+    /// the same target is a duplicate, not a supersede.
+    pub environment_connecting_target: Option<String>,
     /// The saved session a window is waiting to resume. A first-prompt
     /// SessionLoaded for another session must not activate over it.
     pub loading_session_target: Option<String>,
@@ -578,6 +581,7 @@ impl BackendState {
             prefs,
             prefs_base,
             environment_connecting: false,
+            environment_connecting_target: None,
             loading_session_target: None,
         }
     }

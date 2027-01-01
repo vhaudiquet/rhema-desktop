@@ -1168,12 +1168,14 @@ impl App {
         };
         self.settings.environment_error = None;
         self.environment_connecting = true;
+        self.environment_connecting_target = Some(target.clone());
         if self
             .cmds
             .send(Cmd::SelectEnvironment(Some(target)))
             .is_err()
         {
             self.environment_connecting = false;
+            self.environment_connecting_target = None;
             self.settings.environment_error = Some("The agent connection is closed.".to_owned());
             return false;
         }

@@ -44,6 +44,21 @@ pub struct Worker {
     usage_epoch: Arc<AtomicU64>,
     /// A saved session restored by a newly started headless broker.
     resume_on_start: Option<String>,
+    /// A remote attach that runs off the command thread. Its result lands
+    /// through `poll_attach`; a newer selection retires it by generation.
+    attach: Option<AttachAttempt>,
+}
+
+/// One remote attach in flight. The worker keeps the receiver; the attach
+/// thread returns the whole `remote::connect` outcome on it. A superseded
+/// attempt's receiver is dropped, and its connection — when it ever lands —
+/// cleans up through `RemoteConnection`'s `Drop`.
+struct AttachAttempt {
+    target: String,
+    /// The candidate generation this attach would publish. `poll_attach`
+    /// publishes only while it is still newer than the live generation.
+    generation: u64,
+    rx: std::sync::mpsc::Receiver<crate::remote::AttachResult>,
 }
 
 /// Channels for a headless scene capture. No subprocess or network worker
@@ -95,6 +110,7 @@ pub fn start(
         generation: 0,
         usage_epoch: Arc::new(AtomicU64::new(0)),
         resume_on_start,
+        attach: None,
         prefs,
         local_workspace,
         broker_socket_path: None,
@@ -429,6 +445,7 @@ impl Worker {
     /// checkpointed after every command and idle tick, and once more at exit.
     fn command_loop(&mut self, rt: &tokio::runtime::Runtime) {
         loop {
+            self.poll_attach(rt);
             match self.cmds.recv_timeout(crate::state::IDLE_TICK) {
                 Ok(cmd) => self.dispatch(rt, cmd),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -856,20 +873,129 @@ impl Worker {
             wake(&self.waker);
             return;
         }
-        match self.start_candidate_or_fresh(handle, target.clone(), None, None) {
-            Ok(candidate) => {
-                // The old connection remained live during the candidate
-                // handshake. Capture its latest id once more before replacing it.
-                self.flush_environment_metadata();
-                self.publish_candidate(candidate, true, true, handle);
-            }
+        let environment = match self.target_environment(&target) {
+            Ok(environment) => environment,
             Err(err) => {
-                let _ = self.events.send(UiEvent::EnvironmentFailed {
-                    target,
-                    error: format!("{err:#}"),
+                self.environment_switch_failed(target, err);
+                return;
+            }
+        };
+        let Some(environment) = environment else {
+            // The local candidate starts and handshakes inline. The
+            // handshake is bounded and never dials a network, so the
+            // command thread only ever waits briefly here.
+            match self.start_candidate_or_fresh(handle, target.clone(), None, None) {
+                Ok(candidate) => {
+                    // The old connection remained live during the candidate
+                    // handshake. Capture its latest id once more before
+                    // replacing it.
+                    self.flush_environment_metadata();
+                    self.publish_candidate(candidate, true, true, handle);
+                }
+                Err(err) => self.environment_switch_failed(target, err),
+            }
+            return;
+        };
+        // A remote attach dials, uploads, and forwards — minutes offline —
+        // so it runs on its own thread. The command thread stays free: the
+        // next environment command supersedes this attempt immediately
+        // instead of queueing behind a dead dial, and the dial in flight
+        // retires into `poll_attach`'s generation fence.
+        let generation = self.generation + 1;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread_environment = environment;
+        let thread_handle = handle.clone();
+        let thread_events = self.events.clone();
+        let thread_waker = self.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rhema-attach".into())
+            .spawn(move || {
+                let result = crate::remote::connect(
+                    &thread_handle,
+                    &thread_environment,
+                    thread_events,
+                    thread_waker,
+                    generation,
+                );
+                // A superseded attempt's receiver is already gone; the
+                // connection then drops here and closes its forward.
+                let _ = done_tx.send(result);
+            });
+        match spawned {
+            Ok(_thread) => {
+                self.attach = Some(AttachAttempt {
+                    target: target.expect("a remote target names its environment"),
+                    generation,
+                    rx: done_rx,
                 });
-                let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
-                wake(&self.waker);
+            }
+            Err(err) => self.environment_switch_failed(
+                target,
+                anyhow::Error::new(err).context("cannot start the attach"),
+            ),
+        }
+    }
+
+    /// Reports a failed environment switch: the error notice, the cleared
+    /// connecting state, and the failed-target event the window retries on.
+    fn environment_switch_failed(&mut self, target: Option<String>, err: anyhow::Error) {
+        let _ = self.events.send(UiEvent::EnvironmentFailed {
+            target,
+            error: format!("{err:#}"),
+        });
+        let _ = self.events.send(UiEvent::EnvironmentConnecting(false));
+        wake(&self.waker);
+    }
+
+    /// Collects a finished remote attach. Runs every command-loop tick, so
+    /// the attach never owns the command thread and a superseded outcome
+    /// never publishes over a newer selection.
+    fn poll_attach(&mut self, rt: &tokio::runtime::Runtime) {
+        let Some(attach) = self.attach.take() else {
+            return;
+        };
+        let current = attach.generation > self.generation;
+        match attach.rx.try_recv() {
+            Ok(Ok((connection, socket_path, workspace_home))) => {
+                if !current {
+                    // A newer selection won. Dropping the connection closes
+                    // only the local forward; the remote broker stays for
+                    // the next attach to that environment to reuse.
+                    return;
+                }
+                self.flush_environment_metadata();
+                self.publish_candidate(
+                    AcpCandidate {
+                        acp: Connection::Remote(connection),
+                        active: Some(attach.target),
+                        workspace: workspace_home.clone(),
+                        workspace_home,
+                        socket_path: Some(socket_path),
+                        generation: attach.generation,
+                    },
+                    true,
+                    true,
+                    rt.handle(),
+                );
+            }
+            Ok(Err(err)) => {
+                if current {
+                    self.environment_switch_failed(Some(attach.target), err);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                // Still dialing; check again next tick.
+                self.attach = Some(attach);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                // The attach thread panicked. A superseded attempt stays
+                // quiet; the current one reports like any other failure.
+                if current {
+                    self.environment_switch_failed(
+                        Some(attach.target),
+                        anyhow::anyhow!("the attach stopped unexpectedly"),
+                    );
+                }
             }
         }
     }

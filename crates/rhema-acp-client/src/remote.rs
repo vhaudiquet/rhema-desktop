@@ -24,6 +24,12 @@ use crate::transport::Stream;
 /// launcher allows `ConnectTimeout=10`, short `timeout 3` probes, and a
 /// 20-second bind wait, so its own deadline must sit comfortably above that.
 const SSH_TIMEOUT: Duration = Duration::from_secs(45);
+/// One SSH connection attempt: DNS plus the TCP dial. The `ssh` shell-out
+/// this client replaced passed `ConnectTimeout=10`, and russh's own
+/// `client::connect` has no deadline at all; without this bound a
+/// black-holed route (no internet) holds the caller for the OS-level SYN
+/// timeout — minutes, on the agent worker every reconnect attempt runs on.
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// One more second than the launcher leaves for the broker's first listen.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 /// Uploading a broker can take longer than the short launcher probe.
@@ -67,6 +73,11 @@ use ssh::*;
 use state::*;
 
 pub use connect::connect;
+
+/// The whole `connect` outcome, sent from the attach thread to the agent
+/// worker. A superseded result is never received: its connection then
+/// drops with the sending thread and closes its own forward.
+pub type AttachResult = Result<(RemoteConnection, String, PathBuf)>;
 pub use connection::RemoteConnection;
 pub use environment::{DEFAULT_ENVIRONMENT_ICON, ENVIRONMENT_ICONS, RemoteEnvironment};
 pub use folders::list_folders;

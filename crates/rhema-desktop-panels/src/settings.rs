@@ -695,6 +695,74 @@ pub use models::model_popover;
 pub use providers::poll_login;
 
 #[cfg(test)]
+mod environments_tests {
+    use super::*;
+
+    fn app() -> (
+        crate::state::App,
+        std::sync::mpsc::Receiver<crate::state::Cmd>,
+    ) {
+        let (cmds, cmds_rx) = std::sync::mpsc::channel();
+        let (_events_tx, events) = std::sync::mpsc::channel();
+        let cfg = rhema_acp_client::config::Cfg {
+            home: rhema_acp_client::config::Home::under_home(&std::env::temp_dir()),
+            doc: Default::default(),
+            profile_name: String::new(),
+            workspace: std::env::temp_dir(),
+        };
+        let s = crate::initial_state(
+            cfg,
+            Default::default(),
+            cmds,
+            events,
+            crate::state::Waker::default(),
+            None,
+        );
+        (s, cmds_rx)
+    }
+
+    #[test]
+    fn a_click_on_another_environment_supersedes_a_connecting_one() {
+        let (mut s, cmds_rx) = app();
+        s.environment_connecting = true;
+        s.environment_connecting_target = Some("box".to_owned());
+
+        // Switching to this machine must go through, not wait for box.
+        environments::select_environment(&mut s, None);
+
+        assert!(matches!(
+            cmds_rx.try_recv().ok(),
+            Some(crate::state::Cmd::SelectEnvironment(None))
+        ));
+        assert!(s.environment_connecting);
+        assert_eq!(s.environment_connecting_target, None);
+    }
+
+    #[test]
+    fn a_second_click_on_the_connecting_environment_is_a_duplicate() {
+        let (mut s, cmds_rx) = app();
+        s.environment_connecting = true;
+        s.environment_connecting_target = Some("box".to_owned());
+
+        environments::select_environment(&mut s, Some("box".to_owned()));
+
+        assert!(cmds_rx.try_recv().is_err());
+        assert!(s.environment_connecting);
+        assert_eq!(s.environment_connecting_target.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn a_click_records_the_target_it_connects_to() {
+        let (mut s, _cmds_rx) = app();
+
+        environments::select_environment(&mut s, Some("box".to_owned()));
+
+        assert!(s.environment_connecting);
+        assert_eq!(s.environment_connecting_target.as_deref(), Some("box"));
+    }
+}
+
+#[cfg(test)]
 mod capabilities_tests {
     use super::*;
 
