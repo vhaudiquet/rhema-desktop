@@ -147,7 +147,15 @@ impl SshClient {
     pub(crate) async fn connect(environment: &RemoteEnvironment) -> Result<Self> {
         let dest = Destination::resolve(environment)?;
         let mut config = client::Config::default();
-        config.inactivity_timeout = Some(Duration::from_secs(60));
+        // Mirror the old shell-out's ServerAliveInterval=15 with
+        // ServerAliveCountMax=3: send a keepalive when the connection is
+        // idle and drop it only after 3 probes go unanswered. Never set
+        // inactivity_timeout here; it hard-closes the transport after 60
+        // seconds of idle silence, which tore down live remote sessions
+        // whenever no data flowed for a minute.
+        config.inactivity_timeout = None;
+        config.keepalive_interval = Some(Duration::from_secs(15));
+        config.keepalive_max = 3;
         config.nodelay = true;
         let config = Arc::new(config);
         let handler = ClientHandler {
